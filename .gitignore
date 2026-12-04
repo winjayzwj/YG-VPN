@@ -1,0 +1,41 @@
+# macOS & IDE
+.DS_Store
+**/.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# 私有材料、本机密钥与历史工作区（严禁入库）
+work/
+.planning/
+outputs/YG-VPN-项目记录
+*.conf
+*.ygnode
+**/relay.json
+**/proxies.yaml
+*id_ed25519*
+*.key
+*.pem
+known_hosts
+
+# 构建缓存与本地发版产物（发版包统一托管至 GitHub Releases）
+outputs/PersonalVPN/Build/
+outputs/YG VPN.app/
+outputs/*.dmg
+outputs/*.zip
+outputs/SHA256SUMS.txt
+
+# 第三方大型预编译二进制（新环境运行 outputs/PersonalVPN/Scripts/fetch-deps.sh 获取）
+outputs/PersonalVPN/Vendor/Mihomo/yg-mihomo
+
+# 历史临时设计稿与散落过程截图/报告
+outputs/YG-VPN-设计稿*/
+outputs/*.png
+outputs/*.html
+outputs/*.txt
+
+# Xcode 个人状态
+*.xcuserstate
+xcuserdata/
+DerivedData/

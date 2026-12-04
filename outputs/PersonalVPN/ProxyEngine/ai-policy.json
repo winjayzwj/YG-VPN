@@ -1,0 +1,28 @@
+{
+  "bundles": [
+    "Gemini.app",
+    "Google Gemini.app",
+    "Gemini via Clash Party.app",
+    "Antigravity.app",
+    "ChatGPT.app"
+  ],
+  "domains": [
+    "gemini.google.com",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "gemini-pa.googleapis.com",
+    "geminiweb-pa.clients6.google.com",
+    "geminiweb-pa.clients.google.com",
+    "businessaicode.googleapis.com",
+    "antigravity.google",
+    "antigravity.google.com",
+    "antigravity-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "chatgpt.com",
+    "openai.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "chatgpt.livekit.cloud"
+  ]
+}

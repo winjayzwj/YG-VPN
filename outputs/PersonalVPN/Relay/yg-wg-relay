@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -I
+"""One forced SSH session, one connected IPv4 UDP socket."""
+
+import os
+import select
+import socket
+import sys
+
+
+DESTINATION = ("127.0.0.1", 51820)
+MAX_DATAGRAM = 65507
+READY = b"YG-WG-RELAY/1 READY\n"
+
+
+def relay(udp):
+    # Keep at most one partial frame in each direction. Even with a stalled SSH
+    # reader we continue to observe stdin/EOF, without piling up UDP replies.
+    incoming = bytearray()
+    payload_size = None
+    outgoing = memoryview(b"")
+    os.set_blocking(1, False)
+    udp.setblocking(False)
+    os.write(2, READY)
+    while True:
+        readers = [0] if outgoing else [0, udp]
+        readable, writable, _ = select.select(readers, [1] if outgoing else [], [])
+        if 0 in readable:
+            needed = 2 if payload_size is None else payload_size
+            chunk = os.read(0, needed - len(incoming))
+            if not chunk:
+                return 0 if payload_size is None and not incoming else 2
+            incoming.extend(chunk)
+            if len(incoming) == needed:
+                if payload_size is None:
+                    payload_size = int.from_bytes(incoming, "big")
+                    if not 1 <= payload_size <= MAX_DATAGRAM:
+                        return 2
+                else:
+                    try:
+                        udp.send(incoming)
+                    except BlockingIOError:
+                        pass  # Datagram loss under backpressure, as on native UDP.
+                    payload_size = None
+                incoming.clear()
+        if udp in readable:
+            packet = udp.recv(MAX_DATAGRAM + 1)
+            if 1 <= len(packet) <= MAX_DATAGRAM:
+                outgoing = memoryview(len(packet).to_bytes(2, "big") + packet)
+        if writable:
+            outgoing = outgoing[os.write(1, outgoing):]
+
+
+def main():
+    if os.environ.get("SSH_ORIGINAL_COMMAND"):
+        return 2
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        udp.connect(DESTINATION)
+        return relay(udp)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError:
+        sys.exit(1)
