@@ -44,6 +44,7 @@ import {
   jsonErrorWithRemaining,
   jsonOk,
   readJsonObject,
+  runDeferred,
   scheduleBackground,
 } from "../http.js";
 import type { NodeAgentClient } from "../node-agent.js";
@@ -283,18 +284,20 @@ export async function authenticateAdmin(
         effectiveExpiresAt = new Date(
           now.getTime() + ADMIN_SESSION_TTL_SEC * 1000
         );
-        await db
-          .query(
+        await runDeferred(
+          c,
+          db.query(
             `UPDATE admin_sessions SET last_seen_at = NOW(), expires_at = $2 WHERE id = $1`,
             [row.session_id, effectiveExpiresAt.toISOString()]
           )
-          .catch(() => {});
+        );
       } else {
-        await db
-          .query(`UPDATE admin_sessions SET last_seen_at = NOW() WHERE id = $1`, [
+        await runDeferred(
+          c,
+          db.query(`UPDATE admin_sessions SET last_seen_at = NOW() WHERE id = $1`, [
             row.session_id,
           ])
-          .catch(() => {});
+        );
       }
     }
 
@@ -649,24 +652,6 @@ async function handleAdminLogin(
         };
       }
 
-      await tx.query(
-        `DELETE FROM admin_sessions WHERE expires_at < NOW() - INTERVAL '7 days'`
-      );
-
-      await writeAuditLog(tx, {
-        actorUserId: updatedAdmin.id,
-        actorType: "admin",
-        actorName: updatedAdmin.username,
-        action: "auth.admin_login",
-        targetType: "admin",
-        targetId: updatedAdmin.id,
-        detail: {
-          clientType: "web-admin",
-          sessionId: session.id,
-          ipAddress,
-        },
-      });
-
       return {
         kind: "ok",
         body: {
@@ -687,7 +672,28 @@ async function handleAdminLogin(
     return jsonError(c, outcome.status, outcome.code, outcome.message);
   }
 
-  await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
+  await runDeferred(
+    c,
+    db.query(
+      `DELETE FROM admin_sessions WHERE expires_at < NOW() - INTERVAL '7 days'`
+    )
+  );
+  await runDeferred(
+    c,
+    writeAuditLog(db, {
+      actorUserId: outcome.body.user.id,
+      actorType: "admin",
+      actorName: outcome.body.user.username,
+      action: "auth.admin_login",
+      targetType: "admin",
+      targetId: outcome.body.user.id,
+      detail: {
+        clientType: "web-admin",
+        sessionId: outcome.body.sessionId,
+        ipAddress,
+      },
+    })
+  );
 
   const res = jsonOk(c, outcome.body, 200);
   res.headers.append(

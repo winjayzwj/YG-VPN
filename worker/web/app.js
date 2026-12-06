@@ -304,6 +304,8 @@
     nodes: [],
     accounts: [],
     auditLogs: [],
+    adminSessions: [],
+    cacheStats: null,
     activeTab: TAB_TITLES[readSavedTab()] ? readSavedTab() : "accounts",
     filterNodeId: null,
     searchQuery: "",
@@ -350,6 +352,52 @@
   }
 
   // ================================================================
+  // Glisse Loading Effects (Top Progress Bar + Button Spinner + Skeleton)
+  // ================================================================
+  const topbarProgressEl = document.getElementById("lg-topbar-progress");
+  let activeRequestCount = 0;
+
+  function beginTopbarProgress() {
+    activeRequestCount += 1;
+    topbarProgressEl?.classList.add("active");
+  }
+
+  function endTopbarProgress() {
+    activeRequestCount = Math.max(0, activeRequestCount - 1);
+    if (activeRequestCount === 0) {
+      topbarProgressEl?.classList.remove("active");
+    }
+  }
+
+  function setButtonLoading(btn, loading, loadingLabel) {
+    if (!btn) return;
+    if (loading) {
+      if (btn.dataset.loading === "true") return;
+      btn.dataset.origHtml = btn.innerHTML;
+      btn.dataset.loading = "true";
+      btn.disabled = true;
+      const isIconOnly = btn.dataset.size === "icon" || btn.dataset.icon === "only";
+      btn.innerHTML = isIconOnly
+        ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>'
+        : `<span class="lg-spinner" aria-hidden="true"></span><span>${escapeHtml(loadingLabel || btn.textContent.trim() || "处理中…")}</span>`;
+    } else {
+      if (btn.dataset.origHtml !== undefined) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+      delete btn.dataset.loading;
+      btn.disabled = false;
+    }
+  }
+
+  function skeletonHTML(rows = 2) {
+    const widths = ["62%", "48%", "74%"];
+    return `<div class="lg-skeleton-wrap">${Array.from({ length: rows }, (_, i) =>
+      `<div class="lg-skeleton-line" style="width:${widths[i % widths.length]};"></div>`
+    ).join("")}</div>`;
+  }
+
+  // ================================================================
   // API Client (/api/v1/*)
   // ================================================================
   class ApiError extends Error {
@@ -367,6 +415,8 @@
       headers.set("Content-Type", "application/json");
     }
 
+    const showBar = !options.silentProgress;
+    if (showBar) beginTopbarProgress();
     let res;
     try {
       res = await fetch(`${API_BASE}${path}`, {
@@ -377,6 +427,8 @@
       });
     } catch (err) {
       throw new ApiError("无法连接到控制面服务", 0, "network_error", err);
+    } finally {
+      if (showBar) endTopbarProgress();
     }
 
     const contentType = res.headers.get("content-type") || "";
@@ -448,10 +500,15 @@
       return;
     }
 
-    const bootstrapPath = extraOptions.forceRefresh
-      ? "/api/v1/admin/bootstrap?refresh=1"
-      : "/api/v1/admin/bootstrap";
+    const bootstrapPath = extraOptions.probe
+      ? "/api/v1/admin/bootstrap?probe=1"
+      : extraOptions.forceRefresh
+        ? "/api/v1/admin/bootstrap?refresh=1"
+        : "/api/v1/admin/bootstrap";
     const data = await apiRequest(bootstrapPath, extraOptions);
+    if (extraOptions.probe && data.authenticated === false) {
+      return false;
+    }
     state.currentUser = data.currentUser;
     state.admins = Array.isArray(data.admins) ? data.admins : [];
     state.nodes = Array.isArray(data.nodes) ? data.nodes : [];
@@ -459,6 +516,7 @@
     state.lastSyncedAt = new Date();
     renderAll();
     if (!silent) notify("已同步最新节点与账号状态");
+    return true;
   }
 
   async function loadAuditLogs(silent = true) {
@@ -469,6 +527,12 @@
       return;
     }
 
+    const refreshBtn = document.getElementById("btn-refresh-audit");
+    const listEl = document.getElementById("audit-list");
+    if (!state.auditLogs.length && listEl) {
+      listEl.innerHTML = skeletonHTML(3);
+    }
+    if (!silent) setButtonLoading(refreshBtn, true, "刷新中…");
     try {
       const data = await apiRequest("/api/v1/admin/audit?limit=50");
       state.auditLogs = Array.isArray(data.logs) ? data.logs : [];
@@ -478,6 +542,8 @@
       if (err.status !== 401) {
         notify(err.message || "加载审计日志失败");
       }
+    } finally {
+      if (!silent) setButtonLoading(refreshBtn, false);
     }
   }
 
@@ -768,6 +834,8 @@
     requestAnimationFrame(syncSidebarActivePill);
     if (tabName === "audit") {
       loadAuditLogs(true);
+    } else if (tabName === "admins") {
+      loadAdminOps(true);
     }
   }
 
@@ -828,8 +896,7 @@
 
     loginErr.textContent = "";
     demoHintBox.hidden = true;
-    loginSubmitBtn.disabled = true;
-    loginSubmitBtn.textContent = "登录中…";
+    setButtonLoading(loginSubmitBtn, true, "登录中…");
 
     try {
       const res = await apiRequest("/api/v1/auth/login", {
@@ -841,7 +908,6 @@
       state.currentUser = res.user;
       purgeLegacyBrowserTokens();
       await loadBootstrap(true);
-      loadAuditLogs(true);
       switchTab(state.activeTab);
       showScreen("console");
       notify(`欢迎回来，${res.user?.username || identifier}`);
@@ -857,8 +923,7 @@
         }
       }
     } finally {
-      loginSubmitBtn.disabled = false;
-      loginSubmitBtn.textContent = "登录";
+      setButtonLoading(loginSubmitBtn, false);
     }
   });
 
@@ -871,37 +936,74 @@
     openAccountDialog(null);
   });
 
+  const profileCapsuleBtn = document.querySelector(".profile-capsule");
+  const menuRefreshSyncBtn = document.getElementById("menu-refresh-sync");
+  const menuSignoutBtn = document.getElementById("menu-signout");
+
+  function setProfileLoading(loading, statusLabel) {
+    if (!profileCapsuleBtn) return;
+    const roleEl = document.getElementById("admin-role");
+    if (loading) {
+      profileCapsuleBtn.dataset.loading = "true";
+      profileCapsuleBtn.disabled = true;
+      if (menuRefreshSyncBtn) menuRefreshSyncBtn.disabled = true;
+      if (menuSignoutBtn) menuSignoutBtn.disabled = true;
+      if (roleEl && statusLabel) roleEl.textContent = statusLabel;
+    } else {
+      delete profileCapsuleBtn.dataset.loading;
+      profileCapsuleBtn.disabled = false;
+      if (menuRefreshSyncBtn) menuRefreshSyncBtn.disabled = false;
+      if (menuSignoutBtn) menuSignoutBtn.disabled = false;
+      if (roleEl) roleEl.textContent = state.currentUser?.role || "管理员";
+    }
+  }
+
   async function handleManualRefresh() {
+    if (profileCapsuleBtn?.dataset.loading === "true") return;
     closeAllMenus();
+    const mobileBtn = document.getElementById("btn-mobile-refresh");
+    setButtonLoading(mobileBtn, true);
+    setProfileLoading(true, "同步中…");
     try {
       await loadBootstrap(false, { forceRefresh: true });
       if (state.activeTab === "audit") {
         await loadAuditLogs(true);
+      } else if (state.activeTab === "admins") {
+        await loadAdminOps(true);
       }
     } catch (err) {
       if (err.status !== 401) notify(err.message || "同步失败");
+    } finally {
+      setButtonLoading(mobileBtn, false);
+      setProfileLoading(false);
     }
   }
 
-  document.getElementById("menu-refresh-sync").addEventListener("click", handleManualRefresh);
+  menuRefreshSyncBtn.addEventListener("click", handleManualRefresh);
   document.getElementById("btn-mobile-refresh").addEventListener("click", handleManualRefresh);
   document.getElementById("btn-refresh-audit").addEventListener("click", () => loadAuditLogs(false));
 
-  document.getElementById("menu-signout").addEventListener("click", async () => {
+  menuSignoutBtn.addEventListener("click", async () => {
+    if (profileCapsuleBtn?.dataset.loading === "true") return;
     closeAllMenus();
     closeDrawer();
-    if (state.mode === "live") {
-      try {
-        await apiRequest("/api/v1/auth/logout", { method: "POST", silentAuth: true });
-      } catch (_) {}
+    setProfileLoading(true, "退出中…");
+    try {
+      if (state.mode === "live") {
+        try {
+          await apiRequest("/api/v1/auth/logout", { method: "POST", silentAuth: true });
+        } catch (_) {}
+      }
+      state.currentUser = null;
+      purgeLegacyBrowserTokens();
+      broadcastSignout();
+      if (!FORCE_DEMO && !STANDALONE_DEMO_FALLBACK) {
+        pwInput.value = "";
+      }
+      showScreen("login");
+    } finally {
+      setProfileLoading(false);
     }
-    state.currentUser = null;
-    purgeLegacyBrowserTokens();
-    broadcastSignout();
-    if (!FORCE_DEMO && !STANDALONE_DEMO_FALLBACK) {
-      pwInput.value = "";
-    }
-    showScreen("login");
   });
 
   // ================================================================
@@ -912,7 +1014,9 @@
     const initial = (user.username || "A").slice(0, 1).toUpperCase();
     document.getElementById("admin-avatar").textContent = initial;
     document.getElementById("admin-name").textContent = user.username || "admin";
-    document.getElementById("admin-role").textContent = user.role || "管理员";
+    if (profileCapsuleBtn?.dataset.loading !== "true") {
+      document.getElementById("admin-role").textContent = user.role || "管理员";
+    }
     document.getElementById("admin-email-label").textContent = user.email || user.username || "";
 
     const modePill = document.getElementById("sidebar-mode-pill");
@@ -1046,7 +1150,7 @@
                     return `
                       <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-node="${escapeHtml(acc.id)}|${escapeHtml(n.id)}" ${busy ? "disabled" : ""}>
                         <span class="lg-menu-item-left">
-                          <span class="lg-menu-check">${checked ? "✓" : ""}</span>
+                          <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
                           ${flagIcon(n.regionCode)}
                           <span>${escapeHtml(n.name)}</span>
                         </span>
@@ -1221,6 +1325,13 @@
       const users = state.accounts.filter((a) => (a.nodeIds || []).includes(n.id));
       const badge = getLatencyBadge(n);
       const switchBusy = state.busyKeys.has(`node-status:${n.id}`);
+      const statusBtn = (st, label) => {
+        const loading = state.busyKeys.has(`node-status:${n.id}:${st}`);
+        const content = loading
+          ? `<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>${label}</span>`
+          : label;
+        return `<button type="button" data-node-status="${st}" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === st}"${loading ? ' data-loading="true"' : ""}${switchBusy ? " disabled" : ""}>${content}</button>`;
+      };
       const protos = Array.isArray(n.protocols) && n.protocols.length
         ? n.protocols
         : [n.hasWireGuard ? "WG" : null, n.hasExtraProxies ? "Proxy" : null].filter(Boolean);
@@ -1252,9 +1363,9 @@
               ${n.relay ? '<span class="proto-chip mono">SSH Relay</span>' : ""}
             </div>
             <div class="lg-segmented node-status-seg" role="group" aria-label="切换 ${escapeHtml(n.name)} 运行状态">
-              <button type="button" data-node-status="online" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === "online"}" ${switchBusy ? "disabled" : ""}>在线</button>
-              <button type="button" data-node-status="maintenance" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === "maintenance"}" ${switchBusy ? "disabled" : ""}>维护中</button>
-              <button type="button" data-node-status="offline" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === "offline"}" ${switchBusy ? "disabled" : ""}>已停用</button>
+              ${statusBtn("online", "在线")}
+              ${statusBtn("maintenance", "维护中")}
+              ${statusBtn("offline", "已停用")}
             </div>
           </div>
 
@@ -1322,8 +1433,10 @@
     const node = state.nodes.find((n) => n.id === nodeId);
     if (!node || node.status === nextStatus) return;
     const key = `node-status:${nodeId}`;
+    const targetKey = `${key}:${nextStatus}`;
     if (state.busyKeys.has(key)) return;
     state.busyKeys.add(key);
+    state.busyKeys.add(targetKey);
     renderNodesGrid();
 
     try {
@@ -1353,6 +1466,7 @@
         affectedCount = typeof res?.affectedUsers === "number" ? res.affectedUsers : localAffected;
       }
       state.busyKeys.delete(key);
+      state.busyKeys.delete(targetKey);
       renderAll();
       const statusLabel = NODE_STATUS_LABELS[nextStatus] || nextStatus;
       if (affectedCount > 0) {
@@ -1362,6 +1476,7 @@
       }
     } catch (err) {
       state.busyKeys.delete(key);
+      state.busyKeys.delete(targetKey);
       renderNodesGrid();
       if (err.status !== 401) notify(err.message || "更新节点状态失败");
     }
@@ -1651,7 +1766,11 @@
     "client.device_revoked": { label: "用户自行移除设备", dot: "warn", group: "device" },
     "admin.node_created": { label: "新增节点", dot: "ok", group: "node" },
     "admin.node_updated": { label: "修改节点配置/状态", dot: "", group: "node" },
-    "admin.node_deleted": { label: "删除节点", dot: "danger", group: "node" }
+    "admin.node_deleted": { label: "删除节点", dot: "danger", group: "node" },
+    "admin.node_enroll_created": { label: "签发节点注册令牌", dot: "ok", group: "node" },
+    "admin.node_enrolled": { label: "节点自动注册入库", dot: "ok", group: "node" },
+    "admin.session_revoked": { label: "踢出管理员会话", dot: "warn", group: "admin" },
+    "admin.cache_cleared": { label: "清理热数据缓存", dot: "", group: "admin" }
   };
 
   function formatAuditDetail(entry) {
@@ -1723,6 +1842,8 @@
     renderNodesGrid();
     renderDevices();
     renderAdmins();
+    renderAdminSessions();
+    renderCacheStats();
     renderAudit();
     applySiblingIndices(document.getElementById("accounts-list"));
     applySiblingIndices(document.getElementById("nodes-grid"));
@@ -1837,7 +1958,7 @@
     }
 
     const submitBtn = document.getElementById("account-submit-btn");
-    submitBtn.disabled = true;
+    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
 
     try {
       if (editingId) {
@@ -1913,7 +2034,7 @@
     } catch (err) {
       accountFormError.textContent = err.message || "保存用户失败";
     } finally {
-      submitBtn.disabled = false;
+      setButtonLoading(submitBtn, false);
     }
   });
 
@@ -2003,7 +2124,7 @@
     }
 
     const submitBtn = document.getElementById("admin-submit-btn");
-    submitBtn.disabled = true;
+    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
 
     try {
       if (editingId) {
@@ -2085,7 +2206,7 @@
     } catch (err) {
       adminFormError.textContent = err.message || "保存管理员失败";
     } finally {
-      submitBtn.disabled = false;
+      setButtonLoading(submitBtn, false);
     }
   });
 
@@ -2290,6 +2411,8 @@
 
     if (isEdit && state.mode === "live") {
       nodeWgInput.placeholder = "正在加载已保存配置…";
+      nodeWgInput.classList.add("is-loading");
+      nodeExtraInput.classList.add("is-loading");
       try {
         const res = await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(existingNode.id)}?includeConfig=1`);
         if (document.getElementById("node-editing-id").value === existingNode.id && res?.node) {
@@ -2309,6 +2432,8 @@
       } catch (_) {
         // Keep form editable even if fetch fails
       } finally {
+        nodeWgInput.classList.remove("is-loading");
+        nodeExtraInput.classList.remove("is-loading");
         nodeWgInput.placeholder = "[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ...";
       }
     }
@@ -2367,7 +2492,7 @@
 
     const relayObj = relayHost && relayUser ? { host: relayHost, user: relayUser, port: relayPort } : null;
     const submitBtn = document.getElementById("node-submit-btn");
-    submitBtn.disabled = true;
+    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
 
     try {
       if (editingId) {
@@ -2469,163 +2594,360 @@
     } catch (err) {
       nodeFormError.textContent = err.message || "保存节点失败";
     } finally {
-      submitBtn.disabled = false;
+      setButtonLoading(submitBtn, false);
     }
   });
+
+  // ================================================================
+  // Admin Sessions & Hot Cache Controls
+  // ================================================================
+  async function loadAdminOps(silent = true) {
+    if (state.mode === "demo") {
+      state.adminSessions = [
+        {
+          id: "demo-sess-current",
+          adminUsername: state.currentUser?.username || "winjay",
+          adminEmail: state.currentUser?.email || "winjay@ygvpn.example",
+          ipAddress: "127.0.0.1",
+          userAgent: "Chrome / macOS",
+          lastSeenAt: new Date().toISOString(),
+          isCurrent: true
+        }
+      ];
+      state.cacheStats = {
+        totalEntries: 3,
+        activeEntries: 3,
+        expiredEntries: 0,
+        activeAdminSessions: 1,
+        namespaces: [
+          { namespace: "bootstrap", total: 1, active: 1, expired: 0 },
+          { namespace: "client_sync", total: 2, active: 2, expired: 0 }
+        ]
+      };
+      renderAdminSessions();
+      renderCacheStats();
+      return;
+    }
+    const sessBtn = document.getElementById("btn-refresh-sessions");
+    const cacheBtn = document.getElementById("btn-refresh-cache");
+    const sessList = document.getElementById("sessions-list");
+    const cacheList = document.getElementById("cache-stats-list");
+    if (!state.adminSessions.length && sessList) sessList.innerHTML = skeletonHTML(2);
+    if (!state.cacheStats && cacheList) cacheList.innerHTML = skeletonHTML(2);
+    if (!silent) {
+      setButtonLoading(sessBtn, true, "刷新中…");
+      setButtonLoading(cacheBtn, true, "刷新中…");
+    }
+    try {
+      const [sessRes, cacheRes] = await Promise.all([
+        apiRequest("/api/v1/admin/sessions", { silentAuth: silent }),
+        apiRequest("/api/v1/admin/cache/stats", { silentAuth: silent })
+      ]);
+      state.adminSessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : [];
+      state.cacheStats = cacheRes || null;
+      renderAdminSessions();
+      renderCacheStats();
+    } catch (err) {
+      if (!silent && err.status !== 401) notify(err.message || "加载会话与缓存失败");
+    } finally {
+      if (!silent) {
+        setButtonLoading(sessBtn, false);
+        setButtonLoading(cacheBtn, false);
+      }
+    }
+  }
+
+  function shortUA(ua) {
+    const s = String(ua || "").trim();
+    if (!s) return "未知浏览器";
+    if (s.includes("Edg/")) return "Edge";
+    if (s.includes("Chrome/")) return "Chrome";
+    if (s.includes("Firefox/")) return "Firefox";
+    if (s.includes("Safari/")) return "Safari";
+    return s.slice(0, 32);
+  }
+
+  function renderAdminSessions() {
+    const container = document.getElementById("sessions-list");
+    if (!container) return;
+    if (!state.adminSessions.length) {
+      container.innerHTML = `<div class="empty-state">暂无在线会话</div>`;
+      return;
+    }
+    container.innerHTML = state.adminSessions.map((s) => `
+      <div class="session-row">
+        <div class="session-meta">
+          <div class="user-name">
+            <span>${escapeHtml(s.adminUsername || "admin")}</span>
+            ${s.isCurrent ? '<span class="role-chip admin">当前</span>' : ""}
+            <span class="role-chip mono">${escapeHtml(s.ipAddress || "-")}</span>
+          </div>
+          <div class="session-sub" title="${escapeHtml(s.userAgent || "")}">
+            ${escapeHtml(shortUA(s.userAgent))} · 活跃 ${escapeHtml(formatRelativeTime(s.lastSeenAt))}
+          </div>
+        </div>
+        <button type="button" class="lg-button" data-size="sm" data-destructive="true" data-kick-session="${escapeHtml(s.id)}">${s.isCurrent ? "退出" : "踢出"}</button>
+      </div>
+    `).join("");
+
+    container.querySelectorAll("[data-kick-session]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sess = state.adminSessions.find((x) => x.id === btn.dataset.kickSession);
+        if (!sess) return;
+        openConfirmDialog({
+          title: sess.isCurrent ? "退出当前会话" : `踢出 ${sess.adminUsername} 的会话`,
+          message: sess.isCurrent ? "将立即吊销当前登录态并返回登录页。" : `吊销来自 ${sess.ipAddress || "未知 IP"} 的登录会话？`,
+          note: "",
+          confirmText: sess.isCurrent ? "退出" : "踢出",
+          onConfirm: async () => {
+            if (state.mode === "demo") {
+              state.adminSessions = state.adminSessions.filter((x) => x.id !== sess.id);
+              renderAdminSessions();
+              notify("已移除会话");
+              return;
+            }
+            await apiRequest(`/api/v1/admin/sessions/${encodeURIComponent(sess.id)}`, { method: "DELETE" });
+            if (sess.isCurrent) {
+              clearSessionAndReturnToLogin("");
+              return;
+            }
+            await loadAdminOps(true);
+            notify("已踢出该会话");
+          }
+        });
+      });
+    });
+  }
+
+  function renderCacheStats() {
+    const container = document.getElementById("cache-stats-list");
+    const summaryEl = document.getElementById("cache-summary-text");
+    if (!container || !summaryEl) return;
+    const st = state.cacheStats;
+    if (!st) {
+      container.innerHTML = `<div class="empty-state">加载中…</div>`;
+      summaryEl.textContent = "";
+      return;
+    }
+    const list = Array.isArray(st.namespaces) ? st.namespaces : [];
+    if (!list.length) {
+      container.innerHTML = `<div class="empty-state">当前无缓存条目</div>`;
+    } else {
+      container.innerHTML = list.map((ns) => `
+        <div class="cache-row">
+          <div class="session-meta">
+            <div class="user-name mono">${escapeHtml(ns.namespace)}</div>
+            <div class="session-sub">有效 ${ns.active} · 过期 ${ns.expired}</div>
+          </div>
+          <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-purge-ns="${escapeHtml(ns.namespace)}">清理</button>
+        </div>
+      `).join("");
+
+      container.querySelectorAll("[data-purge-ns]").forEach((btn) => {
+        btn.addEventListener("click", () => purgeCache(btn.dataset.purgeNs, btn));
+      });
+    }
+    summaryEl.textContent = `有效 ${st.activeEntries ?? 0} · 过期 ${st.expiredEntries ?? 0} · 会话 ${st.activeAdminSessions ?? state.adminSessions.length}`;
+  }
+
+  async function purgeCache(namespace = "", triggerBtn = null) {
+    if (state.mode === "demo") {
+      if (state.cacheStats) {
+        state.cacheStats.namespaces = namespace
+          ? state.cacheStats.namespaces.filter((x) => x.namespace !== namespace)
+          : [];
+        state.cacheStats.activeEntries = state.cacheStats.namespaces.reduce((s, x) => s + x.active, 0);
+        state.cacheStats.totalEntries = state.cacheStats.activeEntries;
+      }
+      renderCacheStats();
+      notify(namespace ? `已清理 ${namespace} 缓存` : "已清空全部缓存");
+      return;
+    }
+    const purgeBtn = triggerBtn || (!namespace ? document.getElementById("btn-purge-cache") : null);
+    if (purgeBtn) setButtonLoading(purgeBtn, true, "清理中…");
+    try {
+      const qs = namespace ? `?namespace=${encodeURIComponent(namespace)}` : "";
+      const res = await apiRequest(`/api/v1/admin/cache${qs}`, { method: "DELETE" });
+      await loadAdminOps(true);
+      notify(`已清理 ${res?.deleted ?? 0} 条缓存`);
+    } catch (err) {
+      if (err.status !== 401) notify(err.message || "清理缓存失败");
+    } finally {
+      if (purgeBtn) setButtonLoading(purgeBtn, false);
+    }
+  }
+
+  document.getElementById("btn-refresh-sessions").addEventListener("click", () => loadAdminOps(false));
+  document.getElementById("btn-refresh-cache").addEventListener("click", () => loadAdminOps(false));
+  document.getElementById("btn-purge-cache").addEventListener("click", (e) => purgeCache("", e.currentTarget));
 
   // ================================================================
   // Dialog 7: Server Bootstrap Deploy Script Generator
   // ================================================================
   const deployDialog = document.getElementById("deploy-dialog");
+  const deployNameEl = document.getElementById("deploy-name");
+  const deployRegionEl = document.getElementById("deploy-region");
+  const deployLabelEl = document.getElementById("deploy-label");
   const deployNodeIdEl = document.getElementById("deploy-node-id");
   const deployPortEl = document.getElementById("deploy-port");
   const deploySubnetEl = document.getElementById("deploy-subnet");
   const deployHostEl = document.getElementById("deploy-host");
   const deployScriptOut = document.getElementById("deploy-script-output");
   const deployFilenameEl = document.getElementById("deploy-script-filename");
+  const deployEnrollBadge = document.getElementById("deploy-enroll-badge");
+  const issueEnrollBtn = document.getElementById("btn-issue-enroll");
   let activeDeployStoredNodeId = null;
+  let deployRefreshTimer = null;
+  let deployScriptReqSeq = 0;
 
-  function buildClientSideDeployScript({ nodeId, port, subnetPrefix, endpointHost }) {
+  function buildDemoDeployPlaceholder({ nodeId, name, port, subnetPrefix, endpointHost }, withEnroll = false) {
     const safeId = String(nodeId || "yg-node").replace(/[^a-zA-Z0-9._-]+/g, "") || "yg-node";
-    const safePort = Number(port) >= 1 && Number(port) <= 65535 ? Number(port) : 51820;
-    const safePrefix = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(String(subnetPrefix || "").trim())
-      ? String(subnetPrefix).trim()
-      : "10.66.68";
-    const safeHost = String(endpointHost || "").replace(/[^a-zA-Z0-9._:/\-[\]]+/g, "");
-    return `#!/usr/bin/env bash
-# YG VPN Server Bootstrap · ${safeId}
-# Target: Ubuntu 24.04 LTS (root)
-set -euo pipefail
-
-[ "$(id -u)" -eq 0 ] || { echo "请使用 root 执行（sudo bash ...）" >&2; exit 1; }
-
-NODE_ID='${safeId}'
-WG_IFACE='wg0'
-WG_PORT='${safePort}'
-WG_PREFIX='${safePrefix}'
-PREFERRED_HOST='${safeHost}'
-
-if [ -f "/etc/wireguard/\${WG_IFACE}.conf" ]; then
-  echo "检测到 /etc/wireguard/\${WG_IFACE}.conf 已存在，已中止避免覆盖。" >&2
-  exit 1
-fi
-
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq wireguard wireguard-tools iptables iproute2 curl
-
-cat >/etc/sysctl.d/99-yg-vpn.conf <<'SYSCTL'
-net.ipv4.ip_forward=1
-net.ipv6.conf.all.forwarding=1
-SYSCTL
-sysctl --system >/dev/null
-
-DEFAULT_IF="$(ip -4 route show default | awk 'NR==1{print $5}')"
-PUBLIC_IPV4="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || ip -4 -o addr show dev "\${DEFAULT_IF}" scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)"
-PUBLIC_IPV6="$(curl -6 -fsS --max-time 8 https://api6.ipify.org 2>/dev/null || ip -6 -o addr show dev "\${DEFAULT_IF}" scope global | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
-
-umask 077
-mkdir -p /etc/wireguard
-SERVER_PRIV="$(wg genkey)"
-SERVER_PUB="$(printf '%s' "\${SERVER_PRIV}" | wg pubkey)"
-CLIENT_PRIV="$(wg genkey)"
-CLIENT_PUB="$(printf '%s' "\${CLIENT_PRIV}" | wg pubkey)"
-
-cat >"/etc/wireguard/\${WG_IFACE}.conf" <<WGCONF
-[Interface]
-Address = \${WG_PREFIX}.1/24
-ListenPort = \${WG_PORT}
-PrivateKey = \${SERVER_PRIV}
-SaveConfig = false
-PostUp = iptables -t nat -A POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT
-PostDown = iptables -t nat -D POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT
-
-[Peer]
-PublicKey = \${CLIENT_PUB}
-AllowedIPs = \${WG_PREFIX}.2/32
-WGCONF
-
-chmod 600 "/etc/wireguard/\${WG_IFACE}.conf"
-systemctl enable --now "wg-quick@\${WG_IFACE}"
-
-if [ -n "\${PREFERRED_HOST}" ]; then
-  case "\${PREFERRED_HOST}" in
-    *:*) ENDPOINT="[\${PREFERRED_HOST}]:\${WG_PORT}" ;;
-    *)   ENDPOINT="\${PREFERRED_HOST}:\${WG_PORT}" ;;
-  esac
-elif [ -n "\${PUBLIC_IPV6}" ]; then
-  ENDPOINT="[\${PUBLIC_IPV6}]:\${WG_PORT}"
-else
-  ENDPOINT="\${PUBLIC_IPV4}:\${WG_PORT}"
-fi
-
-CLIENT_CONF="/root/yg-vpn-\${NODE_ID}-client.conf"
-cat >"\${CLIENT_CONF}" <<CLICONF
-[Interface]
-PrivateKey = \${CLIENT_PRIV}
-Address = \${WG_PREFIX}.2/32
-DNS = 1.1.1.1, 8.8.8.8
-MTU = 1280
-
-[Peer]
-PublicKey = \${SERVER_PUB}
-AllowedIPs = 0.0.0.0/0, ::/0
-Endpoint = \${ENDPOINT}
-PersistentKeepalive = 25
-CLICONF
-chmod 600 "\${CLIENT_CONF}"
-
-echo "出口 IPv4: \${PUBLIC_IPV4:-未知} | IPv6: \${PUBLIC_IPV6:-无}"
-echo "----------- 复制以下内容到 YG VPN 后台「WireGuard 配置」 -----------"
-cat "\${CLIENT_CONF}"
-`;
+    return [
+      "#!/usr/bin/env bash",
+      `# [演示模式占位脚本] ${name || safeId} (${safeId})`,
+      `# 参数：UDP ${port} · 网段 ${subnetPrefix}.0/24 · Endpoint ${endpointHost || "自动探测公网 IP"}`,
+      "# 正式环境由控制面后端统一下发 Ubuntu 24.04 WireGuard 部署脚本（单一权威来源）。",
+      withEnroll
+        ? "# [演示模式] 已模拟嵌入 10 分钟一次性自动注册回调（/api/v1/nodes/register）。"
+        : "# 可点击「生成自动注册脚本」签发 10 分钟一次性自动注册令牌。",
+      'echo "Demo placeholder: connect to live control plane for full deploy script."'
+    ].join("\n") + "\n";
   }
 
-  async function refreshDeployScript(fetchFromServer = false) {
+  async function refreshDeployScript() {
     const nodeId = deployNodeIdEl.value.trim() || "sg-01";
+    const name = deployNameEl.value.trim() || "新服务器";
     const port = Number(deployPortEl.value) || 51820;
     const subnetPrefix = deploySubnetEl.value.trim() || "10.66.68";
     const endpointHost = deployHostEl.value.trim();
     const safeName = `yg-vpn-deploy-${nodeId.replace(/[^a-zA-Z0-9._-]+/g, "") || "node"}.sh`;
     deployFilenameEl.textContent = safeName;
 
-    if (fetchFromServer && activeDeployStoredNodeId && state.mode === "live") {
-      try {
+    const reqSeq = ++deployScriptReqSeq;
+    if (state.mode !== "live") {
+      deployScriptOut.classList.remove("is-loading");
+      deployScriptOut.value = buildDemoDeployPlaceholder({ nodeId, name, port, subnetPrefix, endpointHost });
+      return;
+    }
+
+    deployScriptOut.classList.add("is-loading");
+    try {
+      let path;
+      if (activeDeployStoredNodeId) {
         const qs = new URLSearchParams({
           port: String(port),
           subnetPrefix,
           endpointHost
         });
-        const res = await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(activeDeployStoredNodeId)}/deploy-script?${qs}`);
-        if (res?.script) {
-          deployFilenameEl.textContent = res.filename || safeName;
-          deployScriptOut.value = res.script;
-          return;
-        }
-      } catch (_) {
-        // Fall back to identical local template
+        path = `/api/v1/admin/nodes/${encodeURIComponent(activeDeployStoredNodeId)}/deploy-script?${qs}`;
+      } else {
+        const qs = new URLSearchParams({
+          id: nodeId,
+          name,
+          port: String(port),
+          subnetPrefix,
+          endpointHost
+        });
+        path = `/api/v1/admin/nodes/deploy-template?${qs}`;
+      }
+      const res = await apiRequest(path);
+      if (reqSeq !== deployScriptReqSeq) return;
+      if (res?.script) {
+        deployFilenameEl.textContent = res.filename || safeName;
+        deployScriptOut.value = res.script;
+      }
+    } catch (err) {
+      if (reqSeq !== deployScriptReqSeq) return;
+      deployScriptOut.value = `# 获取部署脚本失败：${err?.message || "请稍后重试"}\n`;
+      if (err?.status !== 401) notify(err?.message || "获取部署脚本失败");
+    } finally {
+      if (reqSeq === deployScriptReqSeq) {
+        deployScriptOut.classList.remove("is-loading");
       }
     }
-    deployScriptOut.value = buildClientSideDeployScript({ nodeId, port, subnetPrefix, endpointHost });
+  }
+
+  function scheduleRefreshDeployScript() {
+    clearTimeout(deployRefreshTimer);
+    deployRefreshTimer = setTimeout(() => {
+      if (deployDialog.open) refreshDeployScript();
+    }, 250);
   }
 
   function openDeployDialog(node = null, isStoredNode = Boolean(node)) {
+    clearTimeout(deployRefreshTimer);
     activeDeployStoredNodeId = isStoredNode && node?.id ? node.id : null;
     const nextIdx = state.nodes.length + 1;
     const defaultPrefix = `10.66.${66 + nextIdx}`;
+    deployNameEl.value = node?.name || `节点 ${nextIdx}`;
+    deployRegionEl.value = node?.regionCode && deployRegionEl.querySelector(`option[value="${node.regionCode}"]`) ? node.regionCode : "SG";
+    deployLabelEl.value = node?.serverLabel || (node ? "" : "新加坡");
     deployNodeIdEl.value = node?.id || `server-${String(nextIdx).padStart(2, "0")}`;
     deployPortEl.value = String(node?.endpointPort || 51820);
     deploySubnetEl.value = isStoredNode ? "10.66.66" : defaultPrefix;
     deployHostEl.value = node?.endpointHost || node?.exitIP || "";
+    deployEnrollBadge.hidden = true;
     document.getElementById("deploy-dialog-title").textContent = node?.name
       ? `部署脚本 · ${node.name}`
       : "新服务器部署脚本";
     deployDialog.showModal();
-    refreshDeployScript(Boolean(activeDeployStoredNodeId));
+    refreshDeployScript();
   }
 
   document.getElementById("btn-open-deploy").addEventListener("click", () => openDeployDialog(null, false));
-  [deployNodeIdEl, deployPortEl, deploySubnetEl, deployHostEl].forEach((el) => {
-    el.addEventListener("input", () => refreshDeployScript(false));
+  [deployNameEl, deployRegionEl, deployLabelEl, deployNodeIdEl, deployPortEl, deploySubnetEl, deployHostEl].forEach((el) => {
+    el.addEventListener("input", () => {
+      deployEnrollBadge.hidden = true;
+      scheduleRefreshDeployScript();
+    });
+  });
+
+  issueEnrollBtn.addEventListener("click", async () => {
+    clearTimeout(deployRefreshTimer);
+    deployScriptReqSeq += 1;
+    const body = {
+      id: deployNodeIdEl.value.trim(),
+      name: deployNameEl.value.trim() || "新服务器",
+      regionCode: deployRegionEl.value,
+      serverLabel: deployLabelEl.value.trim(),
+      port: Number(deployPortEl.value) || 51820,
+      subnetPrefix: deploySubnetEl.value.trim() || "10.66.68",
+      endpointHost: deployHostEl.value.trim(),
+      sortOrder: (state.nodes.length + 1) * 10
+    };
+    if (state.mode === "demo") {
+      deployScriptOut.classList.remove("is-loading");
+      deployScriptOut.value = buildDemoDeployPlaceholder({
+        nodeId: body.id || "sg-01",
+        name: body.name,
+        port: body.port,
+        subnetPrefix: body.subnetPrefix,
+        endpointHost: body.endpointHost
+      }, true);
+      deployEnrollBadge.hidden = false;
+      notify("已生成自动注册脚本（演示）");
+      return;
+    }
+    setButtonLoading(issueEnrollBtn, true, "生成中…");
+    deployScriptOut.classList.add("is-loading");
+    try {
+      const res = await apiRequest("/api/v1/admin/nodes/enroll-token", {
+        method: "POST",
+        body
+      });
+      if (res?.script) {
+        deployNodeIdEl.value = res.nodeId || deployNodeIdEl.value;
+        deployFilenameEl.textContent = res.filename || deployFilenameEl.textContent;
+        deployScriptOut.value = res.script;
+        deployEnrollBadge.hidden = false;
+        notify("已签发 10 分钟一次性自动注册脚本");
+      }
+    } catch (err) {
+      if (err.status !== 401) notify(err.message || "签发自动注册脚本失败");
+    } finally {
+      deployScriptOut.classList.remove("is-loading");
+      setButtonLoading(issueEnrollBtn, false);
+    }
   });
 
   document.getElementById("btn-copy-deploy").addEventListener("click", async () => {
@@ -2646,6 +2968,9 @@ cat "\${CLIENT_CONF}"
   document.getElementById("btn-deploy-to-add").addEventListener("click", () => {
     const prefill = {
       id: deployNodeIdEl.value.trim(),
+      name: deployNameEl.value.trim(),
+      regionCode: deployRegionEl.value,
+      serverLabel: deployLabelEl.value.trim(),
       endpointHost: deployHostEl.value.trim(),
       endpointPort: Number(deployPortEl.value) || 51820
     };
@@ -2702,14 +3027,15 @@ cat "\${CLIENT_CONF}"
       closeDialogSmooth(confirmDialog);
       return;
     }
-    confirmOkBtn.disabled = true;
+    setButtonLoading(confirmOkBtn, true, "处理中…");
     try {
       await fn();
       state.pendingConfirm = null;
       closeDialogSmooth(confirmDialog);
     } catch (err) {
-      confirmOkBtn.disabled = false;
       if (err.status !== 401) notify(err.message || "操作失败");
+    } finally {
+      setButtonLoading(confirmOkBtn, false);
     }
   });
 
@@ -2816,12 +3142,15 @@ cat "\${CLIENT_CONF}"
         return;
       }
 
-      // Restore session strictly via HttpOnly cookie backed by PostgreSQL `admin_sessions`.
+      // Restore session via silent 200 probe (zero console 401 noise when logged out).
       try {
-        await loadBootstrap(true, { silentAuth: true });
-        loadAuditLogs(true);
-        switchTab(state.activeTab);
-        showScreen("console");
+        const authed = await loadBootstrap(true, { probe: true, silentAuth: true, silentProgress: true });
+        if (authed) {
+          switchTab(state.activeTab);
+          showScreen("console");
+        } else {
+          showScreen("login");
+        }
       } catch (err) {
         if (err && (err.status === 401 || err.status === 403)) {
           clearSessionAndReturnToLogin("");

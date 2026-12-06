@@ -1003,10 +1003,15 @@ describe("Cloudflare Worker Control Plane API", () => {
     const cookiePair = setCookie.split(";")[0]!;
 
     // Simulated reload: no Authorization header, only HttpOnly cookie
-    const bootRes = await h.req("GET", "/api/v1/admin/bootstrap", {
+    const probeUnauth = await h.req("GET", "/api/v1/admin/bootstrap?probe=1");
+    expect(probeUnauth.status).toBe(200);
+    expect(probeUnauth.json["authenticated"]).toBe(false);
+
+    const bootRes = await h.req("GET", "/api/v1/admin/bootstrap?probe=1", {
       headers: { Cookie: cookiePair },
     });
     expect(bootRes.status).toBe(200);
+    expect(bootRes.json["authenticated"]).toBe(true);
     expect((bootRes.json["currentUser"] as Record<string, unknown>)["username"]).toBe("winjay");
 
     // Logout using cookie clears cookie with Max-Age=0 and immediately revokes PG session
@@ -1505,6 +1510,260 @@ describe("Cloudflare Worker Control Plane API", () => {
     expect(String(deployRes.json["script"])).toContain("WG_PORT='51821'");
     expect(String(deployRes.json["script"])).toContain("WG_PREFIX='10.66.69'");
     expect(String(deployRes.json["script"])).toContain("systemctl enable --now \"wg-quick@${WG_IFACE}\"");
+  });
+
+  it("issues one-time 10m enroll token, embeds auto-register in script, registers node once, and blocks replay/expiry", async () => {
+    const h = makeHarness();
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    const cookie = (login.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    const enrollRes = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "sg-auto-01",
+        name: "新加坡 1",
+        regionCode: "SG",
+        serverLabel: "新加坡",
+        port: 51822,
+        subnetPrefix: "10.66.70",
+      },
+    });
+    expect(enrollRes.status).toBe(201);
+    const token = String(enrollRes.json["token"]);
+    expect(token.startsWith("ygen_")).toBe(true);
+    expect(enrollRes.json["expiresIn"]).toBe(600);
+    expect(String(enrollRes.json["script"])).toContain("/api/v1/nodes/register");
+    expect(String(enrollRes.json["script"])).toContain(`ENROLL_TOKEN='${token}'`);
+
+    // Invalid WG config does not burn token
+    const badReg = await h.req("POST", "/api/v1/nodes/register", {
+      token,
+      body: { wireGuardConfig: "not-valid-wg" },
+    });
+    expect(badReg.status).toBe(400);
+
+    // Valid registration creates node in DB and consumes token
+    const okReg = await h.req("POST", "/api/v1/nodes/register", {
+      token,
+      body: {
+        exitIP: "198.51.100.55",
+        endpointHost: "198.51.100.55",
+        endpointPort: 51822,
+        wireGuardConfig: SAMPLE_WG,
+      },
+    });
+    expect(okReg.status).toBe(201);
+    expect((okReg.json["node"] as Record<string, unknown>)["id"]).toBe("sg-auto-01");
+    expect((okReg.json["node"] as Record<string, unknown>)["exitIP"]).toBe("198.51.100.55");
+
+    // Replay fails with 401
+    const replay = await h.req("POST", "/api/v1/nodes/register", {
+      token,
+      body: { wireGuardConfig: SAMPLE_WG },
+    });
+    expect(replay.status).toBe(401);
+
+    // Expired token fails with 401
+    const enroll2 = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: { id: "us-exp-01", name: "美国 1", regionCode: "US" },
+    });
+    h.advanceMs(601 * 1000);
+    const expiredReg = await h.req("POST", "/api/v1/nodes/register", {
+      token: String(enroll2.json["token"]),
+      body: { wireGuardConfig: SAMPLE_WG },
+    });
+    expect(expiredReg.status).toBe(401);
+  });
+
+  it("serves deploy-template with python3, avoids Chinese-name ID collisions, blocks overwrite by default, and preserves extraProxiesYAML/relay on allowOverwrite", async () => {
+    const h = makeHarness();
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    const cookie = (login.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // 1. GET /api/v1/admin/nodes/deploy-template (auth required, returns 200 & includes python3)
+    const unauthTpl = await h.req("GET", "/api/v1/admin/nodes/deploy-template");
+    expect(unauthTpl.status).toBe(401);
+
+    const wrongMethodTpl = await h.req("POST", "/api/v1/admin/nodes/deploy-template", {
+      headers: { Cookie: cookie },
+    });
+    expect(wrongMethodTpl.status).toBe(405);
+
+    const tplRes = await h.req(
+      "GET",
+      "/api/v1/admin/nodes/deploy-template?id=jp-tpl-01&name=%E6%97%A5%E6%9C%AC%E6%A8%A1%E6%9D%BF&port=51828&subnetPrefix=10.66.77&endpointHost=jp.example.com",
+      { headers: { Cookie: cookie } }
+    );
+    expect(tplRes.status).toBe(200);
+    expect(tplRes.json["filename"]).toBe("yg-vpn-deploy-jp-tpl-01.sh");
+    expect(tplRes.json["nodeId"]).toBe("jp-tpl-01");
+    expect(tplRes.json["port"]).toBe(51828);
+    expect(tplRes.json["subnetPrefix"]).toBe("10.66.77");
+    expect(tplRes.json["endpointHost"]).toBe("jp.example.com");
+    const tplScript = String(tplRes.json["script"]);
+    expect(tplScript).toContain("apt-get install -y -qq wireguard wireguard-tools iptables iproute2 curl python3");
+    expect(tplScript).toContain("WG_PORT='51828'");
+    expect(tplScript).toContain("WG_PREFIX='10.66.77'");
+    expect(tplScript).toContain("PREFERRED_HOST='jp.example.com'");
+
+    // 2. Chinese name without explicit id uses region prefix and appends random suffix on collision
+    const cnEnroll1 = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: { name: "新加坡 1", regionCode: "SG" },
+    });
+    expect(cnEnroll1.status).toBe(201);
+    const cnNodeId1 = String(cnEnroll1.json["nodeId"]);
+    expect(cnNodeId1.startsWith("sg-node")).toBe(true);
+    expect(cnNodeId1).not.toBe("1");
+    expect(cnNodeId1).not.toBe("node");
+
+    const cnReg1 = await h.req("POST", "/api/v1/nodes/register", {
+      token: String(cnEnroll1.json["token"]),
+      body: { exitIP: "198.51.100.11", wireGuardConfig: SAMPLE_WG },
+    });
+    expect(cnReg1.status).toBe(201);
+
+    const cnEnroll2 = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: { name: "新加坡 1", regionCode: "SG" },
+    });
+    expect(cnEnroll2.status).toBe(201);
+    const cnNodeId2 = String(cnEnroll2.json["nodeId"]);
+    expect(cnNodeId2).not.toBe(cnNodeId1);
+    expect(cnNodeId2.startsWith(`${cnNodeId1}-`)).toBe(true);
+
+    const cnReg2 = await h.req("POST", "/api/v1/nodes/register", {
+      token: String(cnEnroll2.json["token"]),
+      body: { exitIP: "198.51.100.12", wireGuardConfig: SAMPLE_WG },
+    });
+    expect(cnReg2.status).toBe(201);
+
+    // 3. Existing node with extraProxiesYAML & relay: default enroll blocks overwrite (409 node_exists)
+    const createProtected = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "sg-protected-01",
+        name: "新加坡主力",
+        regionCode: "SG",
+        serverLabel: "新加坡",
+        exitIP: "198.51.100.10",
+        wireGuardConfig: SAMPLE_WG,
+        extraProxiesYAML: SAMPLE_EXTRA_YAML,
+        relay: { host: "relay.example.com", user: "ops", port: 2222 },
+      },
+    });
+    expect(createProtected.status).toBe(201);
+
+    const noOverwriteEnroll = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: { id: "sg-protected-01", name: "恶意覆盖", regionCode: "SG" },
+    });
+    expect(noOverwriteEnroll.status).toBe(201);
+    expect(noOverwriteEnroll.json["allowOverwrite"]).toBe(false);
+
+    const conflictReg = await h.req("POST", "/api/v1/nodes/register", {
+      token: String(noOverwriteEnroll.json["token"]),
+      body: { exitIP: "203.0.113.99", wireGuardConfig: SAMPLE_WG },
+    });
+    expect(conflictReg.status).toBe(409);
+    expect((conflictReg.json["error"] as Record<string, unknown>)["code"]).toBe("node_exists");
+    expect(String((conflictReg.json["error"] as Record<string, unknown>)["message"])).toContain("已存在");
+
+    const afterConflict = await h.req(
+      "GET",
+      "/api/v1/admin/nodes/sg-protected-01?includeConfig=1",
+      { headers: { Cookie: cookie } }
+    );
+    expect(afterConflict.status).toBe(200);
+    const intactNode = afterConflict.json["node"] as Record<string, unknown>;
+    expect(intactNode["name"]).toBe("新加坡主力");
+    expect(intactNode["exitIP"]).toBe("198.51.100.10");
+    expect(intactNode["extraProxiesYAML"]).toBe(SAMPLE_EXTRA_YAML);
+    expect(intactNode["relay"]).toEqual({ host: "relay.example.com", user: "ops", port: 2222 });
+
+    // 4. allowOverwrite: true updates WG/exitIP while preserving extraProxiesYAML & relay
+    const overwriteEnroll = await h.req("POST", "/api/v1/admin/nodes/enroll-token", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "sg-protected-01",
+        name: "新加坡主力 V2",
+        regionCode: "SG",
+        allowOverwrite: true,
+      },
+    });
+    expect(overwriteEnroll.status).toBe(201);
+    expect(overwriteEnroll.json["allowOverwrite"]).toBe(true);
+
+    const overwriteReg = await h.req("POST", "/api/v1/nodes/register", {
+      token: String(overwriteEnroll.json["token"]),
+      body: {
+        exitIP: "198.51.100.99",
+        endpointHost: "198.51.100.99",
+        endpointPort: 51829,
+        wireGuardConfig: SAMPLE_WG,
+      },
+    });
+    expect(overwriteReg.status).toBe(201);
+
+    const afterOverwrite = await h.req(
+      "GET",
+      "/api/v1/admin/nodes/sg-protected-01?includeConfig=1",
+      { headers: { Cookie: cookie } }
+    );
+    expect(afterOverwrite.status).toBe(200);
+    const updatedNode = afterOverwrite.json["node"] as Record<string, unknown>;
+    expect(updatedNode["name"]).toBe("新加坡主力 V2");
+    expect(updatedNode["exitIP"]).toBe("198.51.100.99");
+    expect(updatedNode["endpointPort"]).toBe(51829);
+    expect(updatedNode["extraProxiesYAML"]).toBe(SAMPLE_EXTRA_YAML);
+    expect(updatedNode["relay"]).toEqual({ host: "relay.example.com", user: "ops", port: 2222 });
+    expect(updatedNode["protocols"]).toContain("Hysteria2");
+
+    // 5. Admin login does not invalidate existing bootstrap cache and still writes audit log
+    const bootWarm = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(bootWarm.status).toBe(200);
+    expect(bootWarm.headers.get("X-YG-Cache")).toBe("MISS");
+
+    const login2 = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    expect(login2.status).toBe(200);
+    const cookie2 = (login2.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    const bootAfterLogin = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie2 },
+    });
+    expect(bootAfterLogin.status).toBe(200);
+    expect(bootAfterLogin.headers.get("X-YG-Cache")).toBe("HIT");
+
+    const auditRes = await h.req("GET", "/api/v1/admin/audit?action=auth.admin_login", {
+      headers: { Cookie: cookie2 },
+    });
+    expect(auditRes.status).toBe(200);
+    expect((auditRes.json["logs"] as unknown[]).length).toBeGreaterThanOrEqual(2);
   });
 });
 

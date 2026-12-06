@@ -151,6 +151,30 @@ export function scheduleBackground(
   }
 }
 
+export async function runDeferred(
+  c: Context<{ Bindings: WorkerEnv }>,
+  task: Promise<unknown>
+): Promise<void> {
+  const safeTask = task.catch((err: unknown) => {
+    console.error(
+      JSON.stringify({
+        message: "background_task_error",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+  });
+  try {
+    const execCtx = c.executionCtx;
+    if (execCtx && typeof execCtx.waitUntil === "function") {
+      execCtx.waitUntil(safeTask);
+      return;
+    }
+  } catch {
+    // Fall through to await in test environments without ExecutionContext.
+  }
+  await safeTask;
+}
+
 export function getStringField(
   obj: Record<string, unknown>,
   key: string

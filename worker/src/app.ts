@@ -13,7 +13,6 @@ import {
   handleAdminDeleteAdmin,
   handleAdminDeleteNode,
   handleAdminGetNode,
-  handleAdminGetNodeDeployScript,
   handleAdminGrantAccountNode,
   handleAdminListAdmins,
   handleAdminListNodes,
@@ -26,6 +25,12 @@ import {
   handleAdminUpdateAdmin,
   handleAdminUpdateNode,
 } from "./handlers/admin.js";
+import {
+  handleAdminCreateNodeEnrollToken,
+  handleAdminGetNodeDeployScript,
+  handleAdminGetNodeDeployTemplate,
+  handleNodeRegisterByToken,
+} from "./handlers/node-deploy.js";
 import {
   handleClientRevokeDevice,
   handleClientSync,
@@ -71,7 +76,16 @@ const KNOWN_API_METHODS: ReadonlyArray<{
     pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/devices\/[^/]+$/,
     methods: new Set(["DELETE"]),
   },
+  { pattern: /^\/api\/v1\/nodes\/register$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/admin\/nodes$/, methods: new Set(["GET", "POST"]) },
+  {
+    pattern: /^\/api\/v1\/admin\/nodes\/deploy-template$/,
+    methods: new Set(["GET"]),
+  },
+  {
+    pattern: /^\/api\/v1\/admin\/nodes\/enroll-token$/,
+    methods: new Set(["POST"]),
+  },
   {
     pattern: /^\/api\/v1\/admin\/nodes\/[^/]+$/,
     methods: new Set(["GET", "PATCH", "DELETE"]),
@@ -253,8 +267,17 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
     "/api/v1/admin/accounts/:id/devices/:deviceId",
     withServices(handleAdminRevokeAccountDevice)
   );
+  app.post("/api/v1/nodes/register", withServices(handleNodeRegisterByToken));
   app.get("/api/v1/admin/nodes", withServices(handleAdminListNodes));
   app.post("/api/v1/admin/nodes", withServices(handleAdminCreateNode));
+  app.get(
+    "/api/v1/admin/nodes/deploy-template",
+    withServices(handleAdminGetNodeDeployTemplate)
+  );
+  app.post(
+    "/api/v1/admin/nodes/enroll-token",
+    withServices(handleAdminCreateNodeEnrollToken)
+  );
   app.get("/api/v1/admin/nodes/:id", withServices(handleAdminGetNode));
   app.get(
     "/api/v1/admin/nodes/:id/deploy-script",

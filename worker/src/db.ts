@@ -1,4 +1,4 @@
-import { Pool, type PoolClient } from "@neondatabase/serverless";
+import { neon, Pool, type PoolClient } from "@neondatabase/serverless";
 import type {
   AdminAccountView,
   AdminCurrentUserView,
@@ -75,17 +75,28 @@ export type PgCacheGetResult<T> =
   | { hit: false };
 
 export class NeonDatabase implements DbPool {
-  private readonly pool: Pool;
+  private readonly connectionString: string;
+  private readonly httpSql: ReturnType<typeof neon<false, true>>;
+  private pool: Pool | null = null;
 
   constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+    this.connectionString = connectionString;
+    // Use low-latency HTTP fetch for single queries; only open a WebSocket Pool for multi-statement transactions.
+    this.httpSql = neon(connectionString, { fullResults: true });
+  }
+
+  private getPool(): Pool {
+    if (!this.pool) {
+      this.pool = new Pool({ connectionString: this.connectionString });
+    }
+    return this.pool;
   }
 
   async query<T = Record<string, unknown>>(
     sql: string,
     params: readonly unknown[] = []
   ): Promise<QueryResult<T>> {
-    const res = await this.pool.query(sql, [...params]);
+    const res = await this.httpSql.query(sql, [...params]);
     return {
       rows: res.rows as T[],
       rowCount: res.rowCount ?? res.rows.length,
@@ -93,7 +104,7 @@ export class NeonDatabase implements DbPool {
   }
 
   async withTransaction<T>(fn: (tx: DbQueryable) => Promise<T>): Promise<T> {
-    const client: PoolClient = await this.pool.connect();
+    const client: PoolClient = await this.getPool().connect();
     const tx: DbQueryable = {
       async query<R = Record<string, unknown>>(
         sql: string,
@@ -125,12 +136,16 @@ export class NeonDatabase implements DbPool {
 
   async pingLatency(): Promise<number> {
     const start = Date.now();
-    await this.pool.query("SELECT 1");
+    await this.httpSql.query("SELECT 1", []);
     return Date.now() - start;
   }
 
   async close(): Promise<void> {
-    await this.pool.end();
+    if (this.pool) {
+      const p = this.pool;
+      this.pool = null;
+      await p.end();
+    }
   }
 }
 

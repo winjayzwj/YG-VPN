@@ -532,6 +532,22 @@ export class InMemoryControlPlaneDb implements DbPool {
         return { rows: [], rowCount: 1 };
       }
 
+      if (
+        s ===
+        "DELETE FROM app_cache WHERE cache_key = $1 AND namespace = $2 AND expires_at > NOW() RETURNING payload"
+      ) {
+        const [key, ns] = params as [string, string];
+        const idx = this.state.appCache.findIndex(
+          (item) =>
+            item.cache_key === key &&
+            item.namespace === ns &&
+            new Date(item.expires_at).getTime() > nowMs
+        );
+        if (idx === -1) return { rows: [], rowCount: 0 };
+        const [removed] = this.state.appCache.splice(idx, 1);
+        return { rows: [{ payload: removed!.payload }], rowCount: 1 };
+      }
+
       if (s === "DELETE FROM app_cache WHERE cache_key = $1") {
         const key = String(params[0]);
         const before = this.state.appCache.length;
@@ -912,6 +928,71 @@ export class InMemoryControlPlaneDb implements DbPool {
           ).length,
         }));
       return { rows, rowCount: rows.length };
+    }
+
+    // INSERT INTO nodes ... ON CONFLICT (id) DO UPDATE (auto-enroll)
+    if (
+      s.startsWith("INSERT INTO nodes (") &&
+      s.includes("ON CONFLICT (id) DO UPDATE")
+    ) {
+      const [
+        id,
+        name,
+        regionCode,
+        serverLabel,
+        exitIP,
+        protocols,
+        wgConfig,
+        endpointHost,
+        endpointPort,
+        sortOrder,
+      ] = params as [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string[],
+        string,
+        string | null,
+        number | null,
+        number,
+      ];
+      const existing = this.state.nodes.find((n) => n.id === id);
+      if (existing) {
+        existing.name = name;
+        existing.region_code = regionCode;
+        existing.server_label = serverLabel;
+        existing.exit_ip = exitIP;
+        existing.status = "online";
+        existing.protocols = [...protocols];
+        existing.wireguard_config = wgConfig;
+        existing.endpoint_host = endpointHost;
+        existing.endpoint_port = endpointPort;
+        existing.updated_at = now;
+        return { rows: [existing], rowCount: 1 };
+      }
+      const row: NodeRow = {
+        id,
+        name,
+        region_code: regionCode,
+        server_label: serverLabel,
+        exit_ip: exitIP,
+        status: "online",
+        latency_ms: null,
+        protocols: [...protocols],
+        wireguard_config: wgConfig,
+        extra_proxies_yaml: null,
+        protocol_type: null,
+        endpoint_host: endpointHost,
+        endpoint_port: endpointPort,
+        relay_json: null,
+        sort_order: sortOrder,
+        created_at: now,
+        updated_at: now,
+      };
+      this.state.nodes.push(row);
+      return { rows: [row], rowCount: 1 };
     }
 
     // INSERT INTO nodes

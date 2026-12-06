@@ -15,6 +15,9 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <!-- Global Top Liquid Glass Progress Bar -->
+  <div class="lg-topbar-progress" id="lg-topbar-progress" aria-hidden="true"></div>
+
   <!-- Ambient Liquid Glass Backdrop Orbs (compositor-only, pointer-events: none) -->
   <div class="ambient-bg" aria-hidden="true">
     <span class="ambient-orb orb-a"></span>
@@ -185,6 +188,7 @@
                 <span class="profile-role" id="admin-role">管理员</span>
               </span>
               <svg class="profile-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><polyline points="6 15 12 9 18 15"/></svg>
+              <span class="lg-spinner lg-spinner-sm profile-spinner" aria-hidden="true"></span>
             </button>
             <div class="lg-menu-card drop-up" id="profile-menu" data-align="start" role="menu" aria-label="管理员菜单">
               <div class="lg-menu-label" id="admin-email-label">admin@ygvpn.example</div>
@@ -329,6 +333,30 @@
             <div id="admins-list"></div>
             <div class="list-footer">
               <span id="admins-summary-text"></span>
+            </div>
+          </div>
+
+          <div class="ops-grid">
+            <div class="lg-glass list-card">
+              <div class="sub-card-head">
+                <h2>在线会话</h2>
+                <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-refresh-sessions">刷新</button>
+              </div>
+              <div id="sessions-list"></div>
+            </div>
+
+            <div class="lg-glass list-card">
+              <div class="sub-card-head">
+                <h2>热数据缓存</h2>
+                <div class="field-actions">
+                  <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-refresh-cache">刷新</button>
+                  <button type="button" class="lg-button" data-size="sm" data-destructive="true" id="btn-purge-cache">清空全部</button>
+                </div>
+              </div>
+              <div id="cache-stats-list"></div>
+              <div class="list-footer">
+                <span id="cache-summary-text"></span>
+              </div>
             </div>
           </div>
         </section>
@@ -553,6 +581,29 @@
     <div class="dlg-body">
       <div class="field-grid-3">
         <div class="field">
+          <label for="deploy-name">节点名称</label>
+          <input id="deploy-name" type="text" class="lg-input" value="新加坡 1" placeholder="新加坡 1" />
+        </div>
+        <div class="field">
+          <label for="deploy-region">地区</label>
+          <select id="deploy-region" class="lg-input lg-select">
+            <option value="SG">SG · 新加坡</option>
+            <option value="JP">JP · 日本</option>
+            <option value="US">US · 美国</option>
+            <option value="HK">HK · 香港</option>
+            <option value="TW">TW · 台湾</option>
+            <option value="KR">KR · 韩国</option>
+            <option value="GB">GB · 英国</option>
+            <option value="DE">DE · 德国</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="deploy-label">机房</label>
+          <input id="deploy-label" type="text" class="lg-input" value="新加坡" placeholder="新加坡" />
+        </div>
+      </div>
+      <div class="field-grid-3">
+        <div class="field">
           <label for="deploy-node-id">节点 ID</label>
           <input id="deploy-node-id" type="text" class="lg-input mono" value="sg-01" spellcheck="false" />
         </div>
@@ -572,13 +623,17 @@
       <div class="field" style="margin-bottom:0;">
         <div class="field-label-row">
           <label for="deploy-script-output">Ubuntu 24.04 一键初始化脚本</label>
-          <span class="mono" style="font-size:11.5px;color:var(--lg-subtle);" id="deploy-script-filename">yg-vpn-deploy.sh</span>
+          <div class="field-actions">
+            <span class="ms-badge green" id="deploy-enroll-badge" hidden>已嵌入自动注册 (10 分钟)</span>
+            <span class="mono" style="font-size:11.5px;color:var(--lg-subtle);" id="deploy-script-filename">yg-vpn-deploy.sh</span>
+          </div>
         </div>
-        <textarea id="deploy-script-output" class="lg-input lg-textarea mono deploy-code" rows="11" readonly spellcheck="false"></textarea>
+        <textarea id="deploy-script-output" class="lg-input lg-textarea mono deploy-code" rows="10" readonly spellcheck="false"></textarea>
       </div>
     </div>
     <div class="dlg-foot">
-      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-deploy-to-add" style="margin-right:auto;">填入新增服务器</button>
+      <button type="button" class="lg-button" data-size="sm" id="btn-issue-enroll" style="margin-right:auto;">生成自动注册脚本</button>
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-deploy-to-add">手动导入</button>
       <button type="button" class="lg-button" data-size="sm" id="btn-download-deploy">下载 .sh</button>
       <button type="button" class="lg-button" data-size="sm" data-variant="filled" id="btn-copy-deploy">复制脚本</button>
     </div>

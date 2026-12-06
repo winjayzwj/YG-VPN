@@ -41,6 +41,7 @@ import {
   jsonError,
   jsonOk,
   readJsonObject,
+  runDeferred,
   scheduleBackground,
 } from "../http.js";
 import type {
@@ -64,7 +65,6 @@ import {
   cleanProtocols,
   dedupeStrings,
   extractExtraProxyMeta,
-  extractWGAddressIPv4,
   extractWGEndpoint,
   formatRFC3339,
   formatRFC3339Nullable,
@@ -272,8 +272,13 @@ export async function handleAdminBootstrap(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
 ): Promise<Response> {
+  const isProbe = c.req.query("probe") === "1";
   const auth = await authenticateAdmin(c, services);
   if (!auth.ok) {
+    // Silent boot probe returns 200 { authenticated: false } so DevTools logs zero 401 errors on login screen.
+    if (isProbe && (auth.response.status === 401 || auth.response.status === 403)) {
+      return jsonOk(c, { authenticated: false }, 200);
+    }
     return auth.response;
   }
 
@@ -297,6 +302,7 @@ export async function handleAdminBootstrap(
       return jsonOk(
         c,
         {
+          authenticated: true,
           currentUser: adminToCurrentUser(auth.admin),
           admins: cached.value.admins,
           nodes: cached.value.nodes,
@@ -415,21 +421,25 @@ export async function handleAdminBootstrap(
       },
     };
 
-    await Promise.all([
-      pgCacheSet(
-        db,
-        CACHE_KEY_BOOTSTRAP,
-        CACHE_NS_BOOTSTRAP,
-        payload,
-        CACHE_TTL_BOOTSTRAP_SEC
-      ),
-      pgCachePurgeExpired(db),
-    ]);
+    await runDeferred(
+      c,
+      Promise.all([
+        pgCacheSet(
+          db,
+          CACHE_KEY_BOOTSTRAP,
+          CACHE_NS_BOOTSTRAP,
+          payload,
+          CACHE_TTL_BOOTSTRAP_SEC
+        ),
+        pgCachePurgeExpired(db),
+      ])
+    );
 
     c.header("X-YG-Cache", "MISS");
     return jsonOk(
       c,
       {
+        authenticated: true,
         currentUser: adminToCurrentUser(auth.admin),
         ...payload,
       },
@@ -1902,214 +1912,6 @@ export async function handleAdminGetNode(
     return jsonOk(c, { node: nodePayload }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "读取节点详情失败");
-  }
-}
-
-function sanitizeShellLiteral(raw: string, fallback: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9._:/\-[\]]+/g, "").slice(0, 96);
-  return cleaned || fallback;
-}
-
-function buildServerDeployScript(params: {
-  nodeId: string;
-  nodeName: string;
-  port: number;
-  subnetPrefix: string;
-  endpointHost: string;
-}): string {
-  const safeId = sanitizeShellLiteral(params.nodeId, "yg-node");
-  const safePort = Number.isInteger(params.port) && params.port >= 1 && params.port <= 65535 ? params.port : 51820;
-  const safePrefix = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(params.subnetPrefix)
-    ? params.subnetPrefix
-    : "10.66.68";
-  const safeHost = sanitizeShellLiteral(params.endpointHost, "");
-  const safeLabel = params.nodeName.replace(/[\r\n`$"\\]/g, "").slice(0, 48) || safeId;
-
-  return `#!/usr/bin/env bash
-# YG VPN Server Bootstrap · ${safeLabel} (${safeId})
-# Target: Ubuntu 24.04 LTS (root)
-set -euo pipefail
-
-if [ "$(id -u)" -ne 0 ]; then
-  echo "请使用 root 权限执行（sudo bash ...）" >&2
-  exit 1
-fi
-
-NODE_ID='${safeId}'
-WG_IFACE='wg0'
-WG_PORT='${safePort}'
-WG_PREFIX='${safePrefix}'
-PREFERRED_HOST='${safeHost}'
-
-if [ -f "/etc/wireguard/\${WG_IFACE}.conf" ]; then
-  echo "检测到 /etc/wireguard/\${WG_IFACE}.conf 已存在，为避免覆盖现有配置已中止。" >&2
-  echo "如需重装请先备份：mv /etc/wireguard/\${WG_IFACE}.conf /etc/wireguard/\${WG_IFACE}.conf.bak" >&2
-  exit 1
-fi
-
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq wireguard wireguard-tools iptables iproute2 curl
-
-cat >/etc/sysctl.d/99-yg-vpn.conf <<'SYSCTL'
-net.ipv4.ip_forward=1
-net.ipv6.conf.all.forwarding=1
-SYSCTL
-sysctl --system >/dev/null
-
-DEFAULT_IF="$(ip -4 route show default | awk 'NR==1{print $5}')"
-if [ -z "\${DEFAULT_IF}" ]; then
-  echo "无法自动识别默认出口网卡" >&2
-  exit 1
-fi
-
-PUBLIC_IPV4="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || ip -4 -o addr show dev "\${DEFAULT_IF}" scope global | awk '{print $4}' | cut -d/ -f1 | head -n1)"
-PUBLIC_IPV6="$(curl -6 -fsS --max-time 8 https://api6.ipify.org 2>/dev/null || ip -6 -o addr show dev "\${DEFAULT_IF}" scope global | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
-
-umask 077
-mkdir -p /etc/wireguard
-SERVER_PRIV="$(wg genkey)"
-SERVER_PUB="$(printf '%s' "\${SERVER_PRIV}" | wg pubkey)"
-CLIENT_PRIV="$(wg genkey)"
-CLIENT_PUB="$(printf '%s' "\${CLIENT_PRIV}" | wg pubkey)"
-
-cat >"/etc/wireguard/\${WG_IFACE}.conf" <<WGCONF
-[Interface]
-Address = \${WG_PREFIX}.1/24
-ListenPort = \${WG_PORT}
-PrivateKey = \${SERVER_PRIV}
-SaveConfig = false
-PostUp = iptables -t nat -A POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT
-PostDown = iptables -t nat -D POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT
-
-[Peer]
-PublicKey = \${CLIENT_PUB}
-AllowedIPs = \${WG_PREFIX}.2/32
-WGCONF
-
-chmod 600 "/etc/wireguard/\${WG_IFACE}.conf"
-systemctl enable --now "wg-quick@\${WG_IFACE}"
-
-if [ -n "\${PREFERRED_HOST}" ]; then
-  case "\${PREFERRED_HOST}" in
-    *:*) ENDPOINT="[\${PREFERRED_HOST}]:\${WG_PORT}" ;;
-    *)   ENDPOINT="\${PREFERRED_HOST}:\${WG_PORT}" ;;
-  esac
-elif [ -n "\${PUBLIC_IPV6}" ]; then
-  ENDPOINT="[\${PUBLIC_IPV6}]:\${WG_PORT}"
-else
-  ENDPOINT="\${PUBLIC_IPV4}:\${WG_PORT}"
-fi
-
-CLIENT_CONF="/root/yg-vpn-\${NODE_ID}-client.conf"
-cat >"\${CLIENT_CONF}" <<CLICONF
-[Interface]
-PrivateKey = \${CLIENT_PRIV}
-Address = \${WG_PREFIX}.2/32
-DNS = 1.1.1.1, 8.8.8.8
-MTU = 1280
-
-[Peer]
-PublicKey = \${SERVER_PUB}
-AllowedIPs = 0.0.0.0/0, ::/0
-Endpoint = \${ENDPOINT}
-PersistentKeepalive = 25
-CLICONF
-chmod 600 "\${CLIENT_CONF}"
-
-echo "============================================================"
-echo "YG VPN 节点部署完成"
-echo "出口 IPv4 : \${PUBLIC_IPV4:-未检测到}"
-echo "出口 IPv6 : \${PUBLIC_IPV6:-未检测到}"
-echo "服务端公钥: \${SERVER_PUB}"
-echo "客户端配置已保存至: \${CLIENT_CONF}"
-echo "----------- 复制以下内容到 YG VPN 后台「WireGuard 配置」 -----------"
-cat "\${CLIENT_CONF}"
-echo "------------------------------------------------------------"
-`;
-}
-
-// GET /api/v1/admin/nodes/:id/deploy-script
-export async function handleAdminGetNodeDeployScript(
-  c: Context<{ Bindings: WorkerEnv }>,
-  services: RuntimeServices
-): Promise<Response> {
-  const auth = await authenticateAdmin(c, services);
-  if (!auth.ok) {
-    return auth.response;
-  }
-
-  const nodeId = (c.req.param("id") ?? "").trim();
-  const nodeIdErr = validateNodeId(nodeId);
-  if (nodeIdErr) {
-    return jsonError(c, 400, "bad_request", nodeIdErr);
-  }
-
-  const db = services.getDb();
-  try {
-    const res = await db.query<NodeRow>(
-      `SELECT ${NODE_SELECT_COLS} FROM nodes WHERE id = $1`,
-      [nodeId]
-    );
-    const row = res.rows[0];
-    if (!row) {
-      return jsonError(c, 404, "not_found", "节点不存在");
-    }
-
-    const rawPort = Number(c.req.query("port") ?? row.endpoint_port ?? 51820);
-    const port =
-      Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
-        ? rawPort
-        : 51820;
-
-    const existingAddr = extractWGAddressIPv4(row.wireguard_config ?? "");
-    const derivedPrefix = existingAddr ? existingAddr.join(".") : "10.66.68";
-    const queryPrefix = (c.req.query("subnetPrefix") ?? "").trim();
-    const subnetPrefix = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(queryPrefix)
-      ? queryPrefix
-      : derivedPrefix;
-
-    const endpointHost = (
-      c.req.query("endpointHost") ??
-      row.endpoint_host ??
-      row.exit_ip ??
-      ""
-    ).trim();
-
-    const script = buildServerDeployScript({
-      nodeId: row.id,
-      nodeName: row.name,
-      port,
-      subnetPrefix,
-      endpointHost,
-    });
-    const filename = `yg-vpn-deploy-${sanitizeShellLiteral(row.id, "node")}.sh`;
-
-    if (c.req.query("format") === "sh") {
-      return new Response(script, {
-        status: 200,
-        headers: {
-          "Content-Type": "text/x-shellscript; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${filename}"`,
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    return jsonOk(
-      c,
-      {
-        nodeId: row.id,
-        filename,
-        port,
-        subnetPrefix,
-        endpointHost,
-        script,
-      },
-      200
-    );
-  } catch {
-    return jsonError(c, 500, "internal_error", "生成部署脚本失败");
   }
 }
 
