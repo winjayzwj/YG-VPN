@@ -38,6 +38,15 @@ if [[ "$geo_count" -eq 0 ]]; then
     exit 1
 fi
 
+if [[ -d "$SRCROOT/Assets/DefaultNodes" ]]; then
+    default_nodes_dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/DefaultNodes"
+    mkdir -p "$default_nodes_dst"
+    for node_pkg in "$SRCROOT/Assets/DefaultNodes"/*.ygnode; do
+        [[ -f "$node_pkg" ]] || continue
+        /usr/bin/install -m 644 "$node_pkg" "$default_nodes_dst/$(basename "$node_pkg")"
+    done
+fi
+
 if [[ "${CODE_SIGNING_ALLOWED:-YES}" != NO && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]]; then
     /usr/bin/codesign --force --options runtime --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$binary"
     /usr/bin/codesign --force --options runtime --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$mihomo_dst"

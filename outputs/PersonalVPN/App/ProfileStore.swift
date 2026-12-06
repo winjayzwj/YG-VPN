@@ -17,6 +17,7 @@ struct ProfileStore {
     func load() throws -> VPNNodeCatalog {
         var catalog = VPNNodeCatalog.initial
         var migrated = false
+        var loadedFromKeychain = false
         // Local builds use the login keychain. Also read profiles saved by an earlier entitled build.
         for protected in [false, true] {
             var request = query(protected: protected)
@@ -27,7 +28,11 @@ struct ProfileStore {
             if status == errSecItemNotFound || (protected && status == errSecMissingEntitlement) { continue }
             guard status == errSecSuccess, let data = item as? Data else { throw KeychainError(status: status) }
             catalog = try VPNNodeCatalog.decode(data) { migrated = true }
+            loadedFromKeychain = true
             break
+        }
+        if !loadedFromKeychain, seedBundledDefaultNodes(into: &catalog) {
+            migrated = true
         }
         if let id = UserDefaults.standard.string(forKey: Self.selectionKey),
            catalog.nodes.contains(where: { $0.id == id && $0.profile != nil }) {
@@ -35,6 +40,41 @@ struct ProfileStore {
         }
         if migrated { try save(catalog) }
         return catalog
+    }
+
+    /// On a fresh Mac with no existing keychain entry, automatically import bundled internal `.ygnode` profiles
+    /// so the app works out-of-the-box without overwriting user edits or deletions on already-configured Macs.
+    private func seedBundledDefaultNodes(into catalog: inout VPNNodeCatalog) -> Bool {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("DefaultNodes", isDirectory: true),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return false
+        }
+        let packageURLs = urls
+            .filter { $0.pathExtension.lowercased() == "ygnode" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var seeded = false
+        for url in packageURLs {
+            guard let input = try? VPNProfile.readNodeInput(from: url), let package = input.package else {
+                continue
+            }
+            let targetID: String?
+            if let pkgID = package.nodeID, catalog.nodes.contains(where: { $0.id == pkgID }) {
+                targetID = pkgID
+            } else {
+                let fallbackName = package.name ?? url.deletingPathExtension().lastPathComponent
+                let draft = VPNNodeDraft(alias: fallbackName, serverLabel: fallbackName, regionCode: package.regionCode)
+                targetID = try? catalog.saveNode(draft)
+            }
+            guard let id = targetID else { continue }
+            if (try? catalog.importPackage(package, profile: input.profile, for: id)) != nil {
+                seeded = true
+            }
+        }
+        return seeded
     }
 
     func rememberSelection(_ id: String) {

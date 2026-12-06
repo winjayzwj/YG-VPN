@@ -2,15 +2,19 @@
 
 原生 macOS 菜单栏 VPN 客户端（SwiftUI + AppKit + 独立开源 `mihomo` 核心 + 轻量 Go 辅助守护进程），面向多台自有 Mac 的极简一键连接、离线自动分流与多协议节点管理。
 
-## 下载与安装
+## 下载与安装（公司内部开箱即用）
+
+本私有仓库的发版包已内置公司默认节点配置（`Japan 01`，含 `Hysteria2 / VLESS-Reality / WireGuard` 多协议回退），首次安装打开后自动载入，**无需手动导入即可直接点击连接**。
 
 请前往本仓库右侧 **[Releases](https://github.com/winjayzwj/YG-VPN/releases)** 下载最新发版包（Apple Silicon / `arm64`）：
 
-- `YG-VPN-macOS-arm64.dmg`：标准 macOS 安装镜像，双击后将 **YG VPN.app** 拖入 `Applications`。
+- `YG-VPN-macOS-arm64.dmg`：标准 macOS 安装镜像，双击后将 **YG VPN.app** 拖入「应用程序」文件夹即可开箱使用。
 - `YG-VPN-macOS-arm64.app.zip`：解压即用的应用包副本（保留完整签名与权限）。
+- `Japan 01.ygnode`：独立单文件节点配置包（同内置配置，方便单独重新导入或增量更新节点）。
 - `SHA256SUMS.txt`：发版包完整性校验清单，可在终端运行 `shasum -a 256 -c SHA256SUMS.txt` 核对。
 
-> 当前发版包使用 `Apple Development` 签名；在未公证环境首次打开时，如遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」。
+> - **首次打开**：当前发版包使用 `Apple Development` 签名；在未公证环境首次打开时，如遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」。
+> - **多台 Mac 并发提示**：默认内置的 `Japan-01-Hy2-v6` / `Reality-v6` / `Reality-v4` 均支持多台公司 Mac 同时并发连接；若需要每台设备拥有独立互不干扰的 WireGuard 兜底 Peer，可使用 `outputs/PersonalVPN/Scripts/provision-node.sh issue-device` 按设备单独签发。
 
 ## 核心特性
 

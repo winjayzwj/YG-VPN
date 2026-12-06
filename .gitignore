@@ -6,12 +6,14 @@
 .idea/
 .vscode/
 
-# 私有材料、本机密钥与历史工作区（严禁入库）
+# 私有材料、本机密钥与历史工作区（严禁入库；仅放行公司内部预置节点目录）
 work/
 .planning/
 outputs/YG-VPN-项目记录
 *.conf
 *.ygnode
+!outputs/PersonalVPN/Assets/DefaultNodes/
+!outputs/PersonalVPN/Assets/DefaultNodes/*.ygnode
 **/relay.json
 **/proxies.yaml
 *id_ed25519*
