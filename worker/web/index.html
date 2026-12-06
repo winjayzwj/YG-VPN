@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>YG VPN · 管理后台</title>
+  <script>
+    try {
+      if (location.protocol !== "file:" && !location.search.includes("demo=1")) {
+        document.documentElement.dataset.booting = "1";
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Ambient Liquid Glass Backdrop Orbs (compositor-only, pointer-events: none) -->
+  <div class="ambient-bg" aria-hidden="true">
+    <span class="ambient-orb orb-a"></span>
+    <span class="ambient-orb orb-b"></span>
+    <span class="ambient-orb orb-c"></span>
+  </div>
+
+  <!-- ==============================================================
+       SCREEN 1: Wide Centered Glisse Light Admin Login
+       ============================================================== -->
+  <main class="screen active" id="screen-login">
+    <div class="login-stage">
+      <section class="lg-glass login-card" aria-labelledby="login-heading">
+        <div class="login-brand">
+          <div class="login-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4l7 9 7-9M12 13v7"/></svg>
+          </div>
+          <h1 class="login-title" id="login-heading">YG VPN</h1>
+          <p class="login-sub">管理后台</p>
+        </div>
+
+        <form id="admin-login-form" novalidate>
+          <div class="field">
+            <label for="login-account">管理员账号</label>
+            <div class="lg-input-wrap">
+              <input
+                id="login-account"
+                name="username"
+                type="text"
+                inputmode="email"
+                class="lg-input"
+                autocomplete="username"
+                spellcheck="false"
+                autocapitalize="none"
+                autocorrect="off"
+                enterkeyhint="next"
+                required
+                placeholder="输入邮箱或用户名"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="login-password">密码</label>
+            <div class="lg-input-wrap">
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                class="lg-input has-trailing"
+                autocomplete="current-password"
+                enterkeyhint="done"
+                required
+                placeholder="输入密码"
+              />
+              <button type="button" class="pw-btn" id="pw-toggle" aria-pressed="false">显示</button>
+            </div>
+          </div>
+
+          <div class="login-error" id="login-error" role="alert" aria-live="assertive"></div>
+
+          <button type="submit" class="lg-button login-submit" id="login-submit" data-variant="filled">登录</button>
+
+          <div class="login-demo-hint" id="login-demo-hint" hidden>
+            <button type="button" class="demo-link-btn" id="btn-enter-demo">未检测到后端服务，点击进入演示模式</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <!-- ==============================================================
+       SCREEN 2: Glisse Light Admin Console (Left Liquid Glass Sidebar)
+       ============================================================== -->
+  <div class="screen" id="screen-console">
+    <!-- Mobile Topbar (< 820px) -->
+    <header class="lg-glass mobile-topbar" aria-label="移动端导航栏">
+      <div class="mobile-topbar-left">
+        <button type="button" class="lg-button" data-size="icon" data-variant="ghost" id="btn-drawer-open" aria-label="打开菜单" aria-controls="console-sidebar" aria-expanded="false">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="mobile-brand">
+          <span class="brand-badge" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4l7 9 7-9M12 13v7"/></svg>
+          </span>
+          <span id="mobile-page-title">用户</span>
+        </div>
+      </div>
+      <div class="mobile-topbar-right">
+        <button type="button" class="lg-button" data-size="icon" data-variant="ghost" id="btn-mobile-refresh" aria-label="刷新数据">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+
+    <div class="console-layout">
+      <!-- Left Glisse Liquid Glass Sidebar -->
+      <aside class="lg-glass console-sidebar" id="console-sidebar" aria-label="管理导航菜单">
+        <div class="sidebar-top">
+          <div class="sidebar-brand">
+            <span class="brand-badge" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4l7 9 7-9M12 13v7"/></svg>
+            </span>
+            <div class="sidebar-brand-text">
+              <span class="sidebar-brand-name">YG VPN</span>
+              <span class="sidebar-mode-pill" id="sidebar-mode-pill">控制面</span>
+            </div>
+          </div>
+          <button type="button" class="lg-button sidebar-close-btn" data-size="icon" data-variant="ghost" id="btn-drawer-close" aria-label="收起菜单">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <nav class="sidebar-nav" id="sidebar-nav" aria-label="主导航">
+          <div class="sidebar-active-pill" id="sidebar-active-pill" aria-hidden="true"></div>
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">管理</div>
+            <button type="button" class="sidebar-item" data-tab="accounts" aria-current="page">
+              <span class="sidebar-item-left">
+                <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                <span>用户</span>
+              </span>
+              <span class="sidebar-count mono" id="nav-count-accounts">0</span>
+            </button>
+            <button type="button" class="sidebar-item" data-tab="nodes">
+              <span class="sidebar-item-left">
+                <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1" fill="currentColor"/><circle cx="6" cy="17.5" r="1" fill="currentColor"/></svg>
+                <span>节点</span>
+              </span>
+              <span class="sidebar-count mono" id="nav-count-nodes">0</span>
+            </button>
+            <button type="button" class="sidebar-item" data-tab="devices">
+              <span class="sidebar-item-left">
+                <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>
+                <span>设备</span>
+              </span>
+              <span class="sidebar-count mono" id="nav-count-devices">0</span>
+            </button>
+          </div>
+
+          <div class="sidebar-group">
+            <div class="sidebar-group-label">系统</div>
+            <button type="button" class="sidebar-item" data-tab="admins">
+              <span class="sidebar-item-left">
+                <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+                <span>管理员</span>
+              </span>
+              <span class="sidebar-count mono" id="nav-count-admins">0</span>
+            </button>
+            <button type="button" class="sidebar-item" data-tab="audit">
+              <span class="sidebar-item-left">
+                <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+                <span>审计日志</span>
+              </span>
+            </button>
+          </div>
+        </nav>
+
+        <!-- Sidebar Bottom: Fixed Admin Profile Capsule + Glisse 20px <Menu> -->
+        <div class="sidebar-footer">
+          <div class="lg-menu-anchor sidebar-profile-anchor">
+            <button type="button" class="profile-capsule" data-menu-trigger="profile-menu" aria-haspopup="menu" aria-expanded="false">
+              <span class="avatar-circle" id="admin-avatar">W</span>
+              <span class="profile-meta">
+                <span class="profile-name" id="admin-name">admin</span>
+                <span class="profile-role" id="admin-role">管理员</span>
+              </span>
+              <svg class="profile-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><polyline points="6 15 12 9 18 15"/></svg>
+            </button>
+            <div class="lg-menu-card drop-up" id="profile-menu" data-align="start" role="menu" aria-label="管理员菜单">
+              <div class="lg-menu-label" id="admin-email-label">admin@ygvpn.example</div>
+              <button type="button" class="lg-menu-item" role="menuitem" id="menu-open-add">
+                <span class="lg-menu-item-left">新增用户</span>
+                <span class="menu-kbd">⌘N</span>
+              </button>
+              <button type="button" class="lg-menu-item" role="menuitem" id="menu-refresh-sync">
+                <span class="lg-menu-item-left">刷新同步</span>
+              </button>
+              <div class="lg-menu-sep" role="separator"></div>
+              <button type="button" class="lg-menu-item" role="menuitem" data-destructive="true" id="menu-signout">
+                <span class="lg-menu-item-left">退出登录</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Workspace Area -->
+      <main class="console-main">
+        <!-- TAB 1: Users & Node Assignment -->
+        <section class="sub-tab active" id="tab-accounts" aria-labelledby="accounts-heading">
+          <div class="console-header">
+            <div class="header-copy">
+              <h1 class="console-title" id="accounts-heading" tabindex="-1">用户</h1>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-add-account">
+                <svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+                <span>新增用户</span>
+              </button>
+
+              <div class="search-box">
+                <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <label for="search-input" class="sr-only">搜索用户</label>
+                <input id="search-input" type="search" class="lg-input" data-size="sm" placeholder="搜索用户或邮箱…" />
+              </div>
+
+              <div class="lg-menu-anchor">
+                <button type="button" class="lg-button" data-size="md" data-menu-trigger="filter-menu" aria-haspopup="menu" aria-expanded="false" id="filter-btn-label">
+                  <span>全部节点</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="lg-menu-card" id="filter-menu" data-align="start" role="menu" aria-label="按节点筛选"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="lg-glass list-card">
+            <div class="list-head" aria-hidden="true">
+              <span>用户</span>
+              <span>已分配节点</span>
+              <span class="text-right">设备</span>
+              <span></span>
+            </div>
+            <div id="accounts-list"></div>
+            <div class="list-footer">
+              <span id="summary-text"></span>
+              <span class="mono" id="footer-sync-meta"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Nodes & Server Deployment -->
+        <section class="sub-tab" id="tab-nodes" aria-labelledby="nodes-heading">
+          <div class="console-header">
+            <div class="header-copy">
+              <h1 class="console-title" id="nodes-heading" tabindex="-1">节点</h1>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-add-node">
+                <svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+                <span>新增服务器</span>
+              </button>
+              <button type="button" class="lg-button" data-size="md" data-icon="true" id="btn-open-deploy">
+                <svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l-3.5 3.5M7.5 11.5h6" /></svg>
+                <span>部署脚本</span>
+              </button>
+            </div>
+          </div>
+          <div class="nodes-grid" id="nodes-grid"></div>
+        </section>
+
+        <!-- TAB 3: Logged-in Devices -->
+        <section class="sub-tab" id="tab-devices" aria-labelledby="devices-heading">
+          <div class="console-header">
+            <div class="header-copy">
+              <h1 class="console-title" id="devices-heading" tabindex="-1">设备</h1>
+            </div>
+            <div class="toolbar">
+              <div class="search-box">
+                <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <label for="device-search-input" class="sr-only">搜索设备或用户</label>
+                <input id="device-search-input" type="search" class="lg-input" data-size="sm" placeholder="搜索设备、IP 或用户…" />
+              </div>
+            </div>
+          </div>
+
+          <div class="lg-glass list-card">
+            <div class="device-list-head" aria-hidden="true">
+              <span>设备</span>
+              <span>用户</span>
+              <span>隧道 IP</span>
+              <span>最近活跃</span>
+              <span class="text-right">操作</span>
+            </div>
+            <div id="devices-list"></div>
+            <div class="list-footer">
+              <span id="devices-summary-text"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Administrators -->
+        <section class="sub-tab" id="tab-admins" aria-labelledby="admins-heading">
+          <div class="console-header">
+            <div class="header-copy">
+              <h1 class="console-title" id="admins-heading" tabindex="-1">管理员</h1>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-add-admin">
+                <svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+                <span>新增管理员</span>
+              </button>
+              <div class="search-box">
+                <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <label for="admin-search-input" class="sr-only">搜索管理员</label>
+                <input id="admin-search-input" type="search" class="lg-input" data-size="sm" placeholder="搜索管理员或邮箱…" />
+              </div>
+            </div>
+          </div>
+
+          <div class="lg-glass list-card">
+            <div class="admin-list-head" aria-hidden="true">
+              <span>管理员</span>
+              <span>角色</span>
+              <span>状态</span>
+              <span>最近登录</span>
+              <span></span>
+            </div>
+            <div id="admins-list"></div>
+            <div class="list-footer">
+              <span id="admins-summary-text"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Audit Logs -->
+        <section class="sub-tab" id="tab-audit" aria-labelledby="audit-heading">
+          <div class="console-header">
+            <div class="header-copy">
+              <h1 class="console-title" id="audit-heading" tabindex="-1">审计日志</h1>
+            </div>
+            <div class="toolbar">
+              <div class="lg-segmented" id="audit-filter-group" role="group" aria-label="按类型筛选审计日志">
+                <button type="button" data-audit-filter="all" aria-pressed="true">全部</button>
+                <button type="button" data-audit-filter="account" aria-pressed="false">用户</button>
+                <button type="button" data-audit-filter="admin" aria-pressed="false">管理员</button>
+                <button type="button" data-audit-filter="node" aria-pressed="false">节点</button>
+                <button type="button" data-audit-filter="device" aria-pressed="false">设备</button>
+                <button type="button" data-audit-filter="auth" aria-pressed="false">登录</button>
+              </div>
+              <button type="button" class="lg-button" data-size="md" id="btn-refresh-audit">刷新</button>
+            </div>
+          </div>
+
+          <div class="lg-glass list-card">
+            <div id="audit-list"></div>
+            <div class="list-footer">
+              <span id="audit-summary-text"></span>
+              <span class="mono">最近 50 条</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Modal Dialog 1: Create / Edit User -->
+  <dialog id="account-dialog" closedby="any" aria-labelledby="account-dialog-title">
+    <div class="dlg-head">
+      <h1 id="account-dialog-title">新增用户</h1>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="account-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="account-form" novalidate>
+      <input type="hidden" name="accountId" id="acc-id" />
+      <div class="dlg-body">
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="acc-username">用户名</label>
+            <input id="acc-username" name="username" type="text" class="lg-input" required placeholder="bob" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="acc-role">角色</label>
+            <input id="acc-role" name="role" type="text" class="lg-input" placeholder="成员" spellcheck="false" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="acc-email">邮箱</label>
+          <input id="acc-email" name="email" type="email" class="lg-input" required placeholder="bob@ygvpn.example" spellcheck="false" autocomplete="off" />
+        </div>
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="acc-quota">最大设备数</label>
+            <input id="acc-quota" name="maxDevices" type="number" min="1" max="50" value="3" class="lg-input mono" required />
+          </div>
+          <div class="field" id="acc-status-field" hidden>
+            <label for="acc-status">状态</label>
+            <select id="acc-status" name="status" class="lg-input lg-select">
+              <option value="active">启用</option>
+              <option value="disabled">停用</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="acc-password" id="acc-password-label">初始密码</label>
+          <input id="acc-password" name="password" type="text" class="lg-input mono" placeholder="留空自动生成" autocomplete="new-password" spellcheck="false" />
+        </div>
+        <div class="field" id="acc-nodes-field" style="margin-bottom:0;">
+          <label>可用节点</label>
+          <div class="node-pick-list" id="acc-node-picks"></div>
+        </div>
+        <div class="form-error" id="account-form-error" role="alert"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="lg-button" data-size="sm" data-close-dialog="account-dialog">取消</button>
+        <button type="submit" class="lg-button" data-size="sm" data-variant="filled" id="account-submit-btn">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 2: Account Devices & Sync Preview -->
+  <dialog id="detail-dialog" closedby="any" aria-labelledby="detail-dialog-title">
+    <div class="dlg-head">
+      <h1 id="detail-dialog-title">账号设备与同步预览</h1>
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-close-dialog="detail-dialog">完成</button>
+    </div>
+    <div class="dlg-body" id="detail-dialog-body"></div>
+  </dialog>
+
+  <!-- Native Modal Dialog 3: Create / Edit Server Node -->
+  <dialog id="node-dialog" class="dialog-wide" closedby="any" aria-labelledby="node-dialog-title">
+    <div class="dlg-head">
+      <h1 id="node-dialog-title">新增服务器</h1>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="node-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="node-form" novalidate>
+      <input type="hidden" name="editingNodeId" id="node-editing-id" />
+      <input type="file" id="node-wg-file" accept=".conf,.txt" hidden />
+      <div class="dlg-body">
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="node-name">节点名称</label>
+            <input id="node-name" name="name" type="text" class="lg-input" required placeholder="日本 1" />
+          </div>
+          <div class="field">
+            <label for="node-id">节点 ID</label>
+            <input id="node-id" name="id" type="text" class="lg-input mono" placeholder="留空自动生成" spellcheck="false" />
+          </div>
+        </div>
+        <div class="field-grid-3">
+          <div class="field">
+            <label for="node-region">地区</label>
+            <select id="node-region" name="regionCode" class="lg-input lg-select">
+              <option value="JP">JP · 日本</option>
+              <option value="SG">SG · 新加坡</option>
+              <option value="US">US · 美国</option>
+              <option value="HK">HK · 香港</option>
+              <option value="TW">TW · 台湾</option>
+              <option value="KR">KR · 韩国</option>
+              <option value="GB">GB · 英国</option>
+              <option value="DE">DE · 德国</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="node-label">机房</label>
+            <input id="node-label" name="serverLabel" type="text" class="lg-input" placeholder="东京" />
+          </div>
+          <div class="field">
+            <label for="node-status">状态</label>
+            <select id="node-status" name="status" class="lg-input lg-select">
+              <option value="online">在线</option>
+              <option value="maintenance">维护中</option>
+              <option value="offline">已停用</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-grid-3">
+          <div class="field">
+            <label for="node-exit-ip">出口 IP</label>
+            <input id="node-exit-ip" name="exitIP" type="text" class="lg-input mono" placeholder="172.237.6.124" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="node-endpoint-host">Endpoint 主机</label>
+            <input id="node-endpoint-host" name="endpointHost" type="text" class="lg-input mono" placeholder="IPv6 / IPv4 / 域名" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="node-endpoint-port">端口</label>
+            <input id="node-endpoint-port" name="endpointPort" type="number" min="1" max="65535" class="lg-input mono" placeholder="51820" />
+          </div>
+        </div>
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="node-latency">参考延迟 (ms)</label>
+            <input id="node-latency" name="latencyMs" type="number" min="0" max="60000" class="lg-input mono" placeholder="可选" />
+          </div>
+          <div class="field">
+            <label for="node-sort">排序</label>
+            <input id="node-sort" name="sortOrder" type="number" value="10" class="lg-input mono" />
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label-row">
+            <label for="node-wg" id="node-wg-label">WireGuard 配置</label>
+            <div class="field-actions">
+              <button type="button" class="lg-button" data-size="sm" id="btn-import-wg-file">导入 .conf</button>
+              <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-export-wg-file" hidden>导出</button>
+            </div>
+          </div>
+          <textarea id="node-wg" name="wireGuardConfig" class="lg-input lg-textarea mono" rows="5" placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = ..."></textarea>
+        </div>
+        <div class="field">
+          <label for="node-extra" id="node-extra-label">附加代理 YAML</label>
+          <textarea id="node-extra" name="extraProxiesYAML" class="lg-input lg-textarea mono" rows="3" placeholder="可选，Hysteria2 / Reality 等"></textarea>
+        </div>
+        <details class="relay-collapse" id="node-relay-details">
+          <summary>SSH 中继（可选）</summary>
+          <div class="field-grid-3" style="margin-top:10px;">
+            <div class="field" style="margin-bottom:0;">
+              <label for="node-relay-host">中继主机</label>
+              <input id="node-relay-host" name="relayHost" type="text" class="lg-input mono" placeholder="172.237.6.124" spellcheck="false" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="node-relay-user">SSH 用户</label>
+              <input id="node-relay-user" name="relayUser" type="text" class="lg-input mono" placeholder="ygwgrelay" spellcheck="false" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="node-relay-port">SSH 端口</label>
+              <input id="node-relay-port" name="relayPort" type="number" min="1" max="65535" class="lg-input mono" placeholder="22" />
+            </div>
+          </div>
+        </details>
+        <div class="form-error" id="node-form-error" role="alert"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="node-open-deploy-btn" style="margin-right:auto;">生成部署脚本</button>
+        <button type="button" class="lg-button" data-size="sm" data-close-dialog="node-dialog">取消</button>
+        <button type="submit" class="lg-button" data-size="sm" data-variant="filled" id="node-submit-btn">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 7: Server Bootstrap Deploy Script -->
+  <dialog id="deploy-dialog" class="dialog-wide" closedby="any" aria-labelledby="deploy-dialog-title">
+    <div class="dlg-head">
+      <h1 id="deploy-dialog-title">服务器部署脚本</h1>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="deploy-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body">
+      <div class="field-grid-3">
+        <div class="field">
+          <label for="deploy-node-id">节点 ID</label>
+          <input id="deploy-node-id" type="text" class="lg-input mono" value="sg-01" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="deploy-port">UDP 端口</label>
+          <input id="deploy-port" type="number" min="1" max="65535" class="lg-input mono" value="51820" />
+        </div>
+        <div class="field">
+          <label for="deploy-subnet">隧道网段</label>
+          <input id="deploy-subnet" type="text" class="lg-input mono" value="10.66.68" placeholder="10.66.68" spellcheck="false" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="deploy-host">优先 Endpoint（留空自动探测公网 IP）</label>
+        <input id="deploy-host" type="text" class="lg-input mono" placeholder="可选，IPv6 / IPv4 / 域名" spellcheck="false" />
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <div class="field-label-row">
+          <label for="deploy-script-output">Ubuntu 24.04 一键初始化脚本</label>
+          <span class="mono" style="font-size:11.5px;color:var(--lg-subtle);" id="deploy-script-filename">yg-vpn-deploy.sh</span>
+        </div>
+        <textarea id="deploy-script-output" class="lg-input lg-textarea mono deploy-code" rows="11" readonly spellcheck="false"></textarea>
+      </div>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" id="btn-deploy-to-add" style="margin-right:auto;">填入新增服务器</button>
+      <button type="button" class="lg-button" data-size="sm" id="btn-download-deploy">下载 .sh</button>
+      <button type="button" class="lg-button" data-size="sm" data-variant="filled" id="btn-copy-deploy">复制脚本</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 6: Create / Edit Administrator -->
+  <dialog id="admin-dialog" closedby="any" aria-labelledby="admin-dialog-title">
+    <div class="dlg-head">
+      <h1 id="admin-dialog-title">新增管理员</h1>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="admin-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <form id="admin-form" novalidate>
+      <input type="hidden" name="adminId" id="adm-id" />
+      <div class="dlg-body">
+        <div class="field-grid-2">
+          <div class="field">
+            <label for="adm-username">用户名</label>
+            <input id="adm-username" name="username" type="text" class="lg-input" required placeholder="例如 ops-admin" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="adm-role">角色</label>
+            <input id="adm-role" name="role" type="text" class="lg-input" placeholder="管理员" spellcheck="false" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="adm-email">邮箱</label>
+          <input id="adm-email" name="email" type="email" class="lg-input" required placeholder="ops@ygvpn.example" spellcheck="false" autocomplete="off" />
+        </div>
+        <div class="field" id="adm-status-field" hidden>
+          <label for="adm-status">状态</label>
+          <select id="adm-status" name="status" class="lg-input lg-select">
+            <option value="active">启用</option>
+            <option value="disabled">已禁用</option>
+          </select>
+          <div class="field-hint" id="adm-status-hint" hidden></div>
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label for="adm-password" id="adm-password-label">初始密码</label>
+          <input id="adm-password" name="password" type="text" class="lg-input mono" placeholder="留空自动生成" autocomplete="new-password" spellcheck="false" />
+        </div>
+        <div class="form-error" id="admin-form-error" role="alert"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="lg-button" data-size="sm" data-close-dialog="admin-dialog">取消</button>
+        <button type="submit" class="lg-button" data-size="sm" data-variant="filled" id="admin-submit-btn">创建管理员</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog 4: Destructive Confirmation (Safe Focus on Cancel) -->
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+    <div class="dlg-head">
+      <h1 id="confirm-dialog-title">确认操作</h1>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="confirm-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body">
+      <p class="confirm-message" id="confirm-dialog-message"></p>
+      <p class="confirm-note" id="confirm-dialog-note"></p>
+    </div>
+    <div class="dlg-foot">
+      <button type="button" class="lg-button" data-size="sm" id="confirm-cancel-btn">取消</button>
+      <button type="button" class="lg-button" data-size="sm" data-destructive="true" id="confirm-ok-btn">确认执行</button>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 5: Generated Temporary Password Notice -->
+  <dialog id="secret-dialog" closedby="any" aria-labelledby="secret-dialog-title">
+    <div class="dlg-head">
+      <h1 id="secret-dialog-title">已生成初始密码</h1>
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-close-dialog="secret-dialog">完成</button>
+    </div>
+    <div class="dlg-body">
+      <p class="confirm-message" id="secret-dialog-desc"></p>
+      <div class="secret-box">
+        <code class="mono" id="secret-dialog-value"></code>
+        <button type="button" class="lg-button" data-size="sm" data-variant="filled" id="secret-copy-btn">复制</button>
+      </div>
+      <p class="confirm-note">仅展示一次，请妥善保存。</p>
+    </div>
+  </dialog>
+
+  <!-- Native Manual Popover Toast -->
+  <div role="region" aria-label="状态通知">
+    <div id="lg-toast" popover="manual" class="lg-toast">
+      <span id="lg-toast-text"></span>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" popovertarget="lg-toast" popovertargetaction="hide" aria-label="关闭通知" style="width:22px;height:22px;font-size:11px;">✕</button>
+    </div>
+  </div>
+  <div id="sr-live" class="sr-only" aria-live="polite"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

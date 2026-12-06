@@ -1,0 +1,24 @@
+# YG VPN Control Plane (Cloudflare Workers) 本地开发变量模板
+# 复制为 .dev.vars 后填入真实值；.dev.vars 已加入 .gitignore，切勿提交到仓库。
+# 生产环境请使用 `npx wrangler secret put <KEY>` 逐项注入。
+
+# Neon PostgreSQL 连接串（支持 sslmode=require&channel_binding=require）
+DATABASE_URL="postgresql://USER:PASSWORD@HOST/DBNAME?sslmode=require&channel_binding=require"
+
+# HS256 JWT 与 ygr1 Refresh Token 签名密钥（至少 16 字节，建议 openssl rand -hex 32）
+# 代码优先读取 YG_TOKEN_SECRET，兼容回退 JWT_SECRET
+YG_TOKEN_SECRET="replace-with-at-least-32-random-characters"
+# JWT_SECRET="replace-with-at-least-32-random-characters"
+
+# 可选：仅在 admins 表完全为空时允许通过 POST /api/v1/admin/bootstrap-init 幂等创建首位管理员
+# ADMIN_BOOTSTRAP_TOKEN="replace-with-one-time-bootstrap-token"
+# ADMIN_BOOTSTRAP_USER="admin"
+# ADMIN_BOOTSTRAP_EMAIL="admin@example.com"
+# ADMIN_BOOTSTRAP_PASSWORD="replace-with-strong-password"
+
+# 可选：节点侧 yg-node-agent HMAC-SHA256 推送配置（留空则静默跳过，不影响主流程）
+# NODE_AGENT_URL="https://agent.example.com"
+# NODE_AGENT_SECRET="replace-with-shared-hmac-secret"
+
+# 可选：跨域允许来源（默认关闭；与 Workers Static Assets 同源部署时无需设置）
+# YG_CORS_ORIGIN="https://vpn-admin.example.com"
