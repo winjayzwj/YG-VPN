@@ -1319,17 +1319,38 @@ struct TestAuthSyncRunner {
     }
 
     static func testControlPlaneDirectRuleAndFakeIPFilter() throws {
-        let workerDirect = YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev")
-        try expectEqual(workerDirect?.rule, "DOMAIN,yg-vpn.juvymark1.workers.dev,DIRECT", "worker domain produces DOMAIN direct rule")
-        try expectEqual(workerDirect?.fakeIPFilterHost, "yg-vpn.juvymark1.workers.dev", "worker domain added to fake-ip-filter")
+        // Public control-plane endpoints (e.g. *.workers.dev) must NOT be forced DIRECT so they can route via proxy.
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev") == nil, "public worker domain returns nil")
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://[2001:db8::1]:8443") == nil, "public IPv6 returns nil")
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "http://172.32.0.1:8787") == nil, "non-RFC1918 IPv4 returns nil")
 
-        let ipv4Direct = YGMihomoEngine.controlPlaneDirectRule(for: "http://127.0.0.1:8787")
-        try expectEqual(ipv4Direct?.rule, "IP-CIDR,127.0.0.1/32,DIRECT,no-resolve", "IPv4 produces IP-CIDR/32 direct rule")
-        try expectEqual(ipv4Direct?.fakeIPFilterHost, nil, "IPv4 does not enter fake-ip-filter")
+        let loopbackV4 = YGMihomoEngine.controlPlaneDirectRule(for: "http://127.0.0.1:8787")
+        try expectEqual(loopbackV4?.rule, "IP-CIDR,127.0.0.1/32,DIRECT,no-resolve", "loopback IPv4 produces IP-CIDR/32 direct rule")
+        try expectEqual(loopbackV4?.fakeIPFilterHost, nil, "IPv4 does not enter fake-ip-filter")
 
-        let ipv6Direct = YGMihomoEngine.controlPlaneDirectRule(for: "https://[2001:db8::1]:8443")
-        try expectEqual(ipv6Direct?.rule, "IP-CIDR6,2001:db8::1/128,DIRECT,no-resolve", "IPv6 produces IP-CIDR6/128 direct rule")
-        try expectEqual(ipv6Direct?.fakeIPFilterHost, nil, "IPv6 does not enter fake-ip-filter")
+        let lanV4 = YGMihomoEngine.controlPlaneDirectRule(for: "http://192.168.1.10:8787")
+        try expectEqual(lanV4?.rule, "IP-CIDR,192.168.1.10/32,DIRECT,no-resolve", "RFC1918 IPv4 produces direct rule")
+
+        let rfc10 = YGMihomoEngine.controlPlaneDirectRule(for: "http://10.0.0.5:8787")
+        try expectEqual(rfc10?.rule, "IP-CIDR,10.0.0.5/32,DIRECT,no-resolve", "10.0.0.0/8 IPv4 produces direct rule")
+
+        let rfc172 = YGMihomoEngine.controlPlaneDirectRule(for: "http://172.16.0.1:8787")
+        try expectEqual(rfc172?.rule, "IP-CIDR,172.16.0.1/32,DIRECT,no-resolve", "172.16.0.0/12 IPv4 produces direct rule")
+
+        let loopbackV6 = YGMihomoEngine.controlPlaneDirectRule(for: "http://[::1]:8787")
+        try expectEqual(loopbackV6?.rule, "IP-CIDR6,::1/128,DIRECT,no-resolve", "loopback IPv6 produces IP-CIDR6/128 direct rule")
+        try expectEqual(loopbackV6?.fakeIPFilterHost, nil, "IPv6 does not enter fake-ip-filter")
+
+        let ulaV6 = YGMihomoEngine.controlPlaneDirectRule(for: "http://[fd00::1]:8787")
+        try expectEqual(ulaV6?.rule, "IP-CIDR6,fd00::1/128,DIRECT,no-resolve", "ULA IPv6 produces IP-CIDR6/128 direct rule")
+
+        let localhostDirect = YGMihomoEngine.controlPlaneDirectRule(for: "http://localhost:8787")
+        try expectEqual(localhostDirect?.rule, "DOMAIN,localhost,DIRECT", "localhost produces DOMAIN direct rule")
+        try expectEqual(localhostDirect?.fakeIPFilterHost, "localhost", "localhost enters fake-ip-filter")
+
+        let mdnsLocal = YGMihomoEngine.controlPlaneDirectRule(for: "http://vpn-api.local:8787")
+        try expectEqual(mdnsLocal?.rule, "DOMAIN,vpn-api.local,DIRECT", "*.local produces DOMAIN direct rule")
+        try expectEqual(mdnsLocal?.fakeIPFilterHost, "vpn-api.local", "*.local enters fake-ip-filter")
 
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "") == nil, "empty URL returns nil")
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://bad,host.example") == nil, "malformed host rejected")

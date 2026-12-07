@@ -1778,7 +1778,6 @@ final class YGMihomoEngine {
         runtimeDir: URL,
         controlPlaneDirect: (rule: String, fakeIPFilterHost: String?)?,
         extraFakeIPFilterHosts: [String],
-        dnsProxyFragment: String,
         tunExcludeCIDRs: [String] = [],
         probePort: Int?,
         probeListenerProxy: String
@@ -1832,7 +1831,7 @@ final class YGMihomoEngine {
         lines.append("mode: \(mihomoMode)")
         lines.append("log-level: warning")
         lines.append("ipv6: true")
-        lines.append("tcp-concurrent: false")
+        lines.append("tcp-concurrent: true")
         lines.append("unified-delay: true")
         lines.append("find-process-mode: strict")
         lines.append("keep-alive-interval: 15")
@@ -1846,10 +1845,27 @@ final class YGMihomoEngine {
         lines.append("profile:")
         lines.append("  store-selected: false")
         lines.append("  store-fake-ip: false")
+        lines.append("sniffer:")
+        lines.append("  enable: true")
+        lines.append("  parse-pure-ip: true")
+        lines.append("  force-dns-mapping: true")
+        lines.append("  override-destination: false")
+        lines.append("  sniff:")
+        lines.append("    HTTP:")
+        lines.append("      ports:")
+        lines.append("        - 80")
+        lines.append("        - 443")
+        lines.append("      override-destination: false")
+        lines.append("    TLS:")
+        lines.append("      ports:")
+        lines.append("        - 443")
+        lines.append("      override-destination: true")
+        lines.append("  skip-domain:")
+        lines.append("    - \"+.push.apple.com\"")
 
         lines.append("dns:")
         lines.append("  enable: true")
-        lines.append("  ipv6: true")
+        lines.append("  ipv6: false")
         lines.append("  enhanced-mode: fake-ip")
         lines.append("  fake-ip-range: 198.18.0.1/16")
         lines.append("  fake-ip-filter:")
@@ -1862,24 +1878,12 @@ final class YGMihomoEngine {
         lines.append("  proxy-server-nameserver:")
         lines.append("    - 223.5.5.5")
         lines.append("    - 119.29.29.29")
+        lines.append("  direct-nameserver:")
+        lines.append("    - 223.5.5.5")
+        lines.append("    - 119.29.29.29")
         lines.append("  nameserver:")
-        lines.append("    - https://doh.pub/dns-query")
-        lines.append("    - https://dns.alidns.com/dns-query")
-        lines.append("  nameserver-policy:")
-        lines.append("    \"geosite:cn,private\":")
-        lines.append("      - 223.5.5.5")
-        lines.append("      - 119.29.29.29")
-        lines.append("    \"geosite:gfw\":")
-        lines.append("      - https://1.1.1.1/dns-query\(dnsProxyFragment)")
-        lines.append("      - https://dns.google/dns-query\(dnsProxyFragment)")
-        lines.append("  fallback:")
-        lines.append("    - https://1.1.1.1/dns-query\(dnsProxyFragment)")
-        lines.append("    - https://dns.google/dns-query\(dnsProxyFragment)")
-        lines.append("  fallback-filter:")
-        lines.append("    geoip: true")
-        lines.append("    geoip-code: CN")
-        lines.append("    ipcidr:")
-        lines.append("      - 240.0.0.0/4")
+        lines.append("    - 223.5.5.5")
+        lines.append("    - 119.29.29.29")
 
         lines.append("tun:")
         if settings.tunEnabled {
@@ -1980,7 +1984,6 @@ final class YGMihomoEngine {
             runtimeDir: runtimeDir,
             controlPlaneDirect: controlPlaneDirect,
             extraFakeIPFilterHosts: extraHosts,
-            dnsProxyFragment: "#YG",
             tunExcludeCIDRs: tunExcludeCIDRs,
             probePort: exitProbePort,
             probeListenerProxy: "YG"
@@ -2064,10 +2067,11 @@ final class YGMihomoEngine {
             lines.append("  - \(try Self.yamlQuote(cpRule))")
         }
         for rule in rules {
-            if let cpRule = controlPlaneDirect?.rule, rule == cpRule {
+            let normalizedRule = Self.ensureIPCIDRNoResolve(rule)
+            if let cpRule = controlPlaneDirect?.rule, normalizedRule == cpRule {
                 continue
             }
-            lines.append("  - \(try Self.yamlQuote(rule))")
+            lines.append("  - \(try Self.yamlQuote(normalizedRule))")
         }
 
         return lines.joined(separator: "\n") + "\n"
@@ -2115,20 +2119,11 @@ final class YGMihomoEngine {
             }
         }
 
-        // Inject an internal hidden ASCII select group ("YG-DNS-PROXY") bridging `primaryGroup` so Mihomo
-        // DNS `#fragment` routing always works even when `primaryGroup` contains Chinese, spaces, or emoji.
-        let primaryUpper = primaryGroup.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let shouldInjectDNSProxy = !primaryGroup.isEmpty
-            && primaryUpper != "GLOBAL"
-            && !isVirtualActionName(primaryUpper)
-        let dnsFragment = shouldInjectDNSProxy ? "#\(internalDNSProxyGroupName)" : ""
-
         var lines = try buildCommonMihomoHeaderLines(
             settings: settings,
             runtimeDir: runtimeDir,
             controlPlaneDirect: controlPlaneDirect,
             extraFakeIPFilterHosts: extraHosts,
-            dnsProxyFragment: dnsFragment,
             probePort: probePort,
             probeListenerProxy: primaryGroup
         )
@@ -2145,21 +2140,9 @@ final class YGMihomoEngine {
         }
 
         let trimmedGroupsYAML = parsed.proxyGroupsYAML.trimmingCharacters(in: .whitespacesAndNewlines)
-        let needsDNSBridgeGroup = shouldInjectDNSProxy && !parsed.proxyGroups.contains(where: {
-            $0.name.caseInsensitiveCompare(internalDNSProxyGroupName) == .orderedSame
-        })
-        if !trimmedGroupsYAML.isEmpty || needsDNSBridgeGroup {
+        if !trimmedGroupsYAML.isEmpty {
             lines.append("proxy-groups:")
-            if !trimmedGroupsYAML.isEmpty {
-                lines.append(parsed.proxyGroupsYAML)
-            }
-            if needsDNSBridgeGroup {
-                lines.append("  - name: \(try yamlQuote(internalDNSProxyGroupName))")
-                lines.append("    type: select")
-                lines.append("    hidden: true")
-                lines.append("    proxies:")
-                lines.append("      - \(try yamlQuote(primaryGroup))")
-            }
+            lines.append(parsed.proxyGroupsYAML)
         }
 
         if let ruleProvidersYAML = parsed.ruleProvidersYAML,
@@ -2183,14 +2166,15 @@ final class YGMihomoEngine {
         }
         var hasMatchRule = false
         for rule in parsed.rawRules {
-            if let cpRule = emittedControlPlaneRule, rule == cpRule {
+            let normalizedRule = ensureIPCIDRNoResolve(rule)
+            if let cpRule = emittedControlPlaneRule, normalizedRule == cpRule {
                 continue
             }
-            let upper = rule.uppercased()
+            let upper = normalizedRule.uppercased()
             if upper.hasPrefix("MATCH,") || upper.hasPrefix("FINAL,") {
                 hasMatchRule = true
             }
-            lines.append("  - \(try yamlQuote(rule))")
+            lines.append("  - \(try yamlQuote(normalizedRule))")
         }
         if !hasMatchRule {
             lines.append("  - \(try yamlQuote("MATCH,\(primaryGroup)"))")
@@ -2317,8 +2301,29 @@ final class YGMihomoEngine {
         return false
     }
 
-    /// Derives a top-priority DIRECT rule and optional fake-ip-filter host for the control plane endpoint
-    /// so sync/traffic API calls never deadlock inside a broken proxy tunnel.
+    /// Appends `,no-resolve` to `IP-CIDR` / `IP-CIDR6` rules that omit it so rule evaluation
+    /// never stalls on a premature local DNS lookup for non-IP domain requests.
+    nonisolated static func ensureIPCIDRNoResolve(_ rule: String) -> String {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = trimmed.uppercased()
+        guard upper.hasPrefix("IP-CIDR,") || upper.hasPrefix("IP-CIDR6,") else {
+            return rule
+        }
+        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        guard parts.count >= 3 else {
+            return rule
+        }
+        if parts.dropFirst(3).contains(where: { $0.lowercased() == "no-resolve" }) {
+            return trimmed
+        }
+        return "\(trimmed),no-resolve"
+    }
+
+    /// Derives a top-priority DIRECT rule and optional fake-ip-filter host only for local/private
+    /// control-plane endpoints (localhost, *.local, loopback/RFC1918/ULA/link-local IPs).
+    /// Public control-plane hosts (such as *.workers.dev) return nil so they follow normal proxy routing.
     nonisolated static func controlPlaneDirectRule(for serverURL: String) -> (rule: String, fakeIPFilterHost: String?)? {
         let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -2331,16 +2336,38 @@ final class YGMihomoEngine {
               !cleanHost.contains(where: { $0.isWhitespace || $0 == "," || $0 == "\n" || $0 == "\r" }) else {
             return nil
         }
-        if IPv4Address(cleanHost) != nil {
+        if let v4 = IPv4Address(cleanHost) {
+            guard isPrivateOrLoopbackIPv4(v4) else { return nil }
             return ("IP-CIDR,\(cleanHost)/32,DIRECT,no-resolve", nil)
         }
-        if IPv6Address(cleanHost) != nil {
+        if let v6 = IPv6Address(cleanHost) {
+            guard isPrivateOrLoopbackIPv6(v6) else { return nil }
             return ("IP-CIDR6,\(cleanHost)/128,DIRECT,no-resolve", nil)
         }
-        guard isValidDomainHostname(cleanHost) else {
+        guard isValidDomainHostname(cleanHost),
+              cleanHost == "localhost" || cleanHost.hasSuffix(".local") else {
             return nil
         }
         return ("DOMAIN,\(cleanHost),DIRECT", cleanHost)
+    }
+
+    private nonisolated static func isPrivateOrLoopbackIPv4(_ address: IPv4Address) -> Bool {
+        let b = [UInt8](address.rawValue)
+        guard b.count == 4 else { return false }
+        if b[0] == 127 || b[0] == 10 { return true }
+        if b[0] == 172 && (16...31).contains(b[1]) { return true }
+        if b[0] == 192 && b[1] == 168 { return true }
+        if b[0] == 169 && b[1] == 254 { return true }
+        return false
+    }
+
+    private nonisolated static func isPrivateOrLoopbackIPv6(_ address: IPv6Address) -> Bool {
+        let b = [UInt8](address.rawValue)
+        guard b.count == 16 else { return false }
+        let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+        let isULA = (b[0] & 0xfe) == 0xfc
+        let isLinkLocal = b[0] == 0xfe && (b[1] & 0xc0) == 0x80
+        return isLoopback || isULA || isLinkLocal
     }
 
     private nonisolated static func isValidDomainHostname(_ host: String) -> Bool {

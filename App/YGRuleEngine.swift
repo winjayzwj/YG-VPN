@@ -620,6 +620,10 @@ enum YGRuleEngine {
         }
         let baseCondition = parts.joined(separator: ",")
         guard !baseCondition.isEmpty else { return nil }
+        if (entry.kind == "IP-CIDR" || entry.kind == "IP-CIDR6"),
+           !options.contains(where: { $0.lowercased() == "no-resolve" }) {
+            options.append("no-resolve")
+        }
         if options.isEmpty {
             return "\(entry.kind),\(baseCondition),\(mihomoAction)"
         }

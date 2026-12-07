@@ -231,7 +231,7 @@ struct TestSubscriptionsRunner {
                 try await testCloudPayloadAndVPNNodesSelectionPreservation()
             }
 
-            try await run("YGMihomoEngine: YG-DNS-PROXY bridge, provider scoping, YGProxyDelay, nested chain & rule snapshot") {
+            try await run("YGMihomoEngine: fast DNS/sniffer config, IP-CIDR no-resolve, provider scoping, YGProxyDelay, nested chain & rule snapshot") {
                 try await testEngineSubscriptionConfigAndHelpers(
                     tempRoot: tempRoot,
                     scriptURL: scriptURL,
@@ -860,7 +860,7 @@ struct TestSubscriptionsRunner {
         try expectEqual(catalog.selectedID, "tokyo-01", "maintenance node while disconnected falls back to default online node")
     }
 
-    // MARK: - 6. YGMihomoEngine config generation, YG-DNS-PROXY, provider scoping, YGProxyDelay & helpers
+    // MARK: - 6. YGMihomoEngine config generation, fast DNS/sniffer, provider scoping, YGProxyDelay & helpers
 
     static func testEngineSubscriptionConfigAndHelpers(
         tempRoot: URL,
@@ -925,12 +925,26 @@ struct TestSubscriptionsRunner {
             runtimeDir: runtimeDir
         )
 
-        // C1: hidden ASCII YG-DNS-PROXY bridge group injected and referenced by geosite:gfw + fallback
-        try expect(renderedA.contains("name: \"YG-DNS-PROXY\""), "C1: must inject hidden YG-DNS-PROXY group")
-        try expect(renderedA.contains("hidden: true"), "C1: YG-DNS-PROXY must be hidden")
-        try expect(renderedA.contains("- \"🚀 节点 / 选择\""), "C1: YG-DNS-PROXY must point to primaryGroup")
-        try expect(renderedA.contains("https://1.1.1.1/dns-query#YG-DNS-PROXY"), "C1: DNS must use #YG-DNS-PROXY fragment")
-        try expect(renderedA.contains("https://dns.google/dns-query#YG-DNS-PROXY"), "C1: fallback DNS must use #YG-DNS-PROXY fragment")
+        // C1: Clash-equivalent fast UDP DNS, sniffer, tcp-concurrent, no blocking tunneled fallback, and no forced public control-plane DIRECT
+        try expect(renderedA.contains("tcp-concurrent: true"), "C1: tcp-concurrent must be enabled")
+        try expect(renderedA.contains("sniffer:\n  enable: true"), "C1: sniffer must be enabled")
+        try expect(renderedA.contains("dns:\n  enable: true\n  ipv6: false"), "C1: dns.ipv6 must be false while top-level ipv6 remains true")
+        try expect(renderedA.contains("  direct-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"), "C1: direct-nameserver must use fast UDP DNS")
+        try expect(renderedA.contains("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"), "C1: nameserver must use fast UDP DNS")
+        try expect(!renderedA.contains("fallback-filter:"), "C1: must not emit blocking fallback-filter")
+        try expect(!renderedA.contains("dns-query#"), "C1: must not emit tunneled DoH DNS")
+        try expect(!renderedA.contains("YG-DNS-PROXY"), "C1: must not inject dead YG-DNS-PROXY group")
+        try expect(!renderedA.contains("DOMAIN,yg-vpn.juvymark1.workers.dev,DIRECT"), "C1: public workers.dev control plane must not be forced DIRECT")
+        try expectEqual(
+            YGMihomoEngine.ensureIPCIDRNoResolve("IP-CIDR,173.245.48.0/20,YG"),
+            "IP-CIDR,173.245.48.0/20,YG,no-resolve",
+            "C1: IP-CIDR without no-resolve gets no-resolve appended"
+        )
+        try expectEqual(
+            YGMihomoEngine.ensureIPCIDRNoResolve("IP-CIDR6,2606:4700::/32,YG,no-resolve"),
+            "IP-CIDR6,2606:4700::/32,YG,no-resolve",
+            "C1: IP-CIDR6 already having no-resolve stays unchanged"
+        )
 
         // C3: distinct subscription IDs isolate provider cache directories
         let subdirA = YGMihomoEngine.subscriptionProviderSubdir(for: "cloud:sub-a")
@@ -1031,7 +1045,7 @@ struct TestSubscriptionsRunner {
             try expectEqual(
                 check.exitCode,
                 0,
-                "yg-mihomo -t must accept generated subscription config with YG-DNS-PROXY:\n\(check.stdout)\n\(check.stderr)"
+                "yg-mihomo -t must accept generated fast-DNS subscription config:\n\(check.stdout)\n\(check.stderr)"
             )
         }
     }
