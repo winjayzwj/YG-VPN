@@ -86,7 +86,7 @@ struct YGSubscriptionsView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 let columns = Array(
-                    repeating: GridItem(.flexible(minimum: 150), spacing: 10),
+                    repeating: GridItem(.flexible(minimum: 0), spacing: 10),
                     count: 3
                 )
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
@@ -363,6 +363,7 @@ struct YGSubscriptionsView: View {
                     .accessibilityLabel("\(record.name) 的更多操作")
                 }
             }
+            .frame(height: 24)
 
             HStack(spacing: 6) {
                 if record.isCompanyAssigned {
@@ -395,25 +396,31 @@ struct YGSubscriptionsView: View {
                         .fixedSize()
                 }
             }
+            .frame(height: 16)
 
-            if let usage = record.usage {
-                usageProgressView(usage)
-            } else if record.isCompanyAssigned && !state.account.hasSession {
-                Text("未登录公司账号，可直接使用本地节点或导入订阅")
-                    .font(.yg(11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            } else if let host = record.sourceURL.flatMap({ URL(string: $0)?.host }) {
-                Text(host)
-                    .font(.yg(11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            Group {
+                if let usage = record.usage {
+                    usageProgressView(usage)
+                } else if record.isCompanyAssigned && !state.account.hasSession {
+                    Text("未登录公司账号，可直接使用本地节点或导入订阅")
+                        .font(.yg(11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                } else if let host = record.sourceURL.flatMap({ URL(string: $0)?.host }) {
+                    Text(host)
+                        .font(.yg(11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Color.clear
+                }
             }
+            .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24, alignment: .bottomLeading)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 102, maxHeight: 102, alignment: .topLeading)
         .modifier(YGCard(radius: 12, selected: isActive))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onTapGesture {
