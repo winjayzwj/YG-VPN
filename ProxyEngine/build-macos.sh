@@ -30,6 +30,11 @@ chmod 0755 "$mihomo_dst"
 for asset in YGMenu.png YGVPN.icns ThirdPartyNotices.txt; do
     /usr/bin/install -m 644 "$REPO_ROOT/Assets/$asset" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/$asset"
 done
+fonts_dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Fonts"
+mkdir -p "$fonts_dst"
+for asset in Ubuntu-{Light,Regular,Medium,Bold}.ttf UbuntuMono-{Regular,Bold}.ttf UFL.txt; do
+    /usr/bin/install -m 644 "$REPO_ROOT/Assets/Fonts/$asset" "$fonts_dst/$asset"
+done
 /usr/bin/install -m 644 "$REPO_ROOT/Policy/clash_policy.rb" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/clash_policy.rb"
 /usr/bin/install -m 644 "$REPO_ROOT/Policy/yaml_import.rb" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/yaml_import.rb"
 /usr/bin/install -m 644 "$REPO_ROOT/ProxyEngine/ai-policy.json" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/ai-policy.json"
@@ -42,6 +47,19 @@ for geo in "$REPO_ROOT/Assets/GeoData"/*; do
 done
 if [[ "$geo_count" -eq 0 ]]; then
     echo "error: no GeoData assets found under $REPO_ROOT/Assets/GeoData" >&2
+    exit 1
+fi
+
+avatars_dst="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Avatars"
+mkdir -p "$avatars_dst"
+avatar_count=0
+for avatar in "$REPO_ROOT/Assets/AvatarsRuntime"/*.jpg; do
+    [[ -f "$avatar" ]] || continue
+    /usr/bin/install -m 644 "$avatar" "$avatars_dst/$(basename "$avatar")"
+    avatar_count=$((avatar_count + 1))
+done
+if [[ "$avatar_count" -eq 0 ]]; then
+    echo "error: no Avatar assets found under $REPO_ROOT/Assets/AvatarsRuntime" >&2
     exit 1
 fi
 

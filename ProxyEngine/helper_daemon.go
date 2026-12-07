@@ -72,6 +72,7 @@ type helperOptions struct {
 	StopTimeout         time.Duration
 	ControlReadyTimeout time.Duration
 	SkipChown           bool
+	ChownPath           func(path string, uid, gid int) error
 	RunNetworkSetup     func(args ...string) ([]byte, error)
 }
 
@@ -79,6 +80,9 @@ type managedMihomo struct {
 	gen           uint64
 	cmd           *exec.Cmd
 	pid           int
+	workDir       string
+	callerUID     uint32
+	callerGID     uint32
 	configPath    string
 	controlSocket string
 	ownerPid      int
@@ -445,6 +449,9 @@ func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, cal
 		gen:           gen,
 		cmd:           cmd,
 		pid:           cmd.Process.Pid,
+		workDir:       paths.workDir,
+		callerUID:     creds.UID,
+		callerGID:     creds.GID,
 		configPath:    paths.configPath,
 		controlSocket: paths.controlSocket,
 		ownerPid:      paths.ownerPid,
@@ -455,6 +462,8 @@ func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, cal
 
 	go func() {
 		_ = cmd.Wait()
+		s.restoreWorkDirOwnership(proc)
+		_ = removeStaleSocket(paths.controlSocket)
 		close(done)
 		stopWatchdog()
 		s.stateMu.Lock()
@@ -462,7 +471,6 @@ func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, cal
 			s.current = nil
 		}
 		s.stateMu.Unlock()
-		_ = removeStaleSocket(paths.controlSocket)
 	}()
 
 	if err := s.waitAndSecureControlSocket(proc, creds); err != nil {
@@ -924,6 +932,74 @@ func (s *helperServer) terminateProcess(proc *managedMihomo) {
 		}
 	}
 	_ = removeStaleSocket(proc.controlSocket)
+}
+
+func (s *helperServer) restoreWorkDirOwnership(proc *managedMihomo) {
+	if proc == nil || proc.workDir == "" || s.opts.SkipChown {
+		return
+	}
+	chownFn := s.opts.ChownPath
+	if chownFn == nil {
+		if os.Geteuid() != 0 {
+			return
+		}
+		chownFn = os.Lchown
+	}
+	restoreWorkDirArtifacts(proc.workDir, proc.callerUID, proc.callerGID, chownFn)
+}
+
+func restoreWorkDirArtifacts(workDir string, uid, gid uint32, chownFn func(path string, uid, gid int) error) {
+	if workDir == "" || chownFn == nil {
+		return
+	}
+	fi, err := os.Lstat(workDir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return
+	}
+	for _, sub := range []string{"providers", "proxy-providers", "rule-providers"} {
+		target := filepath.Join(workDir, sub)
+		subInfo, err := os.Lstat(target)
+		if err != nil || subInfo.Mode()&os.ModeSymlink != 0 || !subInfo.IsDir() {
+			continue
+		}
+		chownTreeNoSymlink(target, int(uid), int(gid), chownFn, 0)
+	}
+	cacheFile := filepath.Join(workDir, "cache.db")
+	if cfi, err := os.Lstat(cacheFile); err == nil && cfi.Mode()&os.ModeSymlink == 0 && cfi.Mode().IsRegular() {
+		_ = chownFn(cacheFile, int(uid), int(gid))
+	}
+}
+
+func chownTreeNoSymlink(path string, uid, gid int, chownFn func(path string, uid, gid int) error, depth int) {
+	const maxDepth = 16
+	if depth > maxDepth {
+		return
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if fi.IsDir() {
+		_ = chownFn(path, uid, gid)
+		if depth == maxDepth {
+			return
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || name == "." || name == ".." {
+				continue
+			}
+			chownTreeNoSymlink(filepath.Join(path, name), uid, gid, chownFn, depth+1)
+		}
+		return
+	}
+	if fi.Mode().IsRegular() {
+		_ = chownFn(path, uid, gid)
+	}
 }
 
 func lookupUserHomeDir(uid uint32) (string, error) {

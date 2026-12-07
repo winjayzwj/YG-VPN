@@ -4,15 +4,45 @@
 # Never echoes raw YAML, secrets, keys, passwords, UUIDs, or file paths to stdout/stderr.
 require 'psych'
 require 'json'
+require 'digest'
 
 module YGYAMLImport
   MAX_INPUT_BYTES = 16 * 1024 * 1024
   MAX_AST_DEPTH = 32
   MAX_EXPANDED_NODES = 250_000
   MAX_PROXIES = 500
+  MAX_SUBSCRIPTION_PROXIES = 1_000
   MAX_RAW_PROXIES = 5_000
+  MAX_PROXY_GROUPS = 200
+  MAX_PROVIDERS = 200
   MAX_RULES = 20_000
   MAX_RAW_RULES = 100_000
+
+  STRIPPED_TOP_LEVEL_KEYS = %w[
+    port socks-port mixed-port redir-port tproxy-port
+    external-controller external-controller-unix secret
+    tun dns listeners profile authentication
+  ].freeze
+
+  ALLOWED_GROUP_TYPES = %w[
+    select url-test fallback load-balance relay smart
+  ].freeze
+
+  GROUP_TYPE_ALIASES = {
+    'select' => 'select',
+    'selector' => 'select',
+    'url-test' => 'url-test',
+    'urltest' => 'url-test',
+    'fallback' => 'fallback',
+    'load-balance' => 'load-balance',
+    'loadbalance' => 'load-balance',
+    'relay' => 'relay',
+    'smart' => 'smart'
+  }.freeze
+
+  ALLOWED_RULE_PROVIDER_BEHAVIORS = %w[domain ipcidr classical].freeze
+  ALLOWED_RULE_PROVIDER_FORMATS = %w[yaml text mrs].freeze
+  ALLOWED_LB_STRATEGIES = %w[consistent-hashing round-robin sticky-sessions].freeze
 
   ALLOWED_TAGS = [
     nil, '',
@@ -34,7 +64,7 @@ module YGYAMLImport
   ].freeze
 
   RESERVED_PROXY_NAMES = %w[
-    YG YG-WG DIRECT REJECT REJECT-DROP PASS PASS-RULE GLOBAL COMPATIBLE
+    YG YG-WG YG-DNS-PROXY DIRECT REJECT REJECT-DROP PASS PASS-RULE GLOBAL COMPATIBLE
   ].freeze
 
   BUILTIN_ACTIONS = %w[DIRECT REJECT REJECT-DROP PASS PASS-RULE].freeze
@@ -49,6 +79,10 @@ module YGYAMLImport
     PROCESS-NAME-REGEX PROCESS-PATH-REGEX
     AND OR NOT
   ].freeze
+
+  SUBSCRIPTION_RULE_KINDS = (OFFLINE_RULE_KINDS + %w[
+    RULE-SET SRC-IP-CIDR SRC-PORT IP-ASN
+  ]).freeze
 
   COMPLEX_RULE_KINDS = %w[
     AND OR NOT PROCESS-PATH-REGEX PROCESS-NAME-REGEX DOMAIN-REGEX
@@ -410,18 +444,19 @@ module YGYAMLImport
     lines.join("\n")
   end
 
-  def self.parse_proxies(doc)
+  def self.parse_proxies(doc, max_proxies: MAX_PROXIES, name_map: nil)
     raw_proxies = doc['proxies']
     return [[], 0, {}, {}, {}] unless raw_proxies.is_a?(Array)
     raise Error, 'yaml_too_complex' if raw_proxies.size > MAX_RAW_PROXIES
 
-    proxies = []
+    collected = []
     skipped = 0
     used_proxy_names = {}
     node_counter = { n: 0 }
     remote_names = {}
     direct_names = {}
     reject_names = {}
+    local_name_map = {}
 
     raw_proxies.each do |entry|
       unless entry.is_a?(Hash)
@@ -463,7 +498,7 @@ module YGYAMLImport
         next
       end
 
-      if proxies.size >= MAX_PROXIES
+      if collected.size >= max_proxies
         skipped += 1
         next
       end
@@ -475,13 +510,37 @@ module YGYAMLImport
       end
 
       proxy_name = sanitize_proxy_name(display_name, used_proxy_names, node_counter)
+      raw_trimmed = raw_name.to_s.strip
+      local_name_map[display_name] ||= proxy_name
+      local_name_map[raw_trimmed] ||= proxy_name unless raw_trimmed.empty?
+      if name_map
+        name_map[display_name] ||= proxy_name
+        name_map[raw_trimmed] ||= proxy_name unless raw_trimmed.empty?
+      end
       cleaned['name'] = proxy_name
       cleaned['type'] = raw_type
       cleaned['server'] = server
       cleaned['port'] = port
 
+      collected << [display_name, proxy_name, raw_type, server, port, cleaned]
+    end
+
+    proxies = collected.map do |display_name, proxy_name, raw_type, server, port, cleaned|
+      if cleaned.key?('dialer-proxy')
+        dp = scalar_to_name(cleaned['dialer-proxy'])
+        if dp
+          if direct_names[dp]
+            cleaned['dialer-proxy'] = 'DIRECT'
+          elsif reject_names[dp]
+            cleaned['dialer-proxy'] = 'REJECT'
+          elsif local_name_map[dp]
+            cleaned['dialer-proxy'] = local_name_map[dp]
+          end
+        end
+      end
+
       proxy_yaml = serialize_proxy_yaml(proxy_name, cleaned)
-      proxies << {
+      {
         'name' => display_name,
         'proxyName' => proxy_name,
         'type' => raw_type,
@@ -614,6 +673,7 @@ module YGYAMLImport
 
       parts = line.split(',', -1).map(&:strip)
       kind = parts.first.to_s.upcase
+      kind = 'MATCH' if kind == 'FINAL'
 
       if kind == 'RULE-SET'
         skipped_rule_set_count += 1
@@ -641,12 +701,16 @@ module YGYAMLImport
       raw_action = nil
 
       if kind == 'MATCH'
-        if parts.size != 2 || parts[1].empty?
+        if parts.size == 2 && !parts[1].empty?
+          condition = ''
+          raw_action = parts[1]
+        elsif parts.size == 3 && parts[1].empty? && !parts[2].empty?
+          condition = ''
+          raw_action = parts[2]
+        else
           skipped_count += 1
           next
         end
-        condition = ''
-        raw_action = parts[1]
       elsif COMPLEX_RULE_KINDS.include?(kind)
         if parts.size < 3
           skipped_count += 1
@@ -709,8 +773,595 @@ module YGYAMLImport
     }
   end
 
+  def self.truthy_value?(val)
+    val == true || (val.is_a?(String) && val.strip.downcase == 'true')
+  end
+
+  def self.optional_bool(val)
+    return true if val == true
+    return false if val == false
+    if val.is_a?(String)
+      s = val.strip.downcase
+      return true if s == 'true'
+      return false if s == 'false'
+    end
+    nil
+  end
+
+  def self.optional_int(val, min:, max:)
+    num = case val
+          when Integer
+            val
+          when String
+            s = val.strip
+            return nil unless s.match?(/\A\d+\z/)
+            s.to_i
+          else
+            return nil
+          end
+    return min if num < min
+    return max if num > max
+    num
+  end
+
+  def self.sanitize_url(val, https_only: false)
+    return nil unless val.is_a?(String)
+    s = clean_control_chars(val).strip
+    return nil if s.empty? || s.match?(/\s/)
+    if https_only
+      return nil unless s.match?(/\Ahttps:\/\/[^\s\/]+/i)
+    else
+      return nil unless s.match?(/\Ahttps?:\/\/[^\s\/]+/i)
+    end
+    s
+  end
+
+  def self.safe_provider_filename(name, url, index, ext)
+    slug = name.gsub(/[^A-Za-z0-9_-]/, '_').gsub(/_+/, '_').sub(/\A_+/, '').sub(/_+\z/, '')
+    slug = 'provider' if slug.empty?
+    slug = slug[0, 32]
+    url_hash = Digest::SHA256.hexdigest(url.to_s)[0, 12]
+    "#{slug}_#{url_hash}_#{index}.#{ext}"
+  end
+
+  def self.safe_compile_filter_regex(pattern)
+    return nil unless pattern.is_a?(String)
+    s = pattern.strip
+    return nil if s.empty? || s.length > 256
+    # Guard against obvious catastrophic nested quantifiers on Ruby's backtracking engine.
+    return nil if s.match?(/\([^)]*[+*][^)]*\)[+*{]/)
+    Regexp.new(s)
+  rescue RegexpError
+    nil
+  end
+
+  def self.sanitize_group_name(display_name, used_names, group_counter)
+    base = clean_control_chars(display_name).gsub(/["\\]/, '').strip
+    reserved_hit = base.empty? ||
+                   BUILTIN_ACTIONS.include?(base.upcase) ||
+                   base.upcase == 'GLOBAL' ||
+                   base.upcase == 'COMPATIBLE' ||
+                   base.upcase == 'YG-DNS-PROXY'
+
+    if reserved_hit
+      loop do
+        group_counter[:n] += 1
+        candidate = "Group-#{group_counter[:n]}"
+        key = candidate.downcase
+        next if used_names[key]
+        used_names[key] = true
+        return candidate
+      end
+    end
+
+    key = base.downcase
+    unless used_names[key]
+      used_names[key] = true
+      return base
+    end
+
+    suffix = 2
+    loop do
+      candidate = "#{base}-#{suffix}"
+      ckey = candidate.downcase
+      unless used_names[ckey]
+        used_names[ckey] = true
+        return candidate
+      end
+      suffix += 1
+    end
+  end
+
+  def self.parse_proxy_providers(doc)
+    raw = doc['proxy-providers']
+    return [{}, nil] unless raw.is_a?(Hash) && !raw.empty?
+
+    valid_names = {}
+    lines = []
+    idx = 0
+
+    raw.each do |raw_key, entry|
+      break if valid_names.size >= MAX_PROVIDERS
+      next unless entry.is_a?(Hash)
+      name = scalar_to_name(raw_key)
+      next if name.nil? || name.include?('/') || name.include?('\\') || name.include?('..')
+
+      ptype = entry['type'].is_a?(String) ? clean_control_chars(entry['type']).strip.downcase : nil
+      next unless ptype == 'http'
+      url = sanitize_url(entry['url'], https_only: true)
+      next if url.nil?
+
+      idx += 1
+      safe_path = "./proxy-providers/#{safe_provider_filename(name, url, idx, 'yaml')}"
+      cleaned = {
+        'type' => 'http',
+        'url' => url,
+        'path' => safe_path
+      }
+      interval = optional_int(entry['interval'], min: 60, max: 604_800)
+      cleaned['interval'] = interval if interval
+
+      if entry['health-check'].is_a?(Hash)
+        hc = entry['health-check']
+        hc_clean = {}
+        hc_enable = optional_bool(hc['enable'])
+        hc_clean['enable'] = hc_enable unless hc_enable.nil?
+        hc_url = sanitize_url(hc['url'], https_only: false)
+        hc_clean['url'] = hc_url if hc_url
+        hc_interval = optional_int(hc['interval'], min: 10, max: 86_400)
+        hc_clean['interval'] = hc_interval if hc_interval
+        hc_lazy = optional_bool(hc['lazy'])
+        hc_clean['lazy'] = hc_lazy unless hc_lazy.nil?
+        cleaned['health-check'] = hc_clean unless hc_clean.empty?
+      end
+
+      valid_names[name] = true
+      serialize_kv(lines, name, cleaned, 2)
+    end
+
+    [valid_names, lines.empty? ? nil : lines.join("\n")]
+  end
+
+  def self.parse_rule_providers(doc)
+    raw = doc['rule-providers']
+    return [{}, nil] unless raw.is_a?(Hash) && !raw.empty?
+
+    valid_names = {}
+    lines = []
+    idx = 0
+
+    raw.each do |raw_key, entry|
+      break if valid_names.size >= MAX_PROVIDERS
+      next unless entry.is_a?(Hash)
+      name = scalar_to_name(raw_key)
+      next if name.nil? || name.include?('/') || name.include?('\\') || name.include?('..')
+
+      ptype = entry['type'].is_a?(String) ? clean_control_chars(entry['type']).strip.downcase : nil
+      next unless ptype == 'http'
+      url = sanitize_url(entry['url'], https_only: true)
+      next if url.nil?
+
+      behavior = entry['behavior'].is_a?(String) ? clean_control_chars(entry['behavior']).strip.downcase : 'classical'
+      behavior = 'classical' unless ALLOWED_RULE_PROVIDER_BEHAVIORS.include?(behavior)
+
+      format = entry['format'].is_a?(String) ? clean_control_chars(entry['format']).strip.downcase : nil
+      format = nil unless format && ALLOWED_RULE_PROVIDER_FORMATS.include?(format)
+
+      ext = case format
+            when 'mrs' then 'mrs'
+            when 'text' then 'txt'
+            else 'yaml'
+            end
+
+      idx += 1
+      safe_path = "./rule-providers/#{safe_provider_filename(name, url, idx, ext)}"
+      cleaned = {
+        'type' => 'http',
+        'behavior' => behavior,
+        'url' => url,
+        'path' => safe_path
+      }
+      cleaned['format'] = format if format
+      interval = optional_int(entry['interval'], min: 60, max: 604_800)
+      cleaned['interval'] = interval || 86_400
+
+      valid_names[name] = true
+      serialize_kv(lines, name, cleaned, 2)
+    end
+
+    [valid_names, lines.empty? ? nil : lines.join("\n")]
+  end
+
+  def self.serialize_group_yaml(group_hash)
+    lines = ["  - name: #{yaml_quote_string(group_hash['name'])}"]
+    ordered_keys = %w[
+      type proxies use include-all include-all-proxies include-all-providers
+      filter exclude-filter exclude-type url interval tolerance lazy strategy
+      disable-udp hidden icon
+    ]
+    ordered_keys.each do |k|
+      serialize_kv(lines, k, group_hash[k], 4) if group_hash.key?(k)
+    end
+    lines.join("\n")
+  end
+
+  def self.parse_proxy_groups(doc, proxies, proxy_name_map, valid_proxy_providers, direct_names = {}, reject_names = {})
+    raw_groups = doc['proxy-groups']
+    used_names = {}
+    proxies.each { |p| used_names[p['proxyName'].downcase] = true }
+    group_counter = { n: 0 }
+
+    staged = []
+    group_name_map = {}
+
+    if raw_groups.is_a?(Array)
+      raw_groups.each do |entry|
+        break if staged.size >= MAX_PROXY_GROUPS
+        next unless entry.is_a?(Hash)
+
+        raw_name = entry['name']
+        display_name = scalar_to_name(raw_name)
+        next if display_name.nil?
+
+        raw_type = entry['type'].is_a?(String) ? clean_control_chars(entry['type']).strip.downcase : nil
+        canonical_type = GROUP_TYPE_ALIASES[raw_type]
+        next if canonical_type.nil?
+
+        group_name = sanitize_group_name(display_name, used_names, group_counter)
+        group_name_map[display_name] = group_name
+        raw_trimmed = raw_name.to_s.strip
+        group_name_map[raw_trimmed] = group_name unless raw_trimmed.empty?
+
+        staged << [group_name, canonical_type, entry]
+      end
+    end
+
+    # Auto-generate default Proxies group when proxies exist without any valid proxy-groups.
+    if staged.empty? && !proxies.empty?
+      default_members = proxies.map { |p| p['proxyName'] }
+      default_yaml_hash = {
+        'name' => 'Proxies',
+        'type' => 'select',
+        'proxies' => default_members
+      }
+      group_struct = {
+        'name' => 'Proxies',
+        'type' => 'select',
+        'proxies' => default_members,
+        'hasIncludeAll' => false
+      }
+      group_name_map['Proxies'] = 'Proxies'
+      return [[group_struct], serialize_group_yaml(default_yaml_hash), group_name_map, true]
+    end
+
+    structured_groups = []
+    yaml_blocks = []
+
+    staged.each do |group_name, canonical_type, entry|
+      members = []
+      seen_members = {}
+      if entry['proxies'].is_a?(Array)
+        entry['proxies'].each do |m|
+          m_str = scalar_to_name(m)
+          next if m_str.nil?
+          upper = m_str.upcase
+          resolved = if BUILTIN_ACTIONS.include?(upper)
+                       upper == 'PASS-RULE' ? 'PASS' : upper
+                     elsif upper == 'COMPATIBLE'
+                       'COMPATIBLE'
+                     elsif direct_names[m_str]
+                       'DIRECT'
+                     elsif reject_names[m_str]
+                       'REJECT'
+                     elsif group_name_map[m_str]
+                       group_name_map[m_str]
+                     elsif proxy_name_map[m_str]
+                       proxy_name_map[m_str]
+                     else
+                       nil
+                     end
+          next if resolved.nil? || resolved == group_name || seen_members[resolved]
+          seen_members[resolved] = true
+          members << resolved
+        end
+      end
+
+      use_list = []
+      if entry['use'].is_a?(Array)
+        entry['use'].each do |u|
+          u_str = scalar_to_name(u)
+          next if u_str.nil? || !valid_proxy_providers[u_str] || use_list.include?(u_str)
+          use_list << u_str
+        end
+      end
+
+      include_all = optional_bool(entry['include-all'])
+      include_all_proxies = optional_bool(entry['include-all-proxies'])
+      include_all_providers = valid_proxy_providers.empty? ? nil : optional_bool(entry['include-all-providers'])
+
+      filter = entry['filter'].is_a?(String) ? clean_control_chars(entry['filter']).strip : nil
+      filter = nil if filter && filter.empty?
+      exclude_filter = entry['exclude-filter'].is_a?(String) ? clean_control_chars(entry['exclude-filter']).strip : nil
+      exclude_filter = nil if exclude_filter && exclude_filter.empty?
+      exclude_type = entry['exclude-type'].is_a?(String) ? clean_control_chars(entry['exclude-type']).strip : nil
+      exclude_type = nil if exclude_type && exclude_type.empty?
+
+      url = sanitize_url(entry['url'], https_only: false)
+      interval = optional_int(entry['interval'], min: 10, max: 86_400)
+      tolerance = optional_int(entry['tolerance'], min: 0, max: 10_000)
+      lazy = optional_bool(entry['lazy'])
+      disable_udp = optional_bool(entry['disable-udp'])
+      hidden = optional_bool(entry['hidden'])
+      icon = sanitize_url(entry['icon'], https_only: false)
+
+      strategy = nil
+      if canonical_type == 'load-balance' && entry['strategy'].is_a?(String)
+        s = clean_control_chars(entry['strategy']).strip.downcase
+        strategy = s if ALLOWED_LB_STRATEGIES.include?(s)
+      end
+
+      if %w[url-test fallback load-balance smart].include?(canonical_type)
+        url ||= 'http://www.gstatic.com/generate_204'
+        interval ||= 300
+      end
+
+      has_include_all = (include_all == true) ||
+                        (include_all_proxies == true) ||
+                        (include_all_providers == true) ||
+                        !use_list.empty?
+
+      if members.empty? && !has_include_all
+        if (filter || exclude_filter) && !proxies.empty?
+          include_all_proxies = true
+          has_include_all = true
+        else
+          members = ['DIRECT']
+        end
+      end
+
+      yaml_hash = {
+        'name' => group_name,
+        'type' => canonical_type
+      }
+      yaml_hash['proxies'] = members unless members.empty?
+      yaml_hash['use'] = use_list unless use_list.empty?
+      yaml_hash['include-all'] = include_all unless include_all.nil?
+      yaml_hash['include-all-proxies'] = include_all_proxies unless include_all_proxies.nil?
+      yaml_hash['include-all-providers'] = include_all_providers unless include_all_providers.nil?
+      yaml_hash['filter'] = filter if filter
+      yaml_hash['exclude-filter'] = exclude_filter if exclude_filter
+      yaml_hash['exclude-type'] = exclude_type if exclude_type
+      yaml_hash['url'] = url if url
+      yaml_hash['interval'] = interval if interval
+      yaml_hash['tolerance'] = tolerance if tolerance
+      yaml_hash['lazy'] = lazy unless lazy.nil?
+      yaml_hash['strategy'] = strategy if strategy
+      yaml_hash['disable-udp'] = disable_udp unless disable_udp.nil?
+      yaml_hash['hidden'] = hidden unless hidden.nil?
+      yaml_hash['icon'] = icon if icon
+
+      yaml_blocks << serialize_group_yaml(yaml_hash)
+
+      # Pre-filter static proxies for UI preview when include-all / include-all-proxies is enabled,
+      # while keeping yaml_hash untouched for Mihomo's native dynamic expansion & proxy-providers.
+      preview_members = members.dup
+      if (include_all == true || include_all_proxies == true) && !proxies.empty?
+        filter_re = filter ? safe_compile_filter_regex(filter) : nil
+        exclude_re = exclude_filter ? safe_compile_filter_regex(exclude_filter) : nil
+        can_prefilter = (filter.nil? || !filter_re.nil?) && (exclude_filter.nil? || !exclude_re.nil?)
+        if can_prefilter
+          excluded_types = {}
+          if exclude_type
+            exclude_type.split('|').each do |t|
+              cleaned_t = t.strip.downcase
+              excluded_types[cleaned_t] = true unless cleaned_t.empty?
+            end
+          end
+          preview_seen = seen_members.dup
+          proxies.each do |p|
+            pname = p['proxyName']
+            next if pname.nil? || pname == group_name || preview_seen[pname]
+            next if excluded_types[p['type'].to_s.downcase]
+            next if filter_re && !filter_re.match?(pname)
+            next if exclude_re && exclude_re.match?(pname)
+            preview_seen[pname] = true
+            preview_members << pname
+          end
+        end
+      end
+
+      struct_item = {
+        'name' => group_name,
+        'type' => canonical_type,
+        'proxies' => preview_members,
+        'hasIncludeAll' => has_include_all
+      }
+      struct_item['icon'] = icon if icon
+      struct_item['url'] = url if url
+      struct_item['interval'] = interval if interval
+      structured_groups << struct_item
+    end
+
+    [structured_groups, yaml_blocks.join("\n"), group_name_map, false]
+  end
+
+  def self.parse_subscription_rules(doc, group_name_map, proxy_name_map, valid_rule_providers, auto_generated_default_group, direct_names = {}, reject_names = {})
+    raw_rules = doc['rules']
+    return [[], 0] unless raw_rules.is_a?(Array) && !raw_rules.empty?
+    raise Error, 'yaml_too_complex' if raw_rules.size > MAX_RAW_RULES
+
+    rules = []
+    skipped = 0
+
+    raw_rules.each do |line|
+      unless line.is_a?(String)
+        skipped += 1
+        next
+      end
+      if line.match?(/[\x00-\x1F\x7F]/) || line.include?('://')
+        skipped += 1
+        next
+      end
+
+      parts = line.split(',', -1).map(&:strip)
+      kind = parts.first.to_s.upcase
+      kind = 'MATCH' if kind == 'FINAL'
+      unless SUBSCRIPTION_RULE_KINDS.include?(kind)
+        skipped += 1
+        next
+      end
+
+      formatted_rule = nil
+      raw_action = nil
+
+      if kind == 'MATCH'
+        if parts.size == 2 && !parts[1].empty?
+          raw_action = parts[1]
+        elsif parts.size == 3 && parts[1].empty? && !parts[2].empty?
+          raw_action = parts[2]
+        else
+          skipped += 1
+          next
+        end
+        target = resolve_subscription_target(raw_action, group_name_map, proxy_name_map, auto_generated_default_group, direct_names, reject_names)
+        if target.nil?
+          skipped += 1
+          next
+        end
+        formatted_rule = "MATCH,#{target}"
+      elsif COMPLEX_RULE_KINDS.include?(kind)
+        if parts.size < 3
+          skipped += 1
+          next
+        end
+        raw_action = parts.last
+        condition = parts[1..-2].join(',').strip
+        if condition.empty? || raw_action.empty?
+          skipped += 1
+          next
+        end
+        target = resolve_subscription_target(raw_action, group_name_map, proxy_name_map, auto_generated_default_group, direct_names, reject_names)
+        if target.nil?
+          skipped += 1
+          next
+        end
+        formatted_rule = "#{kind},#{condition},#{target}"
+      else
+        if parts.size < 3
+          skipped += 1
+          next
+        end
+        base = parts[1]
+        raw_action = parts[2]
+        opts = parts.drop(3).reject(&:empty?)
+        lower_opts = opts.map(&:downcase)
+        if base.empty? || raw_action.empty? || !(lower_opts - %w[no-resolve src]).empty?
+          skipped += 1
+          next
+        end
+        if kind == 'RULE-SET' && !valid_rule_providers[base]
+          skipped += 1
+          next
+        end
+        target = resolve_subscription_target(raw_action, group_name_map, proxy_name_map, auto_generated_default_group, direct_names, reject_names)
+        if target.nil?
+          skipped += 1
+          next
+        end
+        formatted_rule = lower_opts.empty? ? "#{kind},#{base},#{target}" : "#{kind},#{base},#{target},#{lower_opts.join(',')}"
+      end
+
+      if rules.size >= MAX_RULES
+        skipped += 1
+        next
+      end
+      rules << formatted_rule
+    end
+
+    [rules, skipped]
+  end
+
+  def self.resolve_subscription_target(raw_action, group_name_map, proxy_name_map, auto_generated_default_group, direct_names = {}, reject_names = {})
+    name = clean_control_chars(raw_action.to_s).strip
+    return nil if name.empty?
+
+    upper = name.upcase
+    if BUILTIN_ACTIONS.include?(upper)
+      return upper == 'PASS-RULE' ? 'PASS' : upper
+    end
+    return 'DIRECT' if upper == 'COMPATIBLE'
+    return 'DIRECT' if direct_names[name]
+    return 'REJECT' if reject_names[name]
+    return group_name_map[name] if group_name_map[name]
+    return proxy_name_map[name] if proxy_name_map[name]
+    return 'Proxies' if auto_generated_default_group && group_name_map['Proxies']
+    nil
+  end
+
+  def self.run_parse_subscription(path)
+    raw = read_input(path)
+    text = prepare_text(raw)
+    doc = safe_parse_yaml(text)
+
+    # Explicitly strip conflicting/dangerous top-level fields before extraction.
+    sanitized_doc = doc.reject { |k, _| STRIPPED_TOP_LEVEL_KEYS.include?(k.to_s.downcase) }
+
+    proxy_name_map = {}
+    proxies, skipped_proxy_count, _remote_names, direct_names, reject_names = parse_proxies(
+      sanitized_doc,
+      max_proxies: MAX_SUBSCRIPTION_PROXIES,
+      name_map: proxy_name_map
+    )
+    valid_proxy_providers, proxy_providers_yaml = parse_proxy_providers(sanitized_doc)
+    valid_rule_providers, rule_providers_yaml = parse_rule_providers(sanitized_doc)
+
+    raise Error, 'empty_content' if proxies.empty? && valid_proxy_providers.empty?
+
+    proxy_groups, proxy_groups_yaml, group_name_map, auto_default = parse_proxy_groups(
+      sanitized_doc,
+      proxies,
+      proxy_name_map,
+      valid_proxy_providers,
+      direct_names,
+      reject_names
+    )
+
+    raw_rules, skipped_rule_count = parse_subscription_rules(
+      sanitized_doc,
+      group_name_map,
+      proxy_name_map,
+      valid_rule_providers,
+      auto_default,
+      direct_names,
+      reject_names
+    )
+
+    proxies_yaml = proxies.map { |p| p['proxyYAML'] }.join("\n")
+
+    result = {
+      'ok' => true,
+      'proxies' => proxies,
+      'proxiesYAML' => proxies_yaml,
+      'skippedProxyCount' => skipped_proxy_count,
+      'proxyGroups' => proxy_groups,
+      'proxyGroupsYAML' => proxy_groups_yaml,
+      'rawRules' => raw_rules,
+      'ruleCount' => raw_rules.size,
+      'skippedRuleCount' => skipped_rule_count
+    }
+    result['proxyProvidersYAML'] = proxy_providers_yaml if proxy_providers_yaml
+    result['ruleProvidersYAML'] = rule_providers_yaml if rule_providers_yaml
+    emit(result)
+  end
+
   def self.main(argv)
-    raise Error, 'invalid_arguments' unless argv.size == 2 && argv[0] == 'parse'
+    raise Error, 'invalid_arguments' unless argv.size == 2 && %w[parse parse_subscription].include?(argv[0])
+
+    if argv[0] == 'parse_subscription'
+      run_parse_subscription(argv[1])
+      return
+    end
+
     raw = read_input(argv[1])
     text = prepare_text(raw)
     doc = safe_parse_yaml(text)

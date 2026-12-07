@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { ApiErrorEnvelope, WorkerEnv } from "./types.js";
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_SUBSCRIPTION_JSON_BODY_BYTES = 6 * 1024 * 1024; // 6 MiB (for 4 MiB YAML + JSON overhead)
 
 export function jsonOk(
   c: Context<{ Bindings: WorkerEnv }>,
@@ -40,35 +41,33 @@ export function jsonErrorWithRemaining(
   return c.json(body, status);
 }
 
-export type JsonParseResult =
-  | { ok: true; data: Record<string, unknown> }
-  | { ok: false; error: string };
+export type ReadLimitedTextResult =
+  | { ok: true; text: string; byteLength: number }
+  | { ok: false; kind: "too_large" | "io_error"; error: string };
 
 /**
- * Reads and parses a JSON object request body with a strict 1 MiB limit,
- * preventing unbounded memory buffering on Workers.
+ * Reads a UTF-8 text body from a ReadableStream with a hard byte limit.
+ * Always cancels the stream on overflow or I/O error so Workers/sockets release connections promptly.
  */
-export async function readJsonObject(
-  c: Context<{ Bindings: WorkerEnv }>,
-  allowEmpty = false
-): Promise<JsonParseResult> {
-  const contentLength = c.req.header("content-length");
-  if (contentLength) {
-    const n = Number(contentLength);
-    if (Number.isFinite(n) && n > MAX_JSON_BODY_BYTES) {
-      return { ok: false, error: "请求体过大（上限 1 MiB）" };
+export async function readBodyTextLimited(
+  body: ReadableStream<Uint8Array> | null,
+  contentLengthHeader: string | null | undefined,
+  maxBytes: number,
+  messages: { tooLarge: string; ioError: string }
+): Promise<ReadLimitedTextResult> {
+  if (contentLengthHeader) {
+    const n = Number(contentLengthHeader);
+    if (Number.isFinite(n) && n > maxBytes) {
+      await body?.cancel().catch(() => {});
+      return { ok: false, kind: "too_large", error: messages.tooLarge };
     }
   }
 
-  const bodyStream = c.req.raw.body;
-  if (!bodyStream) {
-    if (allowEmpty) {
-      return { ok: true, data: {} };
-    }
-    return { ok: false, error: "请求体不是有效的 JSON 格式" };
+  if (!body) {
+    return { ok: true, text: "", byteLength: 0 };
   }
 
-  const reader = bodyStream.getReader();
+  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
 
@@ -82,21 +81,21 @@ export async function readJsonObject(
         continue;
       }
       total += value.byteLength;
-      if (total > MAX_JSON_BODY_BYTES) {
+      if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        return { ok: false, error: "请求体过大（上限 1 MiB）" };
+        return { ok: false, kind: "too_large", error: messages.tooLarge };
       }
       chunks.push(value);
     }
   } catch {
-    return { ok: false, error: "读取请求体失败" };
+    await reader.cancel().catch(() => {});
+    return { ok: false, kind: "io_error", error: messages.ioError };
+  } finally {
+    reader.releaseLock();
   }
 
   if (total === 0) {
-    if (allowEmpty) {
-      return { ok: true, data: {} };
-    }
-    return { ok: false, error: "请求体不是有效的 JSON 格式" };
+    return { ok: true, text: "", byteLength: 0 };
   }
 
   const merged = new Uint8Array(total);
@@ -106,8 +105,80 @@ export async function readJsonObject(
     offset += chunk.byteLength;
   }
 
-  const text = new TextDecoder("utf-8").decode(merged).trim();
-  if (text === "") {
+  return {
+    ok: true,
+    text: new TextDecoder("utf-8").decode(merged),
+    byteLength: total,
+  };
+}
+
+/**
+ * Reads a fetch Response body as UTF-8 text with a hard byte limit,
+ * cancelling the underlying stream on early abort/overflow.
+ */
+export async function readResponseTextLimited(
+  res: Response,
+  maxBytes: number,
+  messages: { tooLarge: string; ioError: string }
+): Promise<ReadLimitedTextResult> {
+  const cl = res.headers.get("content-length");
+  if (cl) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, kind: "too_large", error: messages.tooLarge };
+    }
+  }
+
+  if (res.body) {
+    return readBodyTextLimited(res.body, null, maxBytes, messages);
+  }
+
+  try {
+    const text = await res.text();
+    const byteLength = new TextEncoder().encode(text).byteLength;
+    if (byteLength > maxBytes) {
+      return { ok: false, kind: "too_large", error: messages.tooLarge };
+    }
+    return { ok: true, text, byteLength };
+  } catch {
+    return { ok: false, kind: "io_error", error: messages.ioError };
+  }
+}
+
+export type JsonParseResult =
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; error: string };
+
+/**
+ * Reads and parses a JSON object request body with a strict byte limit,
+ * preventing unbounded memory buffering on Workers.
+ */
+export async function readJsonObject(
+  c: Context<{ Bindings: WorkerEnv }>,
+  allowEmpty = false,
+  maxBytes = MAX_JSON_BODY_BYTES
+): Promise<JsonParseResult> {
+  const limitLabel =
+    maxBytes >= 1024 * 1024
+      ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MiB`
+      : `${maxBytes} B`;
+
+  const bodyRes = await readBodyTextLimited(
+    c.req.raw.body,
+    c.req.header("content-length"),
+    maxBytes,
+    {
+      tooLarge: `请求体过大（上限 ${limitLabel}）`,
+      ioError: "读取请求体失败",
+    }
+  );
+  if (!bodyRes.ok) {
+    return { ok: false, error: bodyRes.error };
+  }
+
+  const text = bodyRes.text.trim();
+  if (bodyRes.byteLength === 0 || text === "") {
     if (allowEmpty) {
       return { ok: true, data: {} };
     }

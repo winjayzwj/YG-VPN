@@ -7,8 +7,20 @@ import {
   hashPasswordScrypt,
   hashSessionToken,
 } from "../src/crypto.js";
+import { ensureExtendedSchema } from "../src/db.js";
+import {
+  fetchRemoteSubscription,
+  parseClashSubscriptionYaml,
+  parseSubscriptionUserinfo,
+  validateSubscriptionUrl,
+} from "../src/handlers/subscriptions.js";
 import { createNodeAgentClient } from "../src/node-agent.js";
-import type { WorkerEnv } from "../src/types.js";
+import {
+  extractNodeProbeTargets,
+  isPublicProbeHost,
+  type TcpProbeFn,
+} from "../src/node-probe.js";
+import type { NodeRow, WorkerEnv } from "../src/types.js";
 import { InMemoryControlPlaneDb } from "./mock-db.js";
 
 const BASE_URL = "https://vpn-control.example.com";
@@ -25,7 +37,10 @@ const SAMPLE_EXTRA_YAML = `  - name: "SG Hysteria2"
     server: 203.0.113.10
     port: 443`;
 
-function makeHarness(envOverrides: Partial<WorkerEnv> = {}) {
+function makeHarness(
+  envOverrides: Partial<WorkerEnv> = {},
+  extraOpts: { subscriptionFetch?: typeof fetch; probeTcp?: TcpProbeFn } = {}
+) {
   let nowMs = Date.parse("2026-12-06T12:00:00Z");
   const now = () => new Date(nowMs);
   const advanceMs = (delta: number) => {
@@ -51,6 +66,8 @@ function makeHarness(envOverrides: Partial<WorkerEnv> = {}) {
     closeDbPerRequest: false,
     now,
     enableRequestLogs: false,
+    subscriptionFetch: extraOpts.subscriptionFetch,
+    probeTcp: extraOpts.probeTcp,
     createAgent: (e) =>
       createNodeAgentClient(e, {
         nowFn: now,
@@ -315,7 +332,7 @@ describe("Cloudflare Worker Control Plane API", () => {
     });
     expect(accRes.status).toBe(201);
     const generatedPassword = String(accRes.json["generatedPassword"]);
-    expect(generatedPassword.length).toBe(14);
+    expect(generatedPassword).toBe("123456");
     const alice = accRes.json["account"] as Record<string, unknown>;
     const aliceId = String(alice["id"]);
     expect(alice["syncVersion"]).toBe(1);
@@ -1379,11 +1396,12 @@ describe("Cloudflare Worker Control Plane API", () => {
     });
     expect(statsRes.status).toBe(200);
     expect(statsRes.json["activeAdminSessions"]).toBe(2);
-    expect(statsRes.json["totalEntries"]).toBe(4);
-    expect(statsRes.json["activeEntries"]).toBe(3);
+    expect(statsRes.json["totalEntries"]).toBe(5);
+    expect(statsRes.json["activeEntries"]).toBe(4);
     expect(statsRes.json["expiredEntries"]).toBe(1);
     const nsStats = statsRes.json["namespaces"] as Array<Record<string, unknown>>;
     expect(nsStats.map((n) => n["namespace"])).toEqual([
+      "app_release",
       "bootstrap",
       "client_sync",
       "node_probe",
@@ -1764,6 +1782,2111 @@ describe("Cloudflare Worker Control Plane API", () => {
     });
     expect(auditRes.status).toBe(200);
     expect((auditRes.json["logs"] as unknown[]).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("supports admin & client avatar/username updates, rejects conflicts and invalid avatars, and runs extended schema DDL once per DB instance", async () => {
+    const h = makeHarness();
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // Extended schema migration ran once for this DB instance and does not repeat on subsequent requests
+    const ddlCountAfterInit = h.db.queryLog.filter((q) =>
+      q.startsWith("CREATE TABLE IF NOT EXISTS traffic_usage_monthly")
+    ).length;
+    expect(ddlCountAfterInit).toBe(1);
+
+    // Admin rejects invalid avatarId on account creation
+    const badAcc = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "alice",
+        email: "alice@ygvpn.example",
+        password: "AlicePassword!1",
+        avatarId: "A31",
+      },
+    });
+    expect(badAcc.status).toBe(400);
+
+    // Admin creates two accounts: alice with A05 and bob with default empty avatar
+    const accAlice = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "alice",
+        email: "alice@ygvpn.example",
+        password: "AlicePassword!1",
+        avatarId: "A05",
+      },
+    });
+    expect(accAlice.status).toBe(201);
+    const aliceData = accAlice.json["account"] as Record<string, unknown>;
+    expect(aliceData["avatarId"]).toBe("A05");
+
+    const accBob = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "bob",
+        email: "bob@ygvpn.example",
+        password: "BobPassword!1",
+      },
+    });
+    expect(accBob.status).toBe(201);
+    expect((accBob.json["account"] as Record<string, unknown>)["avatarId"]).toBe("");
+
+    // Admin updates alice's avatarId and rejects invalid value
+    const badAdminPatch = await h.req(
+      "PATCH",
+      `/api/v1/admin/accounts/${String(aliceData["id"])}`,
+      {
+        headers: { Cookie: cookie },
+        body: { avatarId: "A00" },
+      }
+    );
+    expect(badAdminPatch.status).toBe(400);
+
+    const okAdminPatch = await h.req(
+      "PATCH",
+      `/api/v1/admin/accounts/${String(aliceData["id"])}`,
+      {
+        headers: { Cookie: cookie },
+        body: { avatarId: "A12" },
+      }
+    );
+    expect(okAdminPatch.status).toBe(200);
+    expect((okAdminPatch.json["account"] as Record<string, unknown>)["avatarId"]).toBe("A12");
+
+    // Client login as alice
+    const aliceLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "alice",
+        password: "AlicePassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-alice-1",
+        deviceName: "Alice MacBook",
+      },
+    });
+    expect(aliceLogin.status).toBe(200);
+    expect((aliceLogin.json["user"] as Record<string, unknown>)["avatarId"]).toBe("A12");
+    const aliceToken = String(aliceLogin.json["accessToken"]);
+
+    // 405 guard on /api/v1/client/profile
+    expect(
+      (await h.req("GET", "/api/v1/client/profile", { token: aliceToken })).status
+    ).toBe(405);
+
+    // Reject empty payload, invalid username, and invalid avatarId
+    expect(
+      (
+        await h.req("PATCH", "/api/v1/client/profile", {
+          token: aliceToken,
+          body: {},
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("PATCH", "/api/v1/client/profile", {
+          token: aliceToken,
+          body: { username: "a" },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("PATCH", "/api/v1/client/profile", {
+          token: aliceToken,
+          body: { avatarId: "A99" },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("PATCH", "/api/v1/client/profile", {
+          token: aliceToken,
+          body: { avatarId: 123 },
+        })
+      ).status
+    ).toBe(400);
+
+    // Username conflict (case-insensitive against bob) returns 409 conflict
+    const conflictRes = await h.req("PATCH", "/api/v1/client/profile", {
+      token: aliceToken,
+      body: { username: "BOB" },
+    });
+    expect(conflictRes.status).toBe(409);
+    expect((conflictRes.json["error"] as Record<string, unknown>)["code"]).toBe(
+      "conflict"
+    );
+
+    // Populate bootstrap cache so we can verify profile update invalidates it
+    await h.req("GET", "/api/v1/admin/bootstrap", { headers: { Cookie: cookie } });
+    expect(h.db.state.appCache.some((c) => c.namespace === "bootstrap")).toBe(true);
+
+    // Update username and avatarId together
+    const upd1 = await h.req("PATCH", "/api/v1/client/profile", {
+      token: aliceToken,
+      body: { username: "alice_new", avatarId: "A30" },
+    });
+    expect(upd1.status).toBe(200);
+    const u1 = upd1.json["user"] as Record<string, unknown>;
+    expect(u1["username"]).toBe("alice_new");
+    expect(u1["avatarId"]).toBe("A30");
+    expect(u1["monthlyTraffic"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 0,
+      txBytes: 0,
+      totalBytes: 0,
+    });
+    expect(h.db.state.appCache.some((c) => c.namespace === "bootstrap")).toBe(false);
+
+    // Clear avatar back to empty string without altering username or password/devices
+    const upd2 = await h.req("PATCH", "/api/v1/client/profile", {
+      token: aliceToken,
+      body: { avatarId: "" },
+    });
+    expect(upd2.status).toBe(200);
+    const u2 = upd2.json["user"] as Record<string, unknown>;
+    expect(u2["username"]).toBe("alice_new");
+    expect(u2["avatarId"]).toBe("");
+
+    // Existing token & password remain intact (sync works and login with new username + old password works)
+    const syncAfter = await h.req("GET", "/api/v1/client/sync", {
+      token: aliceToken,
+    });
+    expect(syncAfter.status).toBe(200);
+    expect((syncAfter.json["user"] as Record<string, unknown>)["username"]).toBe(
+      "alice_new"
+    );
+
+    const relogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "alice_new",
+        password: "AlicePassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-alice-1",
+      },
+    });
+    expect(relogin.status).toBe(200);
+
+    // Audit log recorded client.profile_updated
+    expect(
+      h.db.state.auditLogs.filter((l) => l.action === "client.profile_updated")
+        .length
+    ).toBe(2);
+
+    // Still only 1 DDL execution for the whole test
+    expect(
+      h.db.queryLog.filter((q) =>
+        q.startsWith("CREATE TABLE IF NOT EXISTS traffic_usage_monthly")
+      ).length
+    ).toBe(1);
+  });
+
+  it("changes client password with current password check, keeps current device alive, revokes other devices, and notifies node agent", async () => {
+    const h = makeHarness({
+      NODE_AGENT_URL: "https://agent.ygvpn.example",
+      NODE_AGENT_SECRET: "agent-secret-at-least-16-chars",
+    });
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "carol",
+        email: "carol@ygvpn.example",
+        password: "OldPassword!1",
+        maxDevices: 3,
+      },
+    });
+
+    // Login on two devices
+    const devA = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "carol",
+        password: "OldPassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-carol-a",
+        deviceName: "Carol Studio",
+        wgPublicKey: "wg-pub-carol-a",
+      },
+    });
+    const devB = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "carol",
+        password: "OldPassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-carol-b",
+        deviceName: "Carol Air",
+        wgPublicKey: "wg-pub-carol-b",
+      },
+    });
+    expect(devA.status).toBe(200);
+    expect(devB.status).toBe(200);
+    const tokenA = String(devA.json["accessToken"]);
+    const tokenB = String(devB.json["accessToken"]);
+    const refreshB = String(devB.json["refreshToken"]);
+    const devAId = String((devA.json["device"] as Record<string, unknown>)["id"]);
+
+    // 405 guard
+    expect(
+      (await h.req("GET", "/api/v1/client/password", { token: tokenA })).status
+    ).toBe(405);
+
+    // Wrong current password -> 401 invalid_credentials
+    const wrongCur = await h.req("POST", "/api/v1/client/password", {
+      token: tokenA,
+      body: { currentPassword: "WrongPassword!", newPassword: "NewPassword!2" },
+    });
+    expect(wrongCur.status).toBe(401);
+    expect((wrongCur.json["error"] as Record<string, unknown>)["code"]).toBe(
+      "invalid_credentials"
+    );
+
+    // Too short new password -> 400
+    const shortNew = await h.req("POST", "/api/v1/client/password", {
+      token: tokenA,
+      body: { currentPassword: "OldPassword!1", newPassword: "12345" },
+    });
+    expect(shortNew.status).toBe(400);
+
+    // Warm bootstrap cache
+    await h.req("GET", "/api/v1/admin/bootstrap", { headers: { Cookie: cookie } });
+    expect(h.db.state.appCache.some((c) => c.namespace === "bootstrap")).toBe(true);
+
+    const deleteCallsBefore = agentCallsCount(h.agentCalls, "DELETE");
+
+    // Valid password change on Device A -> revokes Device B, keeps Device A active
+    const okChange = await h.req("POST", "/api/v1/client/password", {
+      token: tokenA,
+      body: { currentPassword: "OldPassword!1", newPassword: "NewPassword!2" },
+    });
+    expect(okChange.status).toBe(200);
+    expect(okChange.json["ok"]).toBe(true);
+    expect(okChange.json["revokedOtherDevices"]).toBe(1);
+    const remainingDevices = okChange.json["devices"] as Array<
+      Record<string, unknown>
+    >;
+    expect(remainingDevices).toHaveLength(1);
+    expect(remainingDevices[0]!["id"]).toBe(devAId);
+    expect(remainingDevices[0]!["isCurrent"]).toBe(true);
+    expect(h.db.state.appCache.some((c) => c.namespace === "bootstrap")).toBe(false);
+
+    // NodeAgent received DELETE peer only for Device B
+    expect(agentCallsCount(h.agentCalls, "DELETE")).toBe(deleteCallsBefore + 1);
+    const deleteCall = h.agentCalls.find((c) => c.method === "DELETE");
+    expect(deleteCall?.url).toContain("wg-pub-carol-b");
+
+    // Device A continues working; Device B access & refresh tokens are revoked
+    expect(
+      (await h.req("GET", "/api/v1/client/sync", { token: tokenA })).status
+    ).toBe(200);
+    const syncB = await h.req("GET", "/api/v1/client/sync", { token: tokenB });
+    expect(syncB.status).toBe(401);
+    expect((syncB.json["error"] as Record<string, unknown>)["code"]).toBe(
+      "token_expired"
+    );
+    const refB = await h.req("POST", "/api/v1/auth/refresh", {
+      body: { refreshToken: refreshB },
+    });
+    expect(refB.status).toBe(401);
+
+    // Old password rejected, new password works
+    const oldLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "carol",
+        password: "OldPassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-carol-c",
+      },
+    });
+    expect(oldLogin.status).toBe(401);
+
+    const newLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "carol",
+        password: "NewPassword!2",
+        clientType: "macos",
+        deviceFingerprint: "fp-carol-c",
+      },
+    });
+    expect(newLogin.status).toBe(200);
+
+    // Audit log recorded client.password_changed with revokedOtherDevices
+    const pwAudit = h.db.state.auditLogs.find(
+      (l) => l.action === "client.password_changed"
+    );
+    expect(pwAudit).toBeDefined();
+    expect((pwAudit?.detail as Record<string, unknown>)["revokedOtherDevices"]).toBe(1);
+  });
+
+  it("accumulates monthly traffic deltas, enforces node auth & cross-month isolation, updates node quota with 80%/100% warnings, and aggregates bootstrap & node views", async () => {
+    const h = makeHarness();
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // Reject out-of-range node quotas (<1GB, >100TB, non-integer)
+    expect(
+      (
+        await h.req("POST", "/api/v1/admin/nodes", {
+          headers: { Cookie: cookie },
+          body: {
+            id: "bad-q-small",
+            name: "Bad Small",
+            wireGuardConfig: SAMPLE_WG,
+            monthlyQuotaBytes: 999_999_999,
+          },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("POST", "/api/v1/admin/nodes", {
+          headers: { Cookie: cookie },
+          body: {
+            id: "bad-q-big",
+            name: "Bad Big",
+            wireGuardConfig: SAMPLE_WG,
+            monthlyQuotaBytes: 100_000_000_000_001,
+          },
+        })
+      ).status
+    ).toBe(400);
+
+    // Create node-1 (default 1 TB) and node-2 (200 GB)
+    const n1Res = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "jp-traffic-01",
+        name: "Japan 01",
+        regionCode: "JP",
+        wireGuardConfig: SAMPLE_WG,
+      },
+    });
+    expect(n1Res.status).toBe(201);
+    const n1 = n1Res.json["node"] as Record<string, unknown>;
+    expect(n1["monthlyQuotaBytes"]).toBe(1_000_000_000_000);
+    expect((n1["monthlyTraffic"] as Record<string, unknown>)["warningLevel"]).toBe("normal");
+
+    const n2Res = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "sg-traffic-02",
+        name: "Singapore 02",
+        regionCode: "SG",
+        wireGuardConfig: SAMPLE_WG,
+        monthlyQuotaBytes: 200_000_000_000,
+      },
+    });
+    expect(n2Res.status).toBe(201);
+    expect((n2Res.json["node"] as Record<string, unknown>)["monthlyQuotaBytes"]).toBe(
+      200_000_000_000
+    );
+
+    // Create two users: u1 -> [jp-traffic-01], u2 -> [jp-traffic-01, sg-traffic-02]
+    await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "u1",
+        email: "u1@ygvpn.example",
+        password: "UserPass!1",
+        avatarId: "A01",
+        nodeIds: ["jp-traffic-01"],
+      },
+    });
+    await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "u2",
+        email: "u2@ygvpn.example",
+        password: "UserPass!2",
+        avatarId: "A02",
+        nodeIds: ["jp-traffic-01", "sg-traffic-02"],
+      },
+    });
+
+    const u1Login = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "u1",
+        password: "UserPass!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-u1",
+      },
+    });
+    const u2Login = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "u2",
+        password: "UserPass!2",
+        clientType: "macos",
+        deviceFingerprint: "fp-u2",
+      },
+    });
+    const u1Token = String(u1Login.json["accessToken"]);
+    const u2Token = String(u2Login.json["accessToken"]);
+
+    // 405 guard
+    expect(
+      (await h.req("GET", "/api/v1/client/traffic", { token: u1Token })).status
+    ).toBe(405);
+
+    // Reject unauthorized node (403) and invalid deltas (400)
+    const unauthNode = await h.req("POST", "/api/v1/client/traffic", {
+      token: u1Token,
+      body: { nodeId: "sg-traffic-02", rxDelta: 1000, txDelta: 500 },
+    });
+    expect(unauthNode.status).toBe(403);
+    expect((unauthNode.json["error"] as Record<string, unknown>)["code"]).toBe(
+      "forbidden"
+    );
+
+    expect(
+      (
+        await h.req("POST", "/api/v1/client/traffic", {
+          token: u1Token,
+          body: { nodeId: "jp-traffic-01", rxDelta: -1, txDelta: 0 },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("POST", "/api/v1/client/traffic", {
+          token: u1Token,
+          body: { nodeId: "jp-traffic-01", rxDelta: 500_000_000_001, txDelta: 0 },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await h.req("POST", "/api/v1/client/traffic", {
+          token: u1Token,
+          body: { nodeId: "jp-traffic-01", rxDelta: 1.5, txDelta: 0 },
+        })
+      ).status
+    ).toBe(400);
+
+    // Zero delta does not write table or invalidate bootstrap cache
+    await h.req("GET", "/api/v1/admin/bootstrap", { headers: { Cookie: cookie } });
+    const zeroRes = await h.req("POST", "/api/v1/client/traffic", {
+      token: u1Token,
+      body: { nodeId: "jp-traffic-01", rxDelta: 0, txDelta: 0 },
+    });
+    expect(zeroRes.status).toBe(200);
+    expect(h.db.state.trafficUsageMonthly).toHaveLength(0);
+    expect(h.db.state.appCache.some((c) => c.namespace === "bootstrap")).toBe(true);
+
+    // Warm client_sync cache for u1 before traffic increments
+    const syncWarm = await h.req("GET", "/api/v1/client/sync", { token: u1Token });
+    expect(syncWarm.status).toBe(200);
+    expect(syncWarm.headers.get("X-YG-Cache")).toBe("MISS");
+
+    // u1 reports 500 GB then 300 GB on jp-traffic-01 -> 800 GB / 1 TB (80% warning)
+    const rep1 = await h.req("POST", "/api/v1/client/traffic", {
+      token: u1Token,
+      body: {
+        nodeId: "jp-traffic-01",
+        rxDelta: 300_000_000_000,
+        txDelta: 200_000_000_000,
+      },
+    });
+    expect(rep1.status).toBe(200);
+    expect(rep1.json["periodMonth"]).toBe("2026-12");
+    expect((rep1.json["nodeMonthly"] as Record<string, unknown>)["warningLevel"]).toBe(
+      "normal"
+    );
+
+    const rep2 = await h.req("POST", "/api/v1/client/traffic", {
+      token: u1Token,
+      body: {
+        nodeId: "jp-traffic-01",
+        rxDelta: 250_000_000_000,
+        txDelta: 50_000_000_000,
+      },
+    });
+    expect(rep2.status).toBe(200);
+    expect(rep2.json["userMonthly"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 550_000_000_000,
+      txBytes: 250_000_000_000,
+      totalBytes: 800_000_000_000,
+    });
+    expect(rep2.json["nodeMonthly"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 550_000_000_000,
+      txBytes: 250_000_000_000,
+      totalBytes: 800_000_000_000,
+      monthlyQuotaBytes: 1_000_000_000_000,
+      usagePercent: 80,
+      warningLevel: "warning",
+    });
+
+    // u2 reports 200 GB on jp-traffic-01 -> node total hits 1 TB (100% exceeded)
+    const rep3 = await h.req("POST", "/api/v1/client/traffic", {
+      token: u2Token,
+      body: {
+        nodeId: "jp-traffic-01",
+        rxDelta: 150_000_000_000,
+        txDelta: 50_000_000_000,
+      },
+    });
+    expect(rep3.status).toBe(200);
+    expect((rep3.json["nodeMonthly"] as Record<string, unknown>)["usagePercent"]).toBe(
+      100
+    );
+    expect((rep3.json["nodeMonthly"] as Record<string, unknown>)["warningLevel"]).toBe(
+      "exceeded"
+    );
+
+    // u2 reports 170 GB on sg-traffic-02 (200 GB quota -> 85% warning)
+    const rep4 = await h.req("POST", "/api/v1/client/traffic", {
+      token: u2Token,
+      body: {
+        nodeId: "sg-traffic-02",
+        rxDelta: 100_000_000_000,
+        txDelta: 70_000_000_000,
+      },
+    });
+    expect(rep4.status).toBe(200);
+    expect((rep4.json["nodeMonthly"] as Record<string, unknown>)["usagePercent"]).toBe(
+      85
+    );
+    expect((rep4.json["nodeMonthly"] as Record<string, unknown>)["warningLevel"]).toBe(
+      "warning"
+    );
+
+    // Client sync hits node config cache but still returns live traffic totals & node/device breakdowns
+    const syncLive = await h.req("GET", "/api/v1/client/sync", { token: u1Token });
+    expect(syncLive.status).toBe(200);
+    expect(syncLive.headers.get("X-YG-Cache")).toBe("HIT");
+    expect(syncLive.json["periodMonth"]).toBe("2026-12");
+    expect(syncLive.json["monthlyTraffic"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 550_000_000_000,
+      txBytes: 250_000_000_000,
+      totalBytes: 800_000_000_000,
+    });
+    expect((syncLive.json["user"] as Record<string, unknown>)["monthlyTraffic"]).toEqual(
+      syncLive.json["monthlyTraffic"]
+    );
+    const syncNodes = syncLive.json["nodes"] as Array<Record<string, unknown>>;
+    expect(syncNodes[0]!["monthlyQuotaBytes"]).toBe(1_000_000_000_000);
+    expect(syncNodes[0]!["monthlyTraffic"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 700_000_000_000,
+      txBytes: 300_000_000_000,
+      totalBytes: 1_000_000_000_000,
+      monthlyQuotaBytes: 1_000_000_000_000,
+      usagePercent: 100,
+      warningLevel: "exceeded",
+    });
+    const syncDevices = syncLive.json["devices"] as Array<Record<string, unknown>>;
+    expect(syncDevices[0]!["monthlyTraffic"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 550_000_000_000,
+      txBytes: 250_000_000_000,
+      totalBytes: 800_000_000_000,
+    });
+
+    // Admin bootstrap aggregates all nodes, accounts, nodeTraffic, devices, and stats
+    const boot = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(boot.status).toBe(200);
+    expect(boot.headers.get("X-YG-Cache")).toBe("MISS");
+    const stats = boot.json["stats"] as Record<string, unknown>;
+    expect(stats["periodMonth"]).toBe("2026-12");
+    expect(stats["totalMonthlyTrafficBytes"]).toBe(1_170_000_000_000);
+    expect(stats["totalMonthlyQuotaBytes"]).toBe(1_200_000_000_000);
+    expect(stats["quotaWarningNodes"]).toBe(1);
+    expect(stats["quotaExceededNodes"]).toBe(1);
+
+    const bootAccounts = boot.json["accounts"] as Array<Record<string, unknown>>;
+    const bootU1 = bootAccounts.find((a) => a["username"] === "u1")!;
+    const bootU2 = bootAccounts.find((a) => a["username"] === "u2")!;
+    expect(bootU1["avatarId"]).toBe("A01");
+    expect((bootU1["monthlyTraffic"] as Record<string, unknown>)["totalBytes"]).toBe(
+      800_000_000_000
+    );
+    expect(bootU1["nodeTraffic"]).toEqual([
+      {
+        nodeId: "jp-traffic-01",
+        rxBytes: 550_000_000_000,
+        txBytes: 250_000_000_000,
+        totalBytes: 800_000_000_000,
+      },
+    ]);
+    expect((bootU2["monthlyTraffic"] as Record<string, unknown>)["totalBytes"]).toBe(
+      370_000_000_000
+    );
+    expect(bootU2["nodeTraffic"]).toEqual([
+      {
+        nodeId: "jp-traffic-01",
+        rxBytes: 150_000_000_000,
+        txBytes: 50_000_000_000,
+        totalBytes: 200_000_000_000,
+      },
+      {
+        nodeId: "sg-traffic-02",
+        rxBytes: 100_000_000_000,
+        txBytes: 70_000_000_000,
+        totalBytes: 170_000_000_000,
+      },
+    ]);
+
+    // GET /api/v1/admin/nodes and /api/v1/admin/nodes/:id include live monthlyTraffic
+    const listNodes = await h.req("GET", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+    });
+    expect(listNodes.status).toBe(200);
+    const listJp = (listNodes.json["nodes"] as Array<Record<string, unknown>>).find(
+      (n) => n["id"] === "jp-traffic-01"
+    )!;
+    expect((listJp["monthlyTraffic"] as Record<string, unknown>)["warningLevel"]).toBe(
+      "exceeded"
+    );
+
+    const getJp = await h.req("GET", "/api/v1/admin/nodes/jp-traffic-01", {
+      headers: { Cookie: cookie },
+    });
+    expect(getJp.status).toBe(200);
+    expect(
+      ((getJp.json["node"] as Record<string, unknown>)["monthlyTraffic"] as Record<
+        string,
+        unknown
+      >)["totalBytes"]
+    ).toBe(1_000_000_000_000);
+
+    // PATCH node quota to 2 TB -> recalculates usagePercent (50% normal) and bumps affected users' sync_version
+    const syncVerBefore = Number(bootU1["syncVersion"]);
+    const patchQuota = await h.req("PATCH", "/api/v1/admin/nodes/jp-traffic-01", {
+      headers: { Cookie: cookie },
+      body: { monthlyQuotaBytes: 2_000_000_000_000 },
+    });
+    expect(patchQuota.status).toBe(200);
+    expect(patchQuota.json["affectedUsers"]).toBe(2);
+    const patchedNode = patchQuota.json["node"] as Record<string, unknown>;
+    expect(patchedNode["monthlyQuotaBytes"]).toBe(2_000_000_000_000);
+    expect(patchedNode["monthlyTraffic"]).toEqual({
+      periodMonth: "2026-12",
+      rxBytes: 700_000_000_000,
+      txBytes: 300_000_000_000,
+      totalBytes: 1_000_000_000_000,
+      monthlyQuotaBytes: 2_000_000_000_000,
+      usagePercent: 50,
+      warningLevel: "normal",
+    });
+
+    const syncAfterQuota = await h.req("GET", "/api/v1/client/sync", {
+      token: u1Token,
+    });
+    expect(syncAfterQuota.status).toBe(200);
+    expect(syncAfterQuota.json["syncVersion"]).toBe(syncVerBefore + 1);
+
+    // Cross-month isolation: advance from 2026-12-06T12:00:00Z into 2027-01 (Asia/Shanghai)
+    // Refresh bootstrap cache in 2026-12 first to confirm month change busts cached payload
+    await h.req("GET", "/api/v1/admin/bootstrap", { headers: { Cookie: cookie } });
+    const daysToJan2027Ms = 26 * 24 * 60 * 60 * 1000;
+    h.advanceMs(daysToJan2027Ms);
+
+    // Re-login because access/session tokens expire after 26 days
+    const adminLoginJan = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookieJan = (adminLoginJan.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+    const u1LoginJan = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "u1",
+        password: "UserPass!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-u1",
+      },
+    });
+    const u1TokenJan = String(u1LoginJan.json["accessToken"]);
+
+    const bootJan = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookieJan },
+    });
+    expect(bootJan.status).toBe(200);
+    expect(bootJan.headers.get("X-YG-Cache")).toBe("MISS");
+    const statsJan = bootJan.json["stats"] as Record<string, unknown>;
+    expect(statsJan["periodMonth"]).toBe("2027-01");
+    expect(statsJan["totalMonthlyTrafficBytes"]).toBe(0);
+    expect(statsJan["quotaWarningNodes"]).toBe(0);
+    expect(statsJan["quotaExceededNodes"]).toBe(0);
+
+    const repJan = await h.req("POST", "/api/v1/client/traffic", {
+      token: u1TokenJan,
+      body: { nodeId: "jp-traffic-01", rxDelta: 1_000_000, txDelta: 2_000_000 },
+    });
+    expect(repJan.status).toBe(200);
+    expect(repJan.json["periodMonth"]).toBe("2027-01");
+    expect(repJan.json["userMonthly"]).toEqual({
+      periodMonth: "2027-01",
+      rxBytes: 1_000_000,
+      txBytes: 2_000_000,
+      totalBytes: 3_000_000,
+    });
+  });
+
+  it("parses Clash YAML stats accurately, enforces 4MB size limit, and blocks SSRF URLs & unsafe redirects", async () => {
+    const sampleYaml = `mixed-port: 7890
+proxies:
+  - name: "JP-01"
+    type: vless
+    server: 198.51.100.1
+    port: 443
+  - name: "SG-02"
+    type: hysteria2
+    server: 198.51.100.2
+    port: 443
+  - { name: "US-03", type: ss, server: 198.51.100.3, port: 8388 }
+
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies:
+      - JP-01
+      - SG-02
+      - US-03
+  - name: AI
+    type: url-test
+    proxies:
+      - JP-01
+      - US-03
+
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - DOMAIN-SUFFIX,google.com,Proxies
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxies
+`;
+    const parsed = parseClashSubscriptionYaml(sampleYaml);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.proxyCount).toBe(3);
+      expect(parsed.groupCount).toBe(2);
+      expect(parsed.ruleCount).toBe(4);
+    }
+
+    expect(parseClashSubscriptionYaml("").ok).toBe(false);
+    expect(parseClashSubscriptionYaml("<html>404 Not Found</html>").ok).toBe(false);
+    const tooLarge = `proxies:\n  - name: big\n# ${"a".repeat(4 * 1024 * 1024 + 16)}`;
+    expect(parseClashSubscriptionYaml(tooLarge).ok).toBe(false);
+
+    const ui = parseSubscriptionUserinfo(
+      "upload=1024; download=2048; total=1048576; expire=1798761600"
+    );
+    expect(ui.uploadBytes).toBe(1024);
+    expect(ui.downloadBytes).toBe(2048);
+    expect(ui.totalBytes).toBe(1048576);
+    expect(ui.expireAt).toBe("2027-01-01T00:00:00.000Z");
+
+    // SSRF targets must all be rejected
+    const blockedUrls = [
+      "file:///etc/passwd",
+      "ftp://example.com/sub.yaml",
+      "http://localhost/sub.yaml",
+      "https://myhost.local/sub.yaml",
+      "http://127.0.0.1/sub.yaml",
+      "http://127.0.1.5:8080/sub.yaml",
+      "http://10.0.0.1/sub.yaml",
+      "http://172.16.0.1/sub.yaml",
+      "http://172.31.255.254/sub.yaml",
+      "http://192.168.1.1/sub.yaml",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://0.0.0.0/sub.yaml",
+      "http://[::1]/sub.yaml",
+      "http://[fc00::1]/sub.yaml",
+      "http://[fd12:3456::1]/sub.yaml",
+      "http://[fe80::1]/sub.yaml",
+      "http://[::ffff:127.0.0.1]/sub.yaml",
+      "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    ];
+    for (const u of blockedUrls) {
+      expect(validateSubscriptionUrl(u).ok, `expected SSRF block for ${u}`).toBe(
+        false
+      );
+    }
+
+    expect(validateSubscriptionUrl("https://sub.example.com/api/v1/subscribe?t=1").ok).toBe(
+      true
+    );
+    expect(validateSubscriptionUrl("http://203.0.113.10/clash.yaml").ok).toBe(true);
+
+    // End-to-end API SSRF check: neither direct private URL nor 302 redirect to metadata is allowed
+    const fetchedUrls: string[] = [];
+    const h = makeHarness(
+      {},
+      {
+        subscriptionFetch: async (input) => {
+          const url = String(input);
+          fetchedUrls.push(url);
+          if (url === "https://public.example.com/redirect-to-meta") {
+            return new Response(null, {
+              status: 302,
+              headers: { Location: "http://169.254.169.254/latest/meta-data/" },
+            });
+          }
+          return new Response(sampleYaml, { status: 200 });
+        },
+      }
+    );
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: { username: "admin", email: "admin@ygvpn.example", password: "AdminPassword!1" },
+    });
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    const cookie = (login.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    const directSsrf = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "Evil Metadata",
+        sourceType: "url",
+        sourceUrl: "http://169.254.169.254/latest/meta-data/",
+      },
+    });
+    expect(directSsrf.status).toBe(400);
+    expect(fetchedUrls).toHaveLength(0);
+
+    const redirectSsrf = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "Evil Redirect",
+        sourceType: "url",
+        sourceUrl: "https://public.example.com/redirect-to-meta",
+      },
+    });
+    expect(redirectSsrf.status).toBe(400);
+    expect(fetchedUrls).toEqual(["https://public.example.com/redirect-to-meta"]);
+  });
+
+  it("supports full subscription CRUD, remote refresh, user assignment/revocation, default auto-assign, and safe /client/sync delivery without sourceUrl", async () => {
+    const yamlV1 = `proxies:
+  - name: Tokyo-A
+    type: vless
+    server: 198.51.100.10
+    port: 443
+  - name: Singapore-B
+    type: hysteria2
+    server: 198.51.100.11
+    port: 443
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies:
+      - Tokyo-A
+      - Singapore-B
+rules:
+  - DOMAIN-SUFFIX,openai.com,Proxies
+  - MATCH,Proxies
+`;
+    const yamlV2 = `proxies:
+  - name: Tokyo-A
+    type: vless
+    server: 198.51.100.10
+    port: 443
+  - name: Singapore-B
+    type: hysteria2
+    server: 198.51.100.11
+    port: 443
+  - name: US-C
+    type: trojan
+    server: 198.51.100.12
+    port: 443
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies:
+      - Tokyo-A
+      - Singapore-B
+      - US-C
+  - name: AI
+    type: select
+    proxies:
+      - US-C
+rules:
+  - DOMAIN-SUFFIX,openai.com,AI
+  - DOMAIN-SUFFIX,anthropic.com,AI
+  - MATCH,Proxies
+`;
+    let remoteVersion = 1;
+    let seenUserAgent = "";
+    const h = makeHarness(
+      {},
+      {
+        subscriptionFetch: async (input, init) => {
+          const hdrs = new Headers(init?.headers);
+          seenUserAgent = hdrs.get("user-agent") ?? "";
+          if (String(input) === "https://sub.example.com/corp?secret=top-secret-token") {
+            return new Response(remoteVersion === 1 ? yamlV1 : yamlV2, {
+              status: 200,
+              headers: {
+                "Content-Type": "text/yaml; charset=utf-8",
+                "Subscription-Userinfo":
+                  remoteVersion === 1
+                    ? "upload=1000; download=2000; total=100000; expire=1798761600"
+                    : "upload=5000; download=9000; total=200000; expire=1830297600",
+              },
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      }
+    );
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: { username: "admin", email: "admin@ygvpn.example", password: "AdminPassword!1" },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // 405 Method-Not-Allowed checks on subscription routes
+    const badMethod1 = await h.req("PUT", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+    });
+    expect(badMethod1.status).toBe(405);
+    const badMethod2 = await h.req("GET", "/api/v1/admin/subscriptions/sub_x/refresh", {
+      headers: { Cookie: cookie },
+    });
+    expect(badMethod2.status).toBe(405);
+
+    // 1. Create a default active remote URL subscription
+    const createUrlSub = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "公司专线订阅",
+        sourceType: "url",
+        sourceUrl: "https://sub.example.com/corp?secret=top-secret-token",
+        isDefault: true,
+      },
+    });
+    expect(createUrlSub.status).toBe(201);
+    expect(seenUserAgent.toLowerCase()).toContain("clash");
+    const urlSub = createUrlSub.json["subscription"] as Record<string, unknown>;
+    const urlSubId = String(urlSub["id"]);
+    expect(urlSub["name"]).toBe("公司专线订阅");
+    expect(urlSub["sourceType"]).toBe("url");
+    expect(urlSub["proxyCount"]).toBe(2);
+    expect(urlSub["groupCount"]).toBe(1);
+    expect(urlSub["ruleCount"]).toBe(2);
+    expect(urlSub["uploadBytes"]).toBe(1000);
+    expect(urlSub["downloadBytes"]).toBe(2000);
+    expect(urlSub["totalBytes"]).toBe(100000);
+    expect(urlSub["expireAt"]).toBe("2027-01-01T00:00:00Z");
+    expect(urlSub["isDefault"]).toBe(true);
+    expect(urlSub["rawYaml"]).toBeUndefined();
+    const initialHash = String(urlSub["contentHash"]);
+    expect(initialHash).toMatch(/^[0-9a-f]{64}$/);
+
+    // 2. Create a disabled default subscription (must NOT auto-assign to new users)
+    const createDisabledDefault = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "停用的默认订阅",
+        sourceType: "paste",
+        rawYaml: yamlV1,
+        status: "disabled",
+        isDefault: true,
+      },
+    });
+    expect(createDisabledDefault.status).toBe(201);
+
+    // 3. Create an uploaded subscription (non-default)
+    const createUploadSub = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "研发专用订阅",
+        sourceType: "upload",
+        rawYaml: yamlV2,
+        isDefault: false,
+      },
+    });
+    expect(createUploadSub.status).toBe(201);
+    const uploadSub = createUploadSub.json["subscription"] as Record<string, unknown>;
+    const uploadSubId = String(uploadSub["id"]);
+    expect(uploadSub["proxyCount"]).toBe(3);
+    expect(uploadSub["groupCount"]).toBe(2);
+    expect(uploadSub["ruleCount"]).toBe(3);
+
+    // List omits rawYaml; Detail includes rawYaml
+    const listRes = await h.req("GET", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+    });
+    expect(listRes.status).toBe(200);
+    const listed = listRes.json["subscriptions"] as Array<Record<string, unknown>>;
+    expect(listed).toHaveLength(3);
+    for (const item of listed) {
+      expect(item["rawYaml"]).toBeUndefined();
+    }
+
+    const detailRes = await h.req("GET", `/api/v1/admin/subscriptions/${urlSubId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(detailRes.status).toBe(200);
+    expect((detailRes.json["subscription"] as Record<string, unknown>)["rawYaml"]).toBe(
+      yamlV1
+    );
+
+    // Refresh on non-URL subscription must fail with 400
+    const badRefresh = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${uploadSubId}/refresh`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(badRefresh.status).toBe(400);
+
+    // 4. Create new VPN user alice -> auto-assigned ONLY active default subscription
+    const accRes = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "alice",
+        email: "alice@ygvpn.example",
+        password: "AlicePassword!1",
+      },
+    });
+    expect(accRes.status).toBe(201);
+    const alice = accRes.json["account"] as Record<string, unknown>;
+    const aliceId = String(alice["id"]);
+    expect(alice["subscriptionIds"]).toEqual([urlSubId]);
+
+    // Bootstrap includes subscriptions list and per-account subscriptionIds
+    const bootRes = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(bootRes.status).toBe(200);
+    const bootSubs = bootRes.json["subscriptions"] as Array<Record<string, unknown>>;
+    expect(bootSubs).toHaveLength(3);
+    const bootAccounts = bootRes.json["accounts"] as Array<Record<string, unknown>>;
+    const bootAlice = bootAccounts.find((a) => a["id"] === aliceId)!;
+    expect(bootAlice["subscriptionIds"]).toEqual([urlSubId]);
+
+    // 5. Alice logs in on macOS and calls /api/v1/client/sync
+    const aliceLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "alice",
+        password: "AlicePassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-alice-sub",
+        deviceName: "Alice Mac",
+      },
+    });
+    expect(aliceLogin.status).toBe(200);
+    const aliceToken = String(aliceLogin.json["accessToken"]);
+
+    const sync1 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync1.status).toBe(200);
+    expect(sync1.json["syncVersion"]).toBe(1);
+    const syncSubs1 = sync1.json["subscriptions"] as Array<Record<string, unknown>>;
+    expect(syncSubs1).toHaveLength(1);
+    const sub1 = syncSubs1[0]!;
+    expect(sub1["id"]).toBe(urlSubId);
+    expect(sub1["name"]).toBe("公司专线订阅");
+    expect(sub1["rawYaml"]).toBe(yamlV1);
+    expect(sub1["contentHash"]).toBe(initialHash);
+    expect(sub1["proxyCount"]).toBe(2);
+    expect(sub1["groupCount"]).toBe(1);
+    expect(sub1["ruleCount"]).toBe(2);
+    expect(sub1["uploadBytes"]).toBe(1000);
+    expect(sub1["downloadBytes"]).toBe(2000);
+    expect(sub1["totalBytes"]).toBe(100000);
+    expect(sub1["expireAt"]).toBe("2027-01-01T00:00:00Z");
+    expect(typeof sub1["updatedAt"]).toBe("string");
+    // Security invariant: sourceUrl MUST NEVER be exposed to clients
+    expect("sourceUrl" in sub1).toBe(false);
+    expect("source_url" in sub1).toBe(false);
+    expect(JSON.stringify(sync1.json)).not.toContain("top-secret-token");
+
+    // 6. Grant second subscription via PUT /accounts/:id/subscriptions/:subId -> bumps syncVersion
+    const grantRes = await h.req(
+      "PUT",
+      `/api/v1/admin/accounts/${aliceId}/subscriptions/${uploadSubId}`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(grantRes.status).toBe(200);
+    expect(grantRes.json["syncVersion"]).toBe(2);
+    expect((grantRes.json["subscriptionIds"] as string[]).sort()).toEqual(
+      [urlSubId, uploadSubId].sort()
+    );
+
+    const sync2 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync2.status).toBe(200);
+    expect(sync2.json["syncVersion"]).toBe(2);
+    expect((sync2.json["subscriptions"] as Array<Record<string, unknown>>)).toHaveLength(2);
+
+    // 7. Refresh remote URL subscription -> updates YAML, stats, userinfo, hash & bumps syncVersion
+    remoteVersion = 2;
+    const refreshRes = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${urlSubId}/refresh`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.json["affectedUsers"]).toBe(1);
+    const refreshedSub = refreshRes.json["subscription"] as Record<string, unknown>;
+    expect(refreshedSub["proxyCount"]).toBe(3);
+    expect(refreshedSub["groupCount"]).toBe(2);
+    expect(refreshedSub["ruleCount"]).toBe(3);
+    expect(refreshedSub["uploadBytes"]).toBe(5000);
+    expect(refreshedSub["downloadBytes"]).toBe(9000);
+    expect(refreshedSub["totalBytes"]).toBe(200000);
+    expect(refreshedSub["contentHash"]).not.toBe(initialHash);
+
+    const sync3 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync3.status).toBe(200);
+    expect(sync3.json["syncVersion"]).toBe(3);
+    const syncedUrlSub = (sync3.json["subscriptions"] as Array<Record<string, unknown>>).find(
+      (s) => s["id"] === urlSubId
+    )!;
+    expect(syncedUrlSub["rawYaml"]).toBe(yamlV2);
+    expect(syncedUrlSub["contentHash"]).toBe(refreshedSub["contentHash"]);
+    expect("sourceUrl" in syncedUrlSub).toBe(false);
+
+    // 8. Disable urlSub -> disappears from /client/sync and bumps syncVersion
+    const disableRes = await h.req("PATCH", `/api/v1/admin/subscriptions/${urlSubId}`, {
+      headers: { Cookie: cookie },
+      body: { status: "disabled" },
+    });
+    expect(disableRes.status).toBe(200);
+    expect(disableRes.json["affectedUsers"]).toBe(1);
+
+    const sync4 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync4.status).toBe(200);
+    expect(sync4.json["syncVersion"]).toBe(4);
+    const syncSubs4 = sync4.json["subscriptions"] as Array<Record<string, unknown>>;
+    expect(syncSubs4.map((s) => s["id"])).toEqual([uploadSubId]);
+
+    // 9. Revoke uploadSub via DELETE /accounts/:id/subscriptions/:subId -> empty subscriptions & bumps syncVersion
+    const revokeRes = await h.req(
+      "DELETE",
+      `/api/v1/admin/accounts/${aliceId}/subscriptions/${uploadSubId}`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(revokeRes.json["syncVersion"]).toBe(5);
+
+    const sync5 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync5.status).toBe(200);
+    expect(sync5.json["syncVersion"]).toBe(5);
+    expect(sync5.json["subscriptions"]).toEqual([]);
+
+    // 10. Batch assign via PATCH assignedUserIds & delete subscription -> bumps syncVersion
+    const batchAssign = await h.req("PATCH", `/api/v1/admin/subscriptions/${uploadSubId}`, {
+      headers: { Cookie: cookie },
+      body: { assignedUserIds: [aliceId] },
+    });
+    expect(batchAssign.status).toBe(200);
+    expect(batchAssign.json["affectedUsers"]).toBe(1);
+
+    const delRes = await h.req("DELETE", `/api/v1/admin/subscriptions/${uploadSubId}`, {
+      headers: { Cookie: cookie },
+    });
+    expect(delRes.status).toBe(200);
+    expect(delRes.json["affectedUsers"]).toBe(1);
+
+    const sync6 = await h.req("GET", "/api/v1/client/sync", { token: aliceToken });
+    expect(sync6.status).toBe(200);
+    expect(sync6.json["syncVersion"]).toBe(7);
+    expect(sync6.json["subscriptions"]).toEqual([]);
+
+    // Verify subscription audit logs were recorded
+    const auditActions = h.db.state.auditLogs.map((l) => l.action);
+    expect(auditActions).toContain("admin.subscription_created");
+    expect(auditActions).toContain("admin.subscription_updated");
+    expect(auditActions).toContain("admin.subscription_refreshed");
+    expect(auditActions).toContain("admin.subscription_deleted");
+    expect(auditActions).toContain("admin.account_subscription_granted");
+    expect(auditActions).toContain("admin.account_subscription_revoked");
+  });
+
+  it("extracts safe TCP probe targets for multi-protocol and pure WireGuard nodes", () => {
+    expect(isPublicProbeHost("172.237.6.124")).toBe(true);
+    expect(isPublicProbeHost("203.0.113.10")).toBe(true);
+    expect(isPublicProbeHost("2600:3c18::2000:c6ff:fe03:d12c")).toBe(true);
+    expect(isPublicProbeHost("edge.example.com")).toBe(true);
+    expect(isPublicProbeHost("127.0.0.1")).toBe(false);
+    expect(isPublicProbeHost("10.0.0.1")).toBe(false);
+    expect(isPublicProbeHost("192.168.1.1")).toBe(false);
+    expect(isPublicProbeHost("172.16.0.10")).toBe(false);
+    expect(isPublicProbeHost("169.254.169.254")).toBe(false);
+    expect(isPublicProbeHost("::1")).toBe(false);
+    expect(isPublicProbeHost("fe80::1")).toBe(false);
+    expect(isPublicProbeHost("fc00::1")).toBe(false);
+    expect(isPublicProbeHost("::ffff:127.0.0.1")).toBe(false);
+    expect(isPublicProbeHost("localhost")).toBe(false);
+    expect(isPublicProbeHost("router.local")).toBe(false);
+
+    const baseRow: NodeRow = {
+      id: "jp-1",
+      name: "Japan 01",
+      region_code: "JP",
+      server_label: "Tokyo",
+      exit_ip: "172.237.6.124",
+      status: "online",
+      latency_ms: null,
+      protocols: ["WireGuard", "Hysteria2", "VLESS"],
+      wireguard_config: SAMPLE_WG,
+      extra_proxies_yaml: `  - name: "JP-Hy2-v6"
+    type: hysteria2
+    server: 2600:3c18::2000:c6ff:fe03:d12c
+    port: 443
+  - name: "JP-Reality-v6"
+    type: vless
+    server: 2600:3c18::2000:c6ff:fe03:d12c
+    port: 443
+    network: tcp
+  - name: "JP-Reality-v4"
+    type: vless
+    server: 172.237.6.124
+    port: 443
+    network: tcp`,
+      protocol_type: "WireGuard",
+      endpoint_host: "2600:3c18::2000:c6ff:fe03:d12c",
+      endpoint_port: 51820,
+      relay_json: null,
+      sort_order: 10,
+      monthly_quota_bytes: 1_000_000_000_000,
+      created_at: "2026-12-06T12:00:00Z",
+      updated_at: "2026-12-06T12:00:00Z",
+    };
+
+    const multiTargets = extractNodeProbeTargets(baseRow);
+    expect(multiTargets.map((t) => `${t.hostname}:${t.port}:${t.protocol}`)).toEqual([
+      "172.237.6.124:443:VLESS",
+      "2600:3c18::2000:c6ff:fe03:d12c:443:VLESS",
+    ]);
+
+    // Pure WireGuard node falls back to TCP 443, 22, 80 on exit_ip (IPv4 preferred over IPv6)
+    const pureWgRow: NodeRow = {
+      ...baseRow,
+      extra_proxies_yaml: null,
+      protocols: ["WireGuard"],
+    };
+    const wgTargets = extractNodeProbeTargets(pureWgRow);
+    expect(wgTargets.map((t) => `${t.hostname}:${t.port}`)).toEqual([
+      "172.237.6.124:443",
+      "172.237.6.124:22",
+      "172.237.6.124:80",
+    ]);
+
+    // Private host & blocked port 25 are excluded
+    const privateRow: NodeRow = {
+      ...baseRow,
+      exit_ip: "10.0.0.5",
+      endpoint_host: "127.0.0.1",
+      endpoint_port: 25,
+      wireguard_config: `[Interface]\nPrivateKey=A\n[Peer]\nEndpoint = 192.168.1.1:51820`,
+      extra_proxies_yaml: `  - name: "Bad"\n    type: vless\n    server: 192.168.1.2\n    port: 443`,
+      relay_json: { host: "172.237.6.124", user: "ops", port: 25 },
+    };
+    expect(extractNodeProbeTargets(privateRow)).toEqual([]);
+  });
+
+  it("probes admin node TCP latency, persists result and cache without bumping user syncVersion", async () => {
+    const probeCalls: Array<{ hostname: string; port: number }> = [];
+    const probeMap = new Map<string, { ok: boolean; latencyMs: number | null; error?: string }>([
+      ["172.237.6.124:443", { ok: false, latencyMs: null, error: "连接超时" }],
+      ["2600:3c18::2000:c6ff:fe03:d12c:443", { ok: true, latencyMs: 64 }],
+      ["203.0.113.10:443", { ok: false, latencyMs: null, error: "连接超时" }],
+      ["203.0.113.10:22", { ok: false, latencyMs: null, error: "目标端口拒绝连接" }],
+      ["203.0.113.10:80", { ok: false, latencyMs: null, error: "连接超时" }],
+    ]);
+
+    const h = makeHarness(
+      {},
+      {
+        probeTcp: async (hostname, port) => {
+          probeCalls.push({ hostname, port });
+          return probeMap.get(`${hostname}:${port}`) ?? { ok: false, latencyMs: null, error: "连接超时" };
+        },
+      }
+    );
+
+    // Bootstrap admin and login
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: { username: "admin", email: "admin@example.com", password: "AdminPassword!1" },
+    });
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "admin", password: "AdminPassword!1", clientType: "web-admin" },
+    });
+    const cookie = (login.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // Unauthenticated & wrong HTTP method guards
+    const unauth = await h.req("POST", "/api/v1/admin/nodes/jp-probe/probe");
+    expect(unauth.status).toBe(401);
+    const badMethod = await h.req("GET", "/api/v1/admin/nodes/jp-probe/probe", {
+      headers: { Cookie: cookie },
+    });
+    expect(badMethod.status).toBe(405);
+
+    // Non-existent node -> 404
+    const missing = await h.req("POST", "/api/v1/admin/nodes/missing-node/probe", {
+      headers: { Cookie: cookie },
+    });
+    expect(missing.status).toBe(404);
+
+    // Create multi-protocol node (v4 fails, v6 succeeds with 64ms)
+    const created1 = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "jp-probe",
+        name: "Japan Probe",
+        regionCode: "JP",
+        exitIP: "172.237.6.124",
+        wireGuardConfig: SAMPLE_WG,
+        extraProxiesYAML: `  - name: "JP-Reality-v4"
+    type: vless
+    server: 172.237.6.124
+    port: 443
+    network: tcp
+  - name: "JP-Reality-v6"
+    type: vless
+    server: 2600:3c18::2000:c6ff:fe03:d12c
+    port: 443
+    network: tcp`,
+      },
+    });
+    expect(created1.status).toBe(201);
+
+    // Create user assigned to jp-probe to verify sync_version stays unchanged after probe
+    const userRes = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "alice",
+        email: "alice@example.com",
+        password: "AlicePassword!1",
+        nodeIds: ["jp-probe"],
+      },
+    });
+    expect(userRes.status).toBe(201);
+    const syncVersionBefore = h.db.state.users[0]!.sync_version;
+
+    // Warm bootstrap cache before probing
+    const boot1 = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(boot1.status).toBe(200);
+
+    // Probe jp-probe -> falls back from v4 to v6 and succeeds with 64ms
+    const probeOk = await h.req("POST", "/api/v1/admin/nodes/jp-probe/probe", {
+      headers: { Cookie: cookie },
+    });
+    expect(probeOk.status).toBe(200);
+    const okNode = probeOk.json["node"] as Record<string, unknown>;
+    const okProbe = probeOk.json["probe"] as Record<string, unknown>;
+    expect(okProbe["ok"]).toBe(true);
+    expect(okProbe["latencyMs"]).toBe(64);
+    expect(okProbe["target"]).toBe("[2600:3c18::2000:c6ff:fe03:d12c]:443");
+    expect(okProbe["protocol"]).toBe("VLESS");
+    expect(okNode["latencyMs"]).toBe(64);
+    expect(probeCalls).toEqual([
+      { hostname: "172.237.6.124", port: 443 },
+      { hostname: "2600:3c18::2000:c6ff:fe03:d12c", port: 443 },
+    ]);
+
+    // DB and node_probe cache updated, user sync_version untouched
+    expect(h.db.state.nodes.find((n) => n.id === "jp-probe")?.latency_ms).toBe(64);
+    expect(h.db.state.users[0]!.sync_version).toBe(syncVersionBefore);
+    const probeCache = h.db.state.appCache.find((c) => c.cache_key === "node:probe:jp-probe");
+    expect((probeCache?.payload as Record<string, unknown>)["latencyMs"]).toBe(64);
+
+    // Bootstrap cache invalidated -> reflects new latencyMs immediately
+    const boot2 = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    const bootNodes = boot2.json["nodes"] as Array<Record<string, unknown>>;
+    expect(bootNodes.find((n) => n["id"] === "jp-probe")?.["latencyMs"]).toBe(64);
+
+    // Create unreachable node -> probe persists -1 (timeout)
+    const created2 = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "sg-timeout",
+        name: "SG Timeout",
+        regionCode: "SG",
+        exitIP: "203.0.113.10",
+        extraProxiesYAML: SAMPLE_EXTRA_YAML,
+      },
+    });
+    expect(created2.status).toBe(201);
+
+    const probeTimeout = await h.req("POST", "/api/v1/admin/nodes/sg-timeout/probe", {
+      headers: { Cookie: cookie },
+    });
+    expect(probeTimeout.status).toBe(200);
+    const timeoutProbe = probeTimeout.json["probe"] as Record<string, unknown>;
+    const timeoutNode = probeTimeout.json["node"] as Record<string, unknown>;
+    expect(timeoutProbe["ok"]).toBe(false);
+    expect(timeoutProbe["latencyMs"]).toBe(-1);
+    expect(timeoutNode["latencyMs"]).toBe(-1);
+    expect(h.db.state.nodes.find((n) => n.id === "sg-timeout")?.latency_ms).toBe(-1);
+
+    // Node with only private/non-public host -> ok:false, latencyMs:null, no DB corruption
+    const created3 = await h.req("POST", "/api/v1/admin/nodes", {
+      headers: { Cookie: cookie },
+      body: {
+        id: "lan-only",
+        name: "LAN Only",
+        regionCode: "OTHER",
+        exitIP: "10.0.0.8",
+        wireGuardConfig: `[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.66.66.2/32\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 192.168.1.9:51820\nAllowedIPs = 0.0.0.0/0`,
+      },
+    });
+    expect(created3.status).toBe(201);
+
+    const probeLan = await h.req("POST", "/api/v1/admin/nodes/lan-only/probe", {
+      headers: { Cookie: cookie },
+    });
+    expect(probeLan.status).toBe(200);
+    expect((probeLan.json["probe"] as Record<string, unknown>)["ok"]).toBe(false);
+    expect((probeLan.json["probe"] as Record<string, unknown>)["latencyMs"]).toBeNull();
+    expect(h.db.state.nodes.find((n) => n.id === "lan-only")?.latency_ms).toBeNull();
+  });
+
+  it("handles Clash YAML edge cases: quoted # comments, trailing commas, empty shells rejected, providers-only allowed", () => {
+    const quotedAndTrailing = `proxies: [{name: "香港 #01", type: vless, server: 198.51.100.1, port: 443}, {name: '台湾 #02', type: trojan, server: 198.51.100.2, port: 443},] # inline tail comment
+proxy-groups: [{name: "组 #1", type: select, proxies: ["香港 #01", "台湾 #02",]},] # group comment
+rules: ["DOMAIN,example.com,组 #1", "MATCH,DIRECT",] # rule comment
+`;
+    const parsed = parseClashSubscriptionYaml(quotedAndTrailing);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.proxyCount).toBe(2);
+      expect(parsed.groupCount).toBe(1);
+      expect(parsed.ruleCount).toBe(2);
+    }
+
+    // Empty shells without providers must be rejected
+    expect(parseClashSubscriptionYaml("proxies: []").ok).toBe(false);
+    expect(
+      parseClashSubscriptionYaml("proxies: []\nproxy-groups: []\nrules: []\n").ok
+    ).toBe(false);
+    expect(parseClashSubscriptionYaml("proxies:\n").ok).toBe(false);
+
+    // Pure proxy-providers / rule-providers config must be accepted
+    const providersOnly = `proxy-providers:
+  corp-airport:
+    type: http
+    url: https://provider.example.com/clash.yaml
+    interval: 3600
+`;
+    const providersParsed = parseClashSubscriptionYaml(providersOnly);
+    expect(providersParsed.ok).toBe(true);
+    if (providersParsed.ok) {
+      expect(providersParsed.proxyCount).toBe(0);
+      expect(providersParsed.groupCount).toBe(0);
+      expect(providersParsed.ruleCount).toBe(0);
+    }
+  });
+
+  it("blocks IPv6 transition/reserved prefixes and single-label/.home.arpa hosts across URL and probe guards, preserves 302 userinfo, clamps BIGINT overflow, cancels redirect bodies, and maps stream timeouts to 502", async () => {
+    // Extended SSRF & probe blocklist
+    const extraBlockedUrls = [
+      "http://[64:ff9b::127.0.0.1]/sub.yaml",
+      "http://[64:ff9b::7f00:1]/sub.yaml",
+      "http://[64:ff9b:1::1]/sub.yaml",
+      "http://[::ffff:0:127.0.0.1]/sub.yaml",
+      "http://[::ffff:0:7f00:1]/sub.yaml",
+      "http://[::ffff:8.8.8.8]/sub.yaml",
+      "http://[2002:7f00:1::]/sub.yaml",
+      "http://[fec0::1]/sub.yaml",
+      "http://[100::1]/sub.yaml",
+      "http://metadata/computeMetadata/v1/",
+      "http://intranet/sub.yaml",
+      "https://router.home.arpa/sub.yaml",
+      "http://home.arpa/sub.yaml",
+    ];
+    for (const u of extraBlockedUrls) {
+      expect(validateSubscriptionUrl(u).ok, `expected SSRF block for ${u}`).toBe(
+        false
+      );
+    }
+
+    const extraBlockedProbeHosts = [
+      "64:ff9b::127.0.0.1",
+      "64:ff9b:1::1",
+      "::ffff:0:127.0.0.1",
+      "2002:7f00:1::",
+      "fec0::1",
+      "100::1",
+      "metadata",
+      "router.home.arpa",
+    ];
+    for (const host of extraBlockedProbeHosts) {
+      expect(isPublicProbeHost(host), `expected probe block for ${host}`).toBe(
+        false
+      );
+    }
+
+    // Clamp unlimited-traffic Subscription-Userinfo values to Number.MAX_SAFE_INTEGER (fits PostgreSQL BIGINT)
+    const clamped = parseSubscriptionUserinfo(
+      "upload=99999999999999999999; download=88888888888888888888; total=99999999999999999999; expire=1798761600"
+    );
+    expect(clamped.uploadBytes).toBe(Number.MAX_SAFE_INTEGER);
+    expect(clamped.downloadBytes).toBe(Number.MAX_SAFE_INTEGER);
+    expect(clamped.totalBytes).toBe(Number.MAX_SAFE_INTEGER);
+    expect(Number.isSafeInteger(clamped.totalBytes)).toBe(true);
+    expect(clamped.expireAt).toBe("2027-01-01T00:00:00.000Z");
+
+    // 302 redirect carries Subscription-Userinfo while final 200 omits it; 302 body must be cancelled
+    let redirectBodyCancelled = false;
+    const validYaml = `proxies:\n  - name: "香港 #01"\n    type: vless\n    server: 198.51.100.1\n    port: 443\n`;
+    const redirectFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u === "https://sub.example.com/start") {
+        const redirectStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("redirecting..."));
+          },
+          cancel() {
+            redirectBodyCancelled = true;
+          },
+        });
+        return new Response(redirectStream, {
+          status: 302,
+          headers: {
+            Location: "https://cdn.example.com/final.yaml",
+            "Subscription-Userinfo":
+              "upload=1234; download=5678; total=99999999999999999999; expire=1798761600",
+          },
+        });
+      }
+      return new Response(validYaml, { status: 200 });
+    };
+
+    const fetched = await fetchRemoteSubscription(
+      "https://sub.example.com/start",
+      redirectFetch
+    );
+    expect(fetched.ok).toBe(true);
+    expect(redirectBodyCancelled).toBe(true);
+    if (fetched.ok) {
+      expect(fetched.uploadBytes).toBe(1234);
+      expect(fetched.downloadBytes).toBe(5678);
+      expect(fetched.totalBytes).toBe(Number.MAX_SAFE_INTEGER);
+      expect(fetched.expireAt).toBe("2027-01-01T00:00:00.000Z");
+    }
+
+    // Stream read failure / abort maps to HTTP 502 (not 400)
+    const failingStreamFetch: typeof fetch = async () => {
+      const brokenStream = new ReadableStream<Uint8Array>({
+        pull() {
+          throw new Error("socket timed out while reading body");
+        },
+      });
+      return new Response(brokenStream, { status: 200 });
+    };
+    const streamErrRes = await fetchRemoteSubscription(
+      "https://sub.example.com/slow",
+      failingStreamFetch
+    );
+    expect(streamErrRes.ok).toBe(false);
+    if (!streamErrRes.ok) {
+      expect(streamErrRes.status).toBe(502);
+    }
+  });
+
+  it("supports >1MiB..<=4MiB YAML upload/edit (6MiB body cap), avoids caching >512KiB YAML in app_cache, handles URL/paste edits & unchanged rawYaml without spurious sync bumps, and guards concurrent refresh", async () => {
+    const yamlV1 = `proxies:
+  - name: "Node-A"
+    type: vless
+    server: 198.51.100.1
+    port: 443
+rules:
+  - MATCH,DIRECT
+`;
+    const yamlV2 = `proxies:
+  - name: "Node-B"
+    type: trojan
+    server: 198.51.100.2
+    port: 443
+  - name: "Node-C"
+    type: ss
+    server: 198.51.100.3
+    port: 8388
+rules:
+  - DOMAIN,example.com,DIRECT
+  - MATCH,DIRECT
+`;
+    const fetchLog: string[] = [];
+    let onRefreshFetch: (() => Promise<void>) | null = null;
+    const h = makeHarness(
+      {},
+      {
+        subscriptionFetch: async (input) => {
+          const url = String(input);
+          fetchLog.push(url);
+          if (onRefreshFetch) {
+            const cb = onRefreshFetch;
+            onRefreshFetch = null;
+            await cb();
+          }
+          if (url === "https://sub.example.com/v1") {
+            return new Response(yamlV1, {
+              status: 200,
+              headers: {
+                "Subscription-Userinfo":
+                  "upload=100; download=200; total=1000; expire=1798761600",
+              },
+            });
+          }
+          if (url === "https://sub.example.com/v2") {
+            return new Response(yamlV2, {
+              status: 200,
+              headers: {
+                "Subscription-Userinfo":
+                  "upload=500; download=800; total=5000; expire=1830297600",
+              },
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      }
+    );
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // 1. Upload > 1 MiB and <= 4 MiB YAML via 6 MiB body cap, then edit with 1.8 MiB YAML
+    const padding15 = `# ${"x".repeat(1_500_000)}\n`;
+    const largeYaml15 = `${yamlV1}${padding15}`;
+    const createLarge = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "大体积订阅",
+        sourceType: "upload",
+        rawYaml: largeYaml15,
+        isDefault: false,
+      },
+    });
+    expect(createLarge.status).toBe(201);
+    const largeSubId = String(
+      (createLarge.json["subscription"] as Record<string, unknown>)["id"]
+    );
+
+    const largeYaml18 = `${yamlV2}# ${"y".repeat(1_800_000)}\n`;
+    const editLarge = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${largeSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: { rawYaml: largeYaml18 },
+      }
+    );
+    expect(editLarge.status).toBe(200);
+    expect(
+      (editLarge.json["subscription"] as Record<string, unknown>)["proxyCount"]
+    ).toBe(2);
+
+    // > 4 MiB YAML still rejected with 400
+    const overLimit = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "超限订阅",
+        sourceType: "upload",
+        rawYaml: `${yamlV1}# ${"z".repeat(4 * 1024 * 1024 + 64)}\n`,
+      },
+    });
+    expect(overLimit.status).toBe(400);
+
+    // 2. Create a URL subscription (default) and assign a VPN user
+    const createUrl = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "URL 订阅",
+        sourceType: "url",
+        sourceUrl: "https://sub.example.com/v1",
+        isDefault: true,
+      },
+    });
+    expect(createUrl.status).toBe(201);
+    const urlSubId = String(
+      (createUrl.json["subscription"] as Record<string, unknown>)["id"]
+    );
+
+    const userRes = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "bob",
+        email: "bob@ygvpn.example",
+        password: "BobPassword!1",
+        subscriptionIds: [urlSubId, largeSubId],
+      },
+    });
+    expect(userRes.status).toBe(201);
+    const bobId = String(
+      (userRes.json["account"] as Record<string, unknown>)["id"]
+    );
+    expect(
+      (userRes.json["account"] as Record<string, unknown>)["syncVersion"]
+    ).toBe(1);
+
+    // Verify /api/v1/client/sync skips caching >512KiB rawYaml in app_cache while delivering full payload
+    const bobLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "bob",
+        password: "BobPassword!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-bob-sub",
+      },
+    });
+    expect(bobLogin.status).toBe(200);
+    const bobToken = String(bobLogin.json["accessToken"]);
+
+    const syncBig1 = await h.req("GET", "/api/v1/client/sync", {
+      token: bobToken,
+    });
+    expect(syncBig1.status).toBe(200);
+    const syncBigSubs1 = syncBig1.json["subscriptions"] as Array<
+      Record<string, unknown>
+    >;
+    expect(
+      syncBigSubs1.find((s) => s["id"] === largeSubId)?.["rawYaml"]
+    ).toBe(largeYaml18);
+    const cachedSyncEntry = h.db.state.appCache.find(
+      (c) => c.namespace === "client_sync"
+    );
+    expect(cachedSyncEntry).toBeDefined();
+    expect(
+      (cachedSyncEntry?.payload as Record<string, unknown>)["subscriptionsOmitted"]
+    ).toBe(true);
+    expect(
+      (cachedSyncEntry?.payload as Record<string, unknown>)["subscriptions"]
+    ).toBeUndefined();
+
+    // Second sync hits node cache and still fetches fresh large subscriptions
+    const syncBig2 = await h.req("GET", "/api/v1/client/sync", {
+      token: bobToken,
+    });
+    expect(syncBig2.status).toBe(200);
+    expect(syncBig2.headers.get("X-YG-Cache")).toBe("HIT");
+    expect(
+      (syncBig2.json["subscriptions"] as Array<Record<string, unknown>>).find(
+        (s) => s["id"] === largeSubId
+      )?.["rawYaml"]
+    ).toBe(largeYaml18);
+
+    // 3. PATCH with unchanged rawYaml + only isDefault changed: must NOT refetch and must NOT bump syncVersion
+    const fetchCountBeforeUnchanged = fetchLog.length;
+    const patchUnchanged = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${urlSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          isDefault: false,
+          rawYaml: yamlV1,
+        },
+      }
+    );
+    expect(patchUnchanged.status).toBe(200);
+    expect(patchUnchanged.json["affectedUsers"]).toBe(0);
+    expect(fetchLog.length).toBe(fetchCountBeforeUnchanged);
+    expect(h.db.state.users.find((u) => u.id === bobId)?.sync_version).toBe(1);
+
+    // 4. PATCH metadata without rawYaml must NOT read or write raw_yaml column
+    const qStart = h.db.queryLog.length;
+    const patchMetaOnly = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${urlSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: { isDefault: true },
+      }
+    );
+    expect(patchMetaOnly.status).toBe(200);
+    expect(patchMetaOnly.json["affectedUsers"]).toBe(0);
+    const metaPatchQueries = h.db.queryLog.slice(qStart);
+    expect(metaPatchQueries.some((q) => q.includes("raw_yaml"))).toBe(false);
+
+    // 5. PATCH changing sourceUrl (even when legacy client accidentally resends old unchanged rawYaml) MUST refetch v2 and bump syncVersion
+    const patchUrl = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${urlSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          sourceType: "url",
+          sourceUrl: "https://sub.example.com/v2",
+          rawYaml: yamlV1,
+        },
+      }
+    );
+    expect(patchUrl.status).toBe(200);
+    expect(patchUrl.json["affectedUsers"]).toBe(1);
+    const patchedUrlSub = patchUrl.json["subscription"] as Record<
+      string,
+      unknown
+    >;
+    expect(patchedUrlSub["proxyCount"]).toBe(2);
+    expect(patchedUrlSub["uploadBytes"]).toBe(500);
+    expect(patchedUrlSub["downloadBytes"]).toBe(800);
+    expect(patchedUrlSub["totalBytes"]).toBe(5000);
+    expect(h.db.state.users.find((u) => u.id === bobId)?.sync_version).toBe(2);
+
+    // 6. Switch url -> paste clears traffic stats, expireAt, lastFetchedAt, and sourceUrl while preserving rawYaml
+    const switchToPaste = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${urlSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: { sourceType: "paste" },
+      }
+    );
+    expect(switchToPaste.status).toBe(200);
+    const pastedSub = switchToPaste.json["subscription"] as Record<
+      string,
+      unknown
+    >;
+    expect(pastedSub["sourceType"]).toBe("paste");
+    expect(pastedSub["sourceUrl"]).toBeNull();
+    expect(pastedSub["uploadBytes"]).toBe(0);
+    expect(pastedSub["downloadBytes"]).toBe(0);
+    expect(pastedSub["totalBytes"]).toBe(0);
+    expect(pastedSub["expireAt"]).toBeNull();
+    expect(pastedSub["lastFetchedAt"]).toBeNull();
+    expect(
+      h.db.state.subscriptions.find((s) => s.id === urlSubId)?.raw_yaml
+    ).toBe(yamlV2);
+
+    // 7. Switch paste -> url refetches remote v1 and restores traffic metadata
+    const switchBackUrl = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${urlSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          sourceType: "url",
+          sourceUrl: "https://sub.example.com/v1",
+        },
+      }
+    );
+    expect(switchBackUrl.status).toBe(200);
+    const backUrlSub = switchBackUrl.json["subscription"] as Record<
+      string,
+      unknown
+    >;
+    expect(backUrlSub["sourceType"]).toBe("url");
+    expect(backUrlSub["proxyCount"]).toBe(1);
+    expect(backUrlSub["uploadBytes"]).toBe(100);
+    expect(backUrlSub["totalBytes"]).toBe(1000);
+
+    // 8. Concurrent sourceUrl change during refresh returns 409 conflict without clobbering newer URL data
+    onRefreshFetch = async () => {
+      const target = h.db.state.subscriptions.find((s) => s.id === urlSubId);
+      if (target) {
+        target.source_url = "https://sub.example.com/v2";
+      }
+    };
+    const conflictRefresh = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${urlSubId}/refresh`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(conflictRefresh.status).toBe(409);
+  });
+
+  it("supports explicit empty subscriptionIds on POST /accounts, skips sync_version bump on unchanged PATCH /accounts subscriptionIds, records subscriptionName on revoke, and blocks non-admin access with 403", async () => {
+    const sampleYaml = `proxies:\n  - name: "Tokyo-1"\n    type: vless\n    server: 198.51.100.10\n    port: 443\n`;
+    const h = makeHarness();
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // Create an active default subscription
+    const defSubRes = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "默认公司订阅",
+        sourceType: "paste",
+        rawYaml: sampleYaml,
+        isDefault: true,
+      },
+    });
+    expect(defSubRes.status).toBe(201);
+    const defSubId = String(
+      (defSubRes.json["subscription"] as Record<string, unknown>)["id"]
+    );
+
+    // 1. POST /accounts with explicit subscriptionIds: [] overrides active default subscription
+    const noSubUser = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "nosub",
+        email: "nosub@ygvpn.example",
+        password: "UserPass!1",
+        subscriptionIds: [],
+      },
+    });
+    expect(noSubUser.status).toBe(201);
+    const nosubAcc = noSubUser.json["account"] as Record<string, unknown>;
+    const nosubId = String(nosubAcc["id"]);
+    expect(nosubAcc["subscriptionIds"]).toEqual([]);
+    expect(nosubAcc["syncVersion"]).toBe(1);
+
+    // Assign default sub via PATCH -> bumps syncVersion to 2
+    const patchAddSub = await h.req("PATCH", `/api/v1/admin/accounts/${nosubId}`, {
+      headers: { Cookie: cookie },
+      body: { subscriptionIds: [defSubId] },
+    });
+    expect(patchAddSub.status).toBe(200);
+    expect(
+      (patchAddSub.json["account"] as Record<string, unknown>)["syncVersion"]
+    ).toBe(2);
+
+    // 2. PATCH /accounts with unchanged subscriptionIds must NOT delete/reinsert and must NOT bump syncVersion
+    const qBefore = h.db.queryLog.length;
+    const patchSameSub = await h.req("PATCH", `/api/v1/admin/accounts/${nosubId}`, {
+      headers: { Cookie: cookie },
+      body: { subscriptionIds: [defSubId] },
+    });
+    expect(patchSameSub.status).toBe(200);
+    expect(
+      (patchSameSub.json["account"] as Record<string, unknown>)["syncVersion"]
+    ).toBe(2);
+    const sameQueries = h.db.queryLog.slice(qBefore);
+    expect(
+      sameQueries.some((q) => q.startsWith("DELETE FROM user_subscriptions"))
+    ).toBe(false);
+
+    // 3. Revoke subscription records subscriptionName in audit log
+    const revokeSub = await h.req(
+      "DELETE",
+      `/api/v1/admin/accounts/${nosubId}/subscriptions/${defSubId}`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(revokeSub.status).toBe(200);
+    const revokeAudit = h.db.state.auditLogs.find(
+      (l) => l.action === "admin.account_subscription_revoked"
+    );
+    expect(revokeAudit).toBeDefined();
+    expect(
+      (revokeAudit?.detail as Record<string, unknown>)["subscriptionName"]
+    ).toBe("默认公司订阅");
+
+    // 4. Non-admin client JWT accessing all admin subscription endpoints receives 403
+    const clientLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "nosub",
+        password: "UserPass!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-nosub-403",
+      },
+    });
+    expect(clientLogin.status).toBe(200);
+    const clientToken = String(clientLogin.json["accessToken"]);
+
+    const adminSubEndpoints: Array<[string, string, unknown?]> = [
+      ["GET", "/api/v1/admin/subscriptions"],
+      ["POST", "/api/v1/admin/subscriptions", { name: "x", sourceType: "paste", rawYaml: sampleYaml }],
+      ["GET", `/api/v1/admin/subscriptions/${defSubId}`],
+      ["PATCH", `/api/v1/admin/subscriptions/${defSubId}`, { name: "hacked" }],
+      ["POST", `/api/v1/admin/subscriptions/${defSubId}/refresh`],
+      ["DELETE", `/api/v1/admin/subscriptions/${defSubId}`],
+      ["PUT", `/api/v1/admin/accounts/${nosubId}/subscriptions/${defSubId}`],
+      ["DELETE", `/api/v1/admin/accounts/${nosubId}/subscriptions/${defSubId}`],
+    ];
+    for (const [method, path, body] of adminSubEndpoints) {
+      const res = await h.req(method, path, { token: clientToken, body });
+      expect(res.status, `expected 403 for non-admin ${method} ${path}`).toBe(403);
+    }
+  });
+
+  it("ensureExtendedSchema short-circuits lock-free when ready and tolerates concurrent 23505 on CREATE TABLE IF NOT EXISTS", async () => {
+    // Already-ready DB: only 1 read-only check query, 0 DDL statements
+    const readyDb = new InMemoryControlPlaneDb();
+    readyDb.extendedSchemaReady = true;
+    await ensureExtendedSchema(readyDb);
+    expect(readyDb.queryLog).toHaveLength(1);
+    expect(readyDb.queryLog[0]).toContain("to_regclass('traffic_usage_monthly')");
+    expect(readyDb.queryLog.some((q) => q.startsWith("ALTER TABLE") || q.startsWith("CREATE TABLE"))).toBe(false);
+
+    // Missing schema with concurrent 23505 race on CREATE TABLE IF NOT EXISTS: succeeds idempotently
+    const racingDb = new InMemoryControlPlaneDb();
+    racingDb.extendedSchemaReady = false;
+    racingDb.failNextCreateTableWithUnique = true;
+    await expect(ensureExtendedSchema(racingDb)).resolves.toBeUndefined();
+    expect(racingDb.extendedSchemaReady).toBe(true);
+    expect(racingDb.failNextCreateTableWithUnique).toBe(false);
   });
 });
 

@@ -1,0 +1,473 @@
+import {
+  isIPv6Literal,
+  isPublicHost,
+  stripHostBrackets,
+} from "./net-guard.js";
+import type { NodeProbeResult, NodeRow, RelayConfig } from "./types.js";
+import {
+  extractWGEndpoint,
+  formatRFC3339,
+  normalizeProtocolName,
+  stripBom,
+} from "./validation.js";
+
+export interface NodeProbeTarget {
+  hostname: string;
+  port: number;
+  protocol: string;
+  source: "extra_proxy" | "endpoint" | "relay" | "fallback_port";
+}
+
+export interface TcpProbeResult {
+  ok: boolean;
+  latencyMs: number | null;
+  error?: string;
+}
+
+export type TcpProbeFn = (
+  hostname: string,
+  port: number,
+  timeoutMs: number
+) => Promise<TcpProbeResult>;
+
+const DEFAULT_TARGET_TIMEOUT_MS = 3500;
+const TOTAL_PROBE_BUDGET_MS = 6500;
+const MIN_REMAINING_BUDGET_MS = 800;
+const MAX_PROBE_TARGETS = 3;
+const FALLBACK_TCP_PORTS: readonly { port: number; protocol: string }[] = [
+  { port: 443, protocol: "TCP:443" },
+  { port: 22, protocol: "SSH" },
+  { port: 80, protocol: "TCP:80" },
+];
+
+const UDP_ONLY_PROTOCOLS = new Set([
+  "hysteria",
+  "hysteria2",
+  "hy2",
+  "tuic",
+  "wireguard",
+  "wg",
+]);
+
+export function isPublicProbeHost(rawHost: string): boolean {
+  return isPublicHost(rawHost);
+}
+
+function isAllowedProbePort(port: number | null | undefined): port is number {
+  return (
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port >= 1 &&
+    port <= 65535 &&
+    port !== 25
+  );
+}
+
+export function formatHostPort(hostname: string, port: number): string {
+  const clean = stripHostBrackets(hostname);
+  return isIPv6Literal(clean) ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+interface ParsedExtraProxyItem {
+  type: string;
+  server: string;
+  port: number;
+  network: string;
+}
+
+function parseExtraProxyItems(extraYAML: string): ParsedExtraProxyItem[] {
+  const items: ParsedExtraProxyItem[] = [];
+  let current: ParsedExtraProxyItem | null = null;
+
+  const flush = (): void => {
+    if (current && (current.server || current.type || current.port)) {
+      items.push(current);
+    }
+    current = null;
+  };
+
+  for (const rawLine of stripBom(extraYAML).replace(/\r\n/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+
+    const isItemStart = /^\s*-\s+/.test(rawLine);
+    let lineBody = trimmed;
+    if (isItemStart) {
+      flush();
+      current = { type: "", server: "", port: 0, network: "" };
+      lineBody = trimmed.replace(/^-\s+/, "");
+    } else if (!current) {
+      continue;
+    }
+
+    const colonIdx = lineBody.indexOf(":");
+    if (colonIdx === -1) {
+      continue;
+    }
+    const key = lineBody.slice(0, colonIdx).trim().toLowerCase();
+    const val = lineBody
+      .slice(colonIdx + 1)
+      .trim()
+      .replace(/^["']+|["']+$/g, "");
+
+    if (key === "type" && !current.type) {
+      current.type = val.toLowerCase();
+    } else if (key === "server" && !current.server) {
+      current.server = stripHostBrackets(val);
+    } else if (key === "port" && current.port === 0) {
+      const p = Number(val);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        current.port = p;
+      }
+    } else if (key === "network" && !current.network) {
+      current.network = val.toLowerCase();
+    }
+  }
+  flush();
+  return items;
+}
+
+function parseRelayObject(raw: unknown): RelayConfig | null {
+  if (!raw) return null;
+  let obj: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+    return null;
+  }
+  const rec = obj as Record<string, unknown>;
+  const host = typeof rec["host"] === "string" ? stripHostBrackets(rec["host"]) : "";
+  const user = typeof rec["user"] === "string" ? rec["user"].trim() : "";
+  if (!host) return null;
+  const portRaw = rec["port"];
+  const port =
+    typeof portRaw === "number" && Number.isInteger(portRaw)
+      ? portRaw
+      : typeof portRaw === "string" && /^\d+$/.test(portRaw.trim())
+        ? Number(portRaw.trim())
+        : 22;
+  return { host, user, port };
+}
+
+function preferIPv4AndDomainOrder(hosts: readonly string[]): string[] {
+  const v4OrDomain: string[] = [];
+  const v6: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of hosts) {
+    const clean = stripHostBrackets(raw);
+    if (!clean || !isPublicProbeHost(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isIPv6Literal(clean)) {
+      v6.push(clean);
+    } else {
+      v4OrDomain.push(clean);
+    }
+  }
+  return [...v4OrDomain, ...v6];
+}
+
+export function extractNodeProbeTargets(node: NodeRow): NodeProbeTarget[] {
+  const primaryTcp: NodeProbeTarget[] = [];
+  const fallbackHosts: string[] = [];
+
+  // 1. Parse all extra proxy items (prioritize TCP protocols, IPv4/domain before IPv6)
+  if (node.extra_proxies_yaml && node.extra_proxies_yaml.trim() !== "") {
+    const items = parseExtraProxyItems(node.extra_proxies_yaml);
+    const tcpItems: NodeProbeTarget[] = [];
+    for (const item of items) {
+      if (!item.server) continue;
+      fallbackHosts.push(item.server);
+      const isUdpOnly =
+        UDP_ONLY_PROTOCOLS.has(item.type) || item.network === "udp";
+      if (!isUdpOnly && isAllowedProbePort(item.port)) {
+        tcpItems.push({
+          hostname: item.server,
+          port: item.port,
+          protocol: normalizeProtocolName(item.type) || "TCP",
+          source: "extra_proxy",
+        });
+      }
+    }
+    tcpItems.sort((a, b) => {
+      const aV6 = isIPv6Literal(a.hostname) ? 1 : 0;
+      const bV6 = isIPv6Literal(b.hostname) ? 1 : 0;
+      return aV6 - bV6;
+    });
+    primaryTcp.push(...tcpItems);
+  }
+
+  // 2. Collect WireGuard endpoint host (UDP only, used as fallback host)
+  const wgEndpoint =
+    node.wireguard_config && node.wireguard_config.trim() !== ""
+      ? extractWGEndpoint(node.wireguard_config)
+      : { host: "", port: 0 };
+
+  // 3. Explicit endpoint_host + endpoint_port when not a UDP-only WireGuard/Hysteria endpoint
+  const epHost = stripHostBrackets(node.endpoint_host ?? "");
+  const epPort =
+    node.endpoint_port === null || node.endpoint_port === undefined
+      ? null
+      : Number(node.endpoint_port);
+  const protoLower = (node.protocol_type ?? "").trim().toLowerCase();
+  const isWgEndpointPort =
+    wgEndpoint.port > 0 && epPort !== null && epPort === wgEndpoint.port;
+  const isUdpOnlyProtoType = UDP_ONLY_PROTOCOLS.has(protoLower);
+
+  if (
+    epHost &&
+    isAllowedProbePort(epPort) &&
+    !isUdpOnlyProtoType &&
+    !isWgEndpointPort
+  ) {
+    primaryTcp.push({
+      hostname: epHost,
+      port: epPort,
+      protocol: normalizeProtocolName(node.protocol_type ?? "") || "TCP",
+      source: "endpoint",
+    });
+  }
+
+  // 4. SSH relay endpoint (TCP 22 or custom SSH port)
+  const relay = parseRelayObject(node.relay_json);
+  if (relay && isAllowedProbePort(relay.port ?? 22)) {
+    primaryTcp.push({
+      hostname: relay.host,
+      port: relay.port ?? 22,
+      protocol: "SSH",
+      source: "relay",
+    });
+    fallbackHosts.push(relay.host);
+  }
+
+  // Collect fallback host candidates in priority order
+  if (node.exit_ip) fallbackHosts.unshift(node.exit_ip);
+  if (epHost) fallbackHosts.push(epHost);
+  if (wgEndpoint.host) fallbackHosts.push(wgEndpoint.host);
+
+  const deduped: NodeProbeTarget[] = [];
+  const seenKey = new Set<string>();
+  const pushTarget = (t: NodeProbeTarget): void => {
+    if (deduped.length >= MAX_PROBE_TARGETS) return;
+    const hostname = stripHostBrackets(t.hostname);
+    if (!isPublicProbeHost(hostname) || !isAllowedProbePort(t.port)) return;
+    const key = `${hostname.toLowerCase()}:${t.port}`;
+    if (seenKey.has(key)) return;
+    seenKey.add(key);
+    deduped.push({ ...t, hostname });
+  };
+
+  for (const t of primaryTcp) {
+    pushTarget(t);
+  }
+
+  // 5. Pure WireGuard / UDP-only fallback: probe common open TCP ports (443, 22, 80) on node host
+  if (deduped.length === 0) {
+    const orderedHosts = preferIPv4AndDomainOrder(fallbackHosts);
+    const primaryHost = orderedHosts[0];
+    if (primaryHost) {
+      for (const fb of FALLBACK_TCP_PORTS) {
+        pushTarget({
+          hostname: primaryHost,
+          port: fb.port,
+          protocol: fb.protocol,
+          source: "fallback_port",
+        });
+      }
+    }
+  }
+
+  return deduped;
+}
+
+function summarizeProbeError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("timeout") || lower.includes("timed out")) {
+    return "连接超时";
+  }
+  if (lower.includes("refused") || lower.includes("econnrefused")) {
+    return "目标端口拒绝连接";
+  }
+  if (lower.includes("dns") || lower.includes("enotfound") || lower.includes("resolve")) {
+    return "域名解析失败";
+  }
+  if (lower.includes("prohibited") || lower.includes("proxy request failed")) {
+    return "目标地址不可访问";
+  }
+  return msg.trim().slice(0, 120) || "连接失败";
+}
+
+async function probeViaNodeNet(
+  hostname: string,
+  port: number,
+  timeoutMs: number
+): Promise<TcpProbeResult> {
+  const net = await import("node:net");
+  return new Promise<TcpProbeResult>((resolve) => {
+    let settled = false;
+    const start = Date.now();
+    const socket = net.createConnection({ host: hostname, port });
+    const done = (result: TcpProbeResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      done({ ok: false, latencyMs: null, error: "连接超时" });
+    }, timeoutMs);
+
+    socket.once("connect", () => {
+      const latencyMs = Math.max(1, Math.round(Date.now() - start));
+      done({ ok: true, latencyMs });
+    });
+    socket.once("error", (err) => {
+      done({ ok: false, latencyMs: null, error: summarizeProbeError(err) });
+    });
+  });
+}
+
+export async function defaultTcpProbe(
+  hostname: string,
+  port: number,
+  timeoutMs: number
+): Promise<TcpProbeResult> {
+  let connectFn:
+    | ((
+        address: { hostname: string; port: number },
+        options?: { secureTransport?: string; allowHalfOpen: boolean }
+      ) => Socket)
+    | null = null;
+
+  try {
+    const mod = await import("cloudflare:sockets");
+    if (typeof mod.connect === "function") {
+      connectFn = mod.connect;
+    }
+  } catch {
+    connectFn = null;
+  }
+
+  if (!connectFn) {
+    return probeViaNodeNet(hostname, port, timeoutMs);
+  }
+
+  const start = Date.now();
+  let socket: Socket | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    socket = connectFn(
+      { hostname, port },
+      { secureTransport: "off", allowHalfOpen: false }
+    );
+    socket.closed.catch(() => {});
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("timeout"));
+      }, timeoutMs);
+    });
+
+    await Promise.race([socket.opened, timeoutPromise]);
+    const latencyMs = Math.max(1, Math.round(Date.now() - start));
+    return { ok: true, latencyMs };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: null,
+      error: summarizeProbeError(err),
+    };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (socket) {
+      await socket.close().catch(() => {});
+    }
+  }
+}
+
+export async function probeNodeLatency(
+  node: NodeRow,
+  options: {
+    probeTcp?: TcpProbeFn;
+    now?: () => Date;
+    targetTimeoutMs?: number;
+    totalBudgetMs?: number;
+  } = {}
+): Promise<NodeProbeResult> {
+  const probeTcp = options.probeTcp ?? defaultTcpProbe;
+  const nowFn = options.now ?? (() => new Date());
+  const targetTimeoutMs = options.targetTimeoutMs ?? DEFAULT_TARGET_TIMEOUT_MS;
+  const totalBudgetMs = options.totalBudgetMs ?? TOTAL_PROBE_BUDGET_MS;
+
+  const targets = extractNodeProbeTargets(node);
+  if (targets.length === 0) {
+    return {
+      nodeId: node.id,
+      ok: false,
+      latencyMs: null,
+      target: null,
+      protocol: null,
+      method: "tcp",
+      error: "节点未配置可探测的公网主机地址",
+      probedAt: formatRFC3339(nowFn()),
+    };
+  }
+
+  const deadline = Date.now() + totalBudgetMs;
+  let lastError = "连接超时";
+  let attemptedTarget: NodeProbeTarget = targets[0]!;
+
+  for (const target of targets) {
+    const remaining = deadline - Date.now();
+    if (remaining < MIN_REMAINING_BUDGET_MS && target !== targets[0]) {
+      break;
+    }
+    attemptedTarget = target;
+    const effectiveTimeout = Math.max(
+      MIN_REMAINING_BUDGET_MS,
+      Math.min(targetTimeoutMs, remaining > 0 ? remaining : targetTimeoutMs)
+    );
+    const res = await probeTcp(target.hostname, target.port, effectiveTimeout);
+    if (res.ok && res.latencyMs !== null && Number.isFinite(res.latencyMs)) {
+      const clampedMs = Math.max(1, Math.min(60000, Math.round(res.latencyMs)));
+      return {
+        nodeId: node.id,
+        ok: true,
+        latencyMs: clampedMs,
+        target: formatHostPort(target.hostname, target.port),
+        protocol: target.protocol,
+        method: "tcp",
+        error: null,
+        probedAt: formatRFC3339(nowFn()),
+      };
+    }
+    if (res.error) {
+      lastError = res.error;
+    }
+  }
+
+  return {
+    nodeId: node.id,
+    ok: false,
+    latencyMs: -1,
+    target: formatHostPort(attemptedTarget.hostname, attemptedTarget.port),
+    protocol: attemptedTarget.protocol,
+    method: "tcp",
+    error: lastError,
+    probedAt: formatRFC3339(nowFn()),
+  };
+}

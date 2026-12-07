@@ -358,4 +358,206 @@ fi
 [[ ! -e "${OUT_BAD}/mac-bad.ygnode" ]] || fail "拦截失败场景不应生成半成品 .ygnode"
 pass "provision-node.sh issue-device 顶层 YAML 注入拦截"
 
+# 8. Policy/yaml_import.rb 语法校验
+/usr/bin/ruby --disable-gems -c "${REPO_ROOT}/Policy/yaml_import.rb" >/dev/null || fail "Policy/yaml_import.rb Ruby 语法校验失败"
+pass "Policy/yaml_import.rb Ruby 语法校验"
+
+# 9. macOS 订阅/解析器/引擎离线单元测试（零 xcodebuild，临时目录编译轻量 WireGuardKit shim）
+if command -v swiftc >/dev/null 2>&1; then
+  WG_SHIM_DIR="${TMP_ROOT}/wg-shim"
+  mkdir -p "${WG_SHIM_DIR}"
+  cat > "${WG_SHIM_DIR}/WireGuardKit.swift" <<'SWIFT'
+import Foundation
+import Network
+
+public class BaseKey: Hashable, @unchecked Sendable {
+    public let rawValue: Data
+    public var base64Key: String { rawValue.base64EncodedString() }
+
+    public init?(base64Key: String) {
+        guard let data = Data(base64Encoded: base64Key), data.count == 32 else { return nil }
+        self.rawValue = data
+    }
+
+    public init?(rawValue: Data) {
+        guard rawValue.count == 32 else { return nil }
+        self.rawValue = rawValue
+    }
+
+    public static func == (lhs: BaseKey, rhs: BaseKey) -> Bool { lhs.rawValue == rhs.rawValue }
+    public func hash(into hasher: inout Hasher) { hasher.combine(rawValue) }
+}
+
+public final class PrivateKey: BaseKey, @unchecked Sendable {}
+public final class PublicKey: BaseKey, @unchecked Sendable {}
+public final class PreSharedKey: BaseKey, @unchecked Sendable {}
+
+public struct IPAddressRange: Equatable, Sendable {
+    public let address: IPAddress
+    public let networkPrefixLength: UInt8
+    public var stringRepresentation: String { "\(address)/\(networkPrefixLength)" }
+
+    public init?(from string: String) {
+        let parts = string.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let prefix = UInt8(parts[1]) else { return nil }
+        let host = String(parts[0])
+        if let v4 = IPv4Address(host), prefix <= 32 {
+            self.address = v4
+            self.networkPrefixLength = prefix
+        } else if let v6 = IPv6Address(host), prefix <= 128 {
+            self.address = v6
+            self.networkPrefixLength = prefix
+        } else {
+            return nil
+        }
+    }
+
+    public static func == (lhs: IPAddressRange, rhs: IPAddressRange) -> Bool {
+        lhs.stringRepresentation == rhs.stringRepresentation
+    }
+}
+
+public struct DNSServer: Equatable, Sendable {
+    public let address: IPAddress
+    public var stringRepresentation: String { "\(address)" }
+
+    public init?(from string: String) {
+        if let v4 = IPv4Address(string) {
+            self.address = v4
+        } else if let v6 = IPv6Address(string) {
+            self.address = v6
+        } else {
+            return nil
+        }
+    }
+
+    public static func == (lhs: DNSServer, rhs: DNSServer) -> Bool {
+        lhs.stringRepresentation == rhs.stringRepresentation
+    }
+}
+
+public struct Endpoint: Equatable, Sendable {
+    public let host: NWEndpoint.Host
+    public let port: NWEndpoint.Port
+    public var stringRepresentation: String {
+        switch host {
+        case .ipv6: return "[\(host)]:\(port.rawValue)"
+        default: return "\(host):\(port.rawValue)"
+        }
+    }
+
+    public init?(from string: String) {
+        let s = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let hostPart: String
+        let portPart: String
+        if s.hasPrefix("[") {
+            guard let close = s.firstIndex(of: "]") else { return nil }
+            let after = s.index(after: close)
+            guard after < s.endIndex, s[after] == ":" else { return nil }
+            hostPart = String(s[s.index(after: s.startIndex)..<close])
+            portPart = String(s[s.index(after: after)...])
+        } else {
+            guard let colon = s.lastIndex(of: ":") else { return nil }
+            hostPart = String(s[..<colon])
+            portPart = String(s[s.index(after: colon)...])
+        }
+        guard !hostPart.isEmpty, let portNum = UInt16(portPart), portNum > 0,
+              let nwPort = NWEndpoint.Port(rawValue: portNum) else { return nil }
+        if let v4 = IPv4Address(hostPart) {
+            self.host = .ipv4(v4)
+        } else if let v6 = IPv6Address(hostPart) {
+            self.host = .ipv6(v6)
+        } else {
+            self.host = .name(hostPart, nil)
+        }
+        self.port = nwPort
+    }
+
+    public func hasHostAsIPAddress() -> Bool {
+        switch host {
+        case .ipv4, .ipv6: return true
+        default: return false
+        }
+    }
+
+    public func hostname() -> String? {
+        if case .name(let name, _) = host { return name }
+        return nil
+    }
+}
+
+public struct InterfaceConfiguration: Sendable {
+    public var privateKey: PrivateKey
+    public var addresses: [IPAddressRange] = []
+    public var listenPort: UInt16?
+    public var mtu: UInt16?
+    public var dns: [DNSServer] = []
+    public var dnsSearch: [String] = []
+
+    public init(privateKey: PrivateKey) {
+        self.privateKey = privateKey
+    }
+}
+
+public struct PeerConfiguration: Sendable {
+    public var publicKey: PublicKey
+    public var preSharedKey: PreSharedKey?
+    public var allowedIPs: [IPAddressRange] = []
+    public var endpoint: Endpoint?
+    public var persistentKeepAlive: UInt16?
+
+    public init(publicKey: PublicKey) {
+        self.publicKey = publicKey
+    }
+}
+
+public final class TunnelConfiguration: @unchecked Sendable {
+    public var name: String?
+    public var interface: InterfaceConfiguration
+    public var peers: [PeerConfiguration]
+
+    public init(name: String?, interface: InterfaceConfiguration, peers: [PeerConfiguration]) {
+        self.name = name
+        self.interface = interface
+        self.peers = peers
+    }
+}
+SWIFT
+
+  swiftc -swift-version 5 -emit-module -emit-library \
+    -module-name WireGuardKit \
+    -emit-module-path "${WG_SHIM_DIR}/WireGuardKit.swiftmodule" \
+    -o "${WG_SHIM_DIR}/libWireGuardKit.dylib" \
+    "${WG_SHIM_DIR}/WireGuardKit.swift" \
+    || fail "离线测试 WireGuardKit shim 编译失败"
+
+  SUB_TEST_BIN="${TMP_ROOT}/test_subscriptions"
+  swiftc -swift-version 5 -parse-as-library \
+    -I "${WG_SHIM_DIR}" -L "${WG_SHIM_DIR}" -lWireGuardKit \
+    -Xlinker -rpath -Xlinker "${WG_SHIM_DIR}" \
+    -o "${SUB_TEST_BIN}" \
+    "${REPO_ROOT}/App/ClashPolicy.swift" \
+    "${REPO_ROOT}/App/YGRuleEngine.swift" \
+    "${REPO_ROOT}/App/YGTunnel.swift" \
+    "${REPO_ROOT}/App/ClashControl.swift" \
+    "${REPO_ROOT}/App/YGTunHelper.swift" \
+    "${REPO_ROOT}/Shared/String+ArrayConversion.swift" \
+    "${REPO_ROOT}/Shared/YGNodeBundle.swift" \
+    "${REPO_ROOT}/Shared/VPNProfile.swift" \
+    "${REPO_ROOT}/Shared/TunnelConfiguration+WgQuickConfig.swift" \
+    "${REPO_ROOT}/App/YGYAMLImporter.swift" \
+    "${REPO_ROOT}/App/YGAuthClient.swift" \
+    "${REPO_ROOT}/App/YGSubscriptions.swift" \
+    "${REPO_ROOT}/App/VPNNodes.swift" \
+    "${REPO_ROOT}/App/YGMihomoEngine.swift" \
+    "${SCRIPT_DIR}/test_subscriptions.swift" \
+    || fail "Scripts/test_subscriptions.swift 编译失败"
+
+  (cd "${REPO_ROOT}" && "${SUB_TEST_BIN}") || fail "Scripts/test_subscriptions.swift 运行失败"
+  pass "Scripts/test_subscriptions.swift（解析器/订阅存储/云同步/选点保护/引擎配置离线测试）"
+else
+  fail "未找到 swiftc，无法运行 Scripts/test_subscriptions.swift"
+fi
+
 printf '\n=== 全部 %d 项离线测试 PASS ===\n' "${PASS_COUNT}"

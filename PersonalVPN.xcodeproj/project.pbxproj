@@ -77,6 +77,10 @@
 				"8C0800000000000000000001",
 				"8C0900000000000000000001",
 				"8C0900000000000000000003",
+				"8C0900000000000000000005",
+				"8C0A00000000000000000001",
+				"8C0A00000000000000000003",
+				"8C0A00000000000000000005",
 				"000000000000000000000042",
 				"000000000000000000000040",
 				"D93EF0B721E4470F8FB6E101",
@@ -397,6 +401,10 @@
 				"8C0800000000000000000002",
 				"8C0900000000000000000002",
 				"8C0900000000000000000004",
+				"8C0900000000000000000006",
+				"8C0A00000000000000000002",
+				"8C0A00000000000000000004",
+				"8C0A00000000000000000006",
 				"000000000000000000000043",
 				"000000000000000000000041",
 				"D93EF0B721E4470F8FB6E102",
@@ -447,10 +455,10 @@
 			"buildSettings" = {
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
-				"CURRENT_PROJECT_VERSION" = "1";
+				"CURRENT_PROJECT_VERSION" = "2";
 				"ENABLE_HARDENED_RUNTIME" = "YES";
 				"MACOSX_DEPLOYMENT_TARGET" = "13.0";
-				"MARKETING_VERSION" = "1.0";
+				"MARKETING_VERSION" = "1.0.2";
 				"SDKROOT" = "macosx";
 				"SWIFT_VERSION" = "5.0";
 				"VPN_BUNDLE_ID" = "com.winjay.personalvpn";
@@ -466,10 +474,10 @@
 			"buildSettings" = {
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
-				"CURRENT_PROJECT_VERSION" = "1";
+				"CURRENT_PROJECT_VERSION" = "2";
 				"ENABLE_HARDENED_RUNTIME" = "YES";
 				"MACOSX_DEPLOYMENT_TARGET" = "13.0";
-				"MARKETING_VERSION" = "1.0";
+				"MARKETING_VERSION" = "1.0.2";
 				"SDKROOT" = "macosx";
 				"SWIFT_VERSION" = "5.0";
 				"VPN_BUNDLE_ID" = "com.winjay.personalvpn";
@@ -569,6 +577,14 @@
 		"8C0900000000000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0900000000000000000001"; };
 		"8C0900000000000000000003" = { "isa" = "PBXFileReference"; "path" = "YGAuthViews.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
 		"8C0900000000000000000004" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0900000000000000000003"; };
+		"8C0900000000000000000005" = { "isa" = "PBXFileReference"; "path" = "YGAppUpdater.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"8C0900000000000000000006" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0900000000000000000005"; };
+		"8C0A00000000000000000001" = { "isa" = "PBXFileReference"; "path" = "YGSubscriptions.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"8C0A00000000000000000002" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0A00000000000000000001"; };
+		"8C0A00000000000000000003" = { "isa" = "PBXFileReference"; "path" = "YGSubscriptionsView.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"8C0A00000000000000000004" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0A00000000000000000003"; };
+		"8C0A00000000000000000005" = { "isa" = "PBXFileReference"; "path" = "YGProxyGroupsView.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"8C0A00000000000000000006" = { "isa" = "PBXBuildFile"; "fileRef" = "8C0A00000000000000000005"; };
 	};
 	"rootObject" = "000000000000000000000035";
 }

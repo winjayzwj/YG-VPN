@@ -35,18 +35,197 @@
   }
 
   const TAB_TITLES = {
-    accounts: "用户",
-    nodes: "节点",
-    devices: "设备",
+    accounts: "用户管理",
+    nodes: "公司节点",
+    subscriptions: "订阅",
+    devices: "登录设备",
     admins: "管理员",
+    releases: "版本推送",
     audit: "审计日志"
   };
+
+  const SUB_SOURCE_LABELS = {
+    upload: "上传文件",
+    paste: "粘贴 YAML",
+    url: "远程 URL"
+  };
+
+  const MAX_SUBSCRIPTION_YAML_BYTES = 4 * 1024 * 1024;
 
   const NODE_STATUS_LABELS = {
     online: "在线",
     maintenance: "维护中",
     offline: "已停用"
   };
+
+  const DEFAULT_NODE_MONTHLY_QUOTA_BYTES = 1_000_000_000_000;
+  const MIN_NODE_MONTHLY_QUOTA_GB = 1;
+  const MAX_NODE_MONTHLY_QUOTA_GB = 100_000;
+
+  // ================================================================
+  // 30 Built-in Cute Animal Avatars (A01-A30, static ./avatars/*.jpg)
+  // ================================================================
+  const AVATAR_CATALOG = [
+    { id: "A01", name: "柴犬" },
+    { id: "A02", name: "大熊猫" },
+    { id: "A03", name: "橘猫" },
+    { id: "A04", name: "垂耳兔" },
+    { id: "A05", name: "狐狸" },
+    { id: "A06", name: "小企鹅" },
+    { id: "A07", name: "小棕熊" },
+    { id: "A08", name: "考拉" },
+    { id: "A09", name: "柯基" },
+    { id: "A10", name: "水豚" },
+    { id: "A11", name: "小熊猫" },
+    { id: "A12", name: "海豹" },
+    { id: "A13", name: "青蛙" },
+    { id: "A14", name: "小黄鸭" },
+    { id: "A15", name: "小猪" },
+    { id: "A16", name: "小绵羊" },
+    { id: "A17", name: "小奶牛" },
+    { id: "A18", name: "小狮子" },
+    { id: "A19", name: "小老虎" },
+    { id: "A20", name: "猫头鹰" },
+    { id: "A21", name: "小象" },
+    { id: "A22", name: "小恐龙" },
+    { id: "A23", name: "小鲸鱼" },
+    { id: "A24", name: "小章鱼" },
+    { id: "A25", name: "海獭" },
+    { id: "A26", name: "小刺猬" },
+    { id: "A27", name: "羊驼" },
+    { id: "A28", name: "浣熊" },
+    { id: "A29", name: "树懒" },
+    { id: "A30", name: "仓鼠" }
+  ];
+  const AVATAR_MAP = new Map(AVATAR_CATALOG.map((item) => [item.id, item]));
+  const VALID_AVATAR_ID_RE = /^A(?:0[1-9]|[12][0-9]|30)$/;
+
+  function normalizeAvatarId(raw) {
+    const id = String(raw || "").trim().toUpperCase();
+    return VALID_AVATAR_ID_RE.test(id) ? id : "";
+  }
+
+  function avatarDisplayLabel(avatarId) {
+    const id = normalizeAvatarId(avatarId);
+    if (!id) return "默认首字母";
+    const item = AVATAR_MAP.get(id);
+    return item ? `${item.name} · ${item.id}` : "默认首字母";
+  }
+
+  function renderUserAvatar(avatarId, username, opts = {}) {
+    const id = normalizeAvatarId(avatarId);
+    const sizeCls = opts.size ? ` size-${opts.size}` : "";
+    const extraCls = opts.extraClass ? ` ${opts.extraClass}` : "";
+    if (id) {
+      const item = AVATAR_MAP.get(id);
+      const alt = item ? item.name : id;
+      return `<span class="user-avatar has-photo${sizeCls}${extraCls}" title="${escapeHtml(alt)}"><img class="avatar-img" src="./avatars/${escapeHtml(id)}.jpg" alt="${escapeHtml(alt)}" loading="lazy" decoding="async" /></span>`;
+    }
+    const initial = (String(username || "?").trim() || "?").slice(0, 1).toUpperCase();
+    return `<span class="user-avatar${sizeCls}${extraCls}">${escapeHtml(initial)}</span>`;
+  }
+
+  // ================================================================
+  // Decimal Byte Formatting (1000-based: B / KB / MB / GB / TB)
+  // ================================================================
+  function currentPeriodMonth(now = new Date()) {
+    const shanghai = new Date(now.getTime() + 8 * 3600 * 1000);
+    const y = shanghai.getUTCFullYear();
+    const m = String(shanghai.getUTCMonth() + 1).padStart(2, "0");
+    return `${y}-${m}`;
+  }
+
+  function formatBytes(bytes) {
+    const num = Number(bytes);
+    if (!Number.isFinite(num) || num < 0) return "—";
+    if (num < 999.5) return `${Math.round(num)} B`;
+    const units = ["KB", "MB", "GB", "TB", "PB"];
+    let amount = num;
+    let unit = "B";
+    for (const next of units) {
+      if (amount >= 1000 || (unit === "B" && amount >= 999.5)) {
+        amount /= 1000;
+        unit = next;
+      } else {
+        break;
+      }
+    }
+    const decimals = amount >= 100 ? 1 : 2;
+    let rounded = Number(amount.toFixed(decimals));
+    const unitIdx = units.indexOf(unit);
+    if (rounded >= 1000 && unitIdx >= 0 && unitIdx < units.length - 1) {
+      rounded = Number((rounded / 1000).toFixed(2));
+      unit = units[unitIdx + 1];
+    }
+    return `${rounded} ${unit}`;
+  }
+
+  function formatUsagePercent(pct) {
+    const n = Number(pct);
+    if (!Number.isFinite(n) || n <= 0) return "0%";
+    return `${Number(n.toFixed(1))}%`;
+  }
+
+  function formatQuotaGBInput(bytes) {
+    const num = Number(bytes);
+    const validBytes = Number.isFinite(num) && num > 0 ? num : DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+    return String(Number((validBytes / 1_000_000_000).toFixed(3)));
+  }
+
+  function normalizeTrafficTotals(raw, fallbackMonth) {
+    const periodMonth = (raw && raw.periodMonth) || fallbackMonth || state?.stats?.periodMonth || currentPeriodMonth();
+    const rxBytes = Math.max(0, Number(raw?.rxBytes) || 0);
+    const txBytes = Math.max(0, Number(raw?.txBytes) || 0);
+    const totalRaw = Number(raw?.totalBytes);
+    const totalBytes = Number.isFinite(totalRaw) && totalRaw >= 0 ? totalRaw : rxBytes + txBytes;
+    return { periodMonth, rxBytes, txBytes, totalBytes };
+  }
+
+  function buildNodeTrafficSummary(rxBytes, txBytes, monthlyQuotaBytes, periodMonth) {
+    const rx = Math.max(0, Number(rxBytes) || 0);
+    const tx = Math.max(0, Number(txBytes) || 0);
+    const totalBytes = rx + tx;
+    const quotaRaw = Number(monthlyQuotaBytes);
+    const quota = Number.isFinite(quotaRaw) && quotaRaw > 0 ? quotaRaw : DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+    const usagePercent = quota > 0 ? Math.round((totalBytes / quota) * 1000) / 10 : 0;
+    const warningLevel = usagePercent >= 100 ? "exceeded" : usagePercent >= 80 ? "warning" : "normal";
+    return {
+      periodMonth: periodMonth || currentPeriodMonth(),
+      rxBytes: rx,
+      txBytes: tx,
+      totalBytes,
+      monthlyQuotaBytes: quota,
+      usagePercent,
+      warningLevel
+    };
+  }
+
+  function getNodeTrafficSummary(node) {
+    const raw = node?.monthlyTraffic;
+    const quotaRaw = Number(raw?.monthlyQuotaBytes ?? node?.monthlyQuotaBytes);
+    const monthlyQuotaBytes = Number.isFinite(quotaRaw) && quotaRaw > 0 ? quotaRaw : DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+    const periodMonth = raw?.periodMonth || state?.stats?.periodMonth || currentPeriodMonth();
+    const rxBytes = Math.max(0, Number(raw?.rxBytes) || 0);
+    const txBytes = Math.max(0, Number(raw?.txBytes) || 0);
+    const totalRaw = Number(raw?.totalBytes);
+    const totalBytes = Number.isFinite(totalRaw) && totalRaw >= 0 ? totalRaw : rxBytes + txBytes;
+    const usagePercent = typeof raw?.usagePercent === "number" && Number.isFinite(raw.usagePercent)
+      ? raw.usagePercent
+      : (monthlyQuotaBytes > 0 ? Math.round((totalBytes / monthlyQuotaBytes) * 1000) / 10 : 0);
+    const rawLevel = raw?.warningLevel;
+    const warningLevel = (rawLevel === "normal" || rawLevel === "warning" || rawLevel === "exceeded")
+      ? rawLevel
+      : (usagePercent >= 100 ? "exceeded" : usagePercent >= 80 ? "warning" : "normal");
+    return {
+      periodMonth,
+      rxBytes,
+      txBytes,
+      totalBytes,
+      monthlyQuotaBytes,
+      usagePercent,
+      warningLevel
+    };
+  }
 
   // ================================================================
   // Unified 4-Region Flag SVGs (JP / SG / US / HK + clean fallback)
@@ -78,14 +257,18 @@
   // ================================================================
   // Latency Badge (<=1000 green, 1001-2000 orange, >2000 black, timeout red)
   // ================================================================
-  function getLatencyBadge(node) {
-    if (node.status === "maintenance") {
+  function getLatencyBadge(node, options = {}) {
+    const preferLatency = Boolean(options.preferLatency);
+    if (!preferLatency && node.status === "maintenance") {
       return { text: "维护中", cls: "orange", colorVar: "var(--lg-warn)" };
     }
-    if (node.status === "offline") {
+    if (!preferLatency && node.status === "offline") {
       return { text: "已停用", cls: "muted", colorVar: "var(--lg-muted)" };
     }
-    if (node.latencyMs === null || node.latencyMs === undefined || node.latencyMs < 0) {
+    if (node.latencyMs == null) {
+      return { text: preferLatency ? "未测试" : "暂无数据", cls: "muted", colorVar: "var(--lg-muted)" };
+    }
+    if (node.latencyMs < 0) {
       return { text: "超时", cls: "red", colorVar: "var(--lg-destructive)" };
     }
     const ms = Math.round(Number(node.latencyMs));
@@ -124,6 +307,7 @@
   function createDemoState() {
     const now = Date.now();
     const ago = (mins) => new Date(now - mins * 60 * 1000).toISOString();
+    const periodMonth = currentPeriodMonth();
     return {
       currentUser: {
         id: "00000000-0000-4000-8000-000000000001",
@@ -174,7 +358,9 @@
           endpointPort: 51820,
           relay: null,
           sortOrder: 10,
-          assignedCount: 4
+          assignedCount: 4,
+          monthlyQuotaBytes: DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+          monthlyTraffic: buildNodeTrafficSummary(248_600_000_000, 36_400_000_000, DEFAULT_NODE_MONTHLY_QUOTA_BYTES, periodMonth)
         },
         {
           id: "sg-sin-1",
@@ -192,7 +378,9 @@
           endpointPort: 51820,
           relay: null,
           sortOrder: 20,
-          assignedCount: 2
+          assignedCount: 2,
+          monthlyQuotaBytes: DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+          monthlyTraffic: buildNodeTrafficSummary(742_000_000_000, 108_000_000_000, DEFAULT_NODE_MONTHLY_QUOTA_BYTES, periodMonth)
         },
         {
           id: "us-lax-1",
@@ -210,7 +398,9 @@
           endpointPort: 51820,
           relay: null,
           sortOrder: 30,
-          assignedCount: 2
+          assignedCount: 2,
+          monthlyQuotaBytes: DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+          monthlyTraffic: buildNodeTrafficSummary(912_000_000_000, 140_000_000_000, DEFAULT_NODE_MONTHLY_QUOTA_BYTES, periodMonth)
         },
         {
           id: "hk-hkg-1",
@@ -228,7 +418,9 @@
           endpointPort: 443,
           relay: null,
           sortOrder: 40,
-          assignedCount: 1
+          assignedCount: 1,
+          monthlyQuotaBytes: DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+          monthlyTraffic: buildNodeTrafficSummary(14_200_000_000, 2_300_000_000, DEFAULT_NODE_MONTHLY_QUOTA_BYTES, periodMonth)
         }
       ],
       accounts: [
@@ -237,6 +429,7 @@
           username: "alice",
           email: "alice@ygvpn.example",
           role: "家人",
+          avatarId: "A03",
           isAdmin: false,
           accountType: "user",
           status: "active",
@@ -245,8 +438,32 @@
           syncVersion: 9,
           nodeIds: ["jp-tyo-3", "sg-sin-1"],
           defaultNodeId: "jp-tyo-3",
+          subscriptionIds: ["sub_demo_corp", "sub_demo_ai"],
+          monthlyTraffic: {
+            periodMonth,
+            rxBytes: 430_400_000_000,
+            txBytes: 60_200_000_000,
+            totalBytes: 490_600_000_000
+          },
+          nodeTraffic: [
+            { nodeId: "sg-sin-1", rxBytes: 312_000_000_000, txBytes: 44_000_000_000, totalBytes: 356_000_000_000 },
+            { nodeId: "jp-tyo-3", rxBytes: 118_400_000_000, txBytes: 16_200_000_000, totalBytes: 134_600_000_000 }
+          ],
           devices: [
-            { id: "10000000-0000-4000-8000-000000000003", deviceName: "Alice MacBook Air", osVersion: "macOS 15.4", tunnelIP: "10.66.66.4", lastSeenAt: ago(14), isCurrent: false }
+            {
+              id: "10000000-0000-4000-8000-000000000003",
+              deviceName: "Alice MacBook Air",
+              osVersion: "macOS 15.4",
+              tunnelIP: "10.66.66.4",
+              lastSeenAt: ago(14),
+              isCurrent: false,
+              monthlyTraffic: {
+                periodMonth,
+                rxBytes: 430_400_000_000,
+                txBytes: 60_200_000_000,
+                totalBytes: 490_600_000_000
+              }
+            }
           ]
         },
         {
@@ -254,6 +471,7 @@
           username: "studio-dev",
           email: "dev@ygvpn.example",
           role: "研发机",
+          avatarId: "A01",
           isAdmin: false,
           accountType: "user",
           status: "active",
@@ -262,8 +480,32 @@
           syncVersion: 6,
           nodeIds: ["jp-tyo-3", "us-lax-1"],
           defaultNodeId: "jp-tyo-3",
+          subscriptionIds: ["sub_demo_corp"],
+          monthlyTraffic: {
+            periodMonth,
+            rxBytes: 1_024_000_000_000,
+            txBytes: 157_500_000_000,
+            totalBytes: 1_181_500_000_000
+          },
+          nodeTraffic: [
+            { nodeId: "us-lax-1", rxBytes: 912_000_000_000, txBytes: 140_000_000_000, totalBytes: 1_052_000_000_000 },
+            { nodeId: "jp-tyo-3", rxBytes: 112_000_000_000, txBytes: 17_500_000_000, totalBytes: 129_500_000_000 }
+          ],
           devices: [
-            { id: "10000000-0000-4000-8000-000000000004", deviceName: "Build Mini M4", osVersion: "macOS 15.5", tunnelIP: "10.66.66.5", lastSeenAt: ago(960), isCurrent: false }
+            {
+              id: "10000000-0000-4000-8000-000000000004",
+              deviceName: "Build Mini M4",
+              osVersion: "macOS 15.5",
+              tunnelIP: "10.66.66.5",
+              lastSeenAt: ago(960),
+              isCurrent: false,
+              monthlyTraffic: {
+                periodMonth,
+                rxBytes: 1_024_000_000_000,
+                txBytes: 157_500_000_000,
+                totalBytes: 1_181_500_000_000
+              }
+            }
           ]
         },
         {
@@ -271,6 +513,7 @@
           username: "guest-tmp",
           email: "guest@ygvpn.example",
           role: "访客",
+          avatarId: "A10",
           isAdmin: false,
           accountType: "user",
           status: "active",
@@ -279,12 +522,83 @@
           syncVersion: 3,
           nodeIds: ["jp-tyo-3"],
           defaultNodeId: "jp-tyo-3",
+          subscriptionIds: [],
+          monthlyTraffic: {
+            periodMonth,
+            rxBytes: 18_200_000_000,
+            txBytes: 2_700_000_000,
+            totalBytes: 20_900_000_000
+          },
+          nodeTraffic: [
+            { nodeId: "jp-tyo-3", rxBytes: 18_200_000_000, txBytes: 2_700_000_000, totalBytes: 20_900_000_000 }
+          ],
           devices: [
-            { id: "10000000-0000-4000-8000-000000000005", deviceName: "Guest Air", osVersion: "macOS 15.2", tunnelIP: "10.66.66.6", lastSeenAt: ago(4320), isCurrent: false }
+            {
+              id: "10000000-0000-4000-8000-000000000005",
+              deviceName: "Guest Air",
+              osVersion: "macOS 15.2",
+              tunnelIP: "10.66.66.6",
+              lastSeenAt: ago(4320),
+              isCurrent: false,
+              monthlyTraffic: {
+                periodMonth,
+                rxBytes: 18_200_000_000,
+                txBytes: 2_700_000_000,
+                totalBytes: 20_900_000_000
+              }
+            }
           ]
         }
       ],
+      subscriptions: [
+        {
+          id: "sub_demo_corp",
+          name: "公司全员专线订阅",
+          sourceType: "url",
+          sourceUrl: "https://sub.example.com/api/v1/client/subscribe?token=demo-corp",
+          rawYaml: "proxies:\n  - name: JP-Edge-01\n    type: vless\n    server: 198.51.100.10\n    port: 443\n  - name: SG-Edge-02\n    type: hysteria2\n    server: 198.51.100.11\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies: [JP-Edge-01, SG-Edge-02]\n  - name: AI\n    type: select\n    proxies: [JP-Edge-01]\nrules:\n  - DOMAIN-SUFFIX,openai.com,AI\n  - MATCH,Proxies\n",
+          proxyCount: 24,
+          groupCount: 6,
+          ruleCount: 312,
+          uploadBytes: 38_400_000_000,
+          downloadBytes: 241_600_000_000,
+          totalBytes: 1_000_000_000_000,
+          expireAt: new Date(now + 45 * 86400 * 1000).toISOString(),
+          status: "active",
+          isDefault: true,
+          lastFetchedAt: ago(25),
+          contentHash: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+          assignedUserIds: ["00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003"],
+          assignedCount: 2,
+          createdAt: ago(4320),
+          updatedAt: ago(25)
+        },
+        {
+          id: "sub_demo_ai",
+          name: "AI 研发专用分流",
+          sourceType: "upload",
+          sourceUrl: null,
+          rawYaml: "proxies:\n  - name: US-AI-01\n    type: vless\n    server: 203.0.113.20\n    port: 443\nproxy-groups:\n  - name: AI\n    type: select\n    proxies: [US-AI-01]\nrules:\n  - DOMAIN-SUFFIX,anthropic.com,AI\n  - MATCH,DIRECT\n",
+          proxyCount: 8,
+          groupCount: 3,
+          ruleCount: 96,
+          uploadBytes: 0,
+          downloadBytes: 0,
+          totalBytes: 0,
+          expireAt: null,
+          status: "active",
+          isDefault: false,
+          lastFetchedAt: null,
+          contentHash: "9f8e7d6c5b4a3210fedcba9876543210",
+          assignedUserIds: ["00000000-0000-4000-8000-000000000002"],
+          assignedCount: 1,
+          createdAt: ago(1440),
+          updatedAt: ago(180)
+        }
+      ],
       auditLogs: [
+        { id: 107, actorType: "user", actorName: "alice", action: "client.profile_updated", targetType: "user", targetId: "alice", detail: { username: "alice", avatarId: "A03", changedFields: ["avatarId"] }, createdAt: ago(6) },
+        { id: 106, actorType: "user", actorName: "studio-dev", action: "client.password_changed", targetType: "user", targetId: "studio-dev", detail: { username: "studio-dev", revokedOtherDevices: 1 }, createdAt: ago(9) },
         { id: 105, actorType: "admin", actorName: "winjay", action: "admin.account_node_granted", targetType: "user", targetId: "alice", detail: { nodeId: "sg-sin-1" }, createdAt: ago(12) },
         { id: 104, actorType: "admin", actorName: "winjay", action: "admin.node_updated", targetType: "node", targetId: "hk-hkg-1", detail: { name: "香港 4", status: "maintenance", changedFields: ["status"] }, createdAt: ago(48) },
         { id: 103, actorType: "user", actorName: "alice", action: "auth.login", targetType: "device", targetId: "Alice MacBook Air", detail: { clientType: "macos", deviceName: "Alice MacBook Air", tunnelIP: "10.66.66.4" }, createdAt: ago(120) },
@@ -302,18 +616,24 @@
     currentUser: null,
     admins: [],
     nodes: [],
+    subscriptions: [],
     accounts: [],
+    stats: null,
     auditLogs: [],
+    releases: [],
     adminSessions: [],
     cacheStats: null,
     activeTab: TAB_TITLES[readSavedTab()] ? readSavedTab() : "accounts",
     filterNodeId: null,
     searchQuery: "",
+    nodeSearchQuery: "",
+    subSearchQuery: "",
     deviceSearchQuery: "",
     adminSearchQuery: "",
     auditFilter: "all",
     lastSyncedAt: null,
     busyKeys: new Set(),
+    nodeProbeMeta: new Map(),
     pendingConfirm: null
   };
 
@@ -455,6 +775,7 @@
 
   function clearSessionAndReturnToLogin(reason) {
     state.currentUser = null;
+    if (nodeMembersDialog.open) nodeMembersDialog.close();
     purgeLegacyBrowserTokens();
     delete document.documentElement.dataset.booting;
     showScreen("login");
@@ -482,8 +803,37 @@
 
   function syncDemoAssignedCounts() {
     for (const node of demoStore.nodes) {
-      node.assignedCount = demoStore.accounts.filter((a) => a.nodeIds.includes(node.id)).length;
+      node.assignedCount = demoStore.accounts.filter((a) => (a.nodeIds || []).includes(node.id)).length;
     }
+    for (const sub of (demoStore.subscriptions || [])) {
+      const uids = demoStore.accounts
+        .filter((a) => (a.subscriptionIds || []).includes(sub.id))
+        .map((a) => a.id);
+      sub.assignedUserIds = uids;
+      sub.assignedCount = uids.length;
+    }
+  }
+
+  function computeDemoStats() {
+    const periodMonth = currentPeriodMonth();
+    let totalMonthlyTrafficBytes = 0;
+    let totalMonthlyQuotaBytes = 0;
+    let quotaWarningNodes = 0;
+    let quotaExceededNodes = 0;
+    for (const node of demoStore.nodes) {
+      const summary = getNodeTrafficSummary(node);
+      totalMonthlyTrafficBytes += summary.totalBytes;
+      totalMonthlyQuotaBytes += summary.monthlyQuotaBytes;
+      if (summary.warningLevel === "exceeded") quotaExceededNodes += 1;
+      else if (summary.warningLevel === "warning") quotaWarningNodes += 1;
+    }
+    return {
+      periodMonth,
+      totalMonthlyTrafficBytes,
+      totalMonthlyQuotaBytes,
+      quotaWarningNodes,
+      quotaExceededNodes
+    };
   }
 
   async function loadBootstrap(silent = false, extraOptions = {}) {
@@ -492,8 +842,26 @@
       state.currentUser = demoStore.currentUser;
       state.admins = demoStore.admins;
       state.nodes = demoStore.nodes;
+      state.subscriptions = demoStore.subscriptions || [];
       state.accounts = demoStore.accounts;
+      state.stats = computeDemoStats();
       state.auditLogs = demoStore.auditLogs;
+      state.releases = demoStore.releases || (demoStore.releases = [
+        {
+          id: "rel_demo_103",
+          platform: "macos",
+          version: "1.0.3",
+          build: 3,
+          downloadUrl: "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.3/YG-VPN-macOS-arm64.dmg",
+          sha256: "4c68b8c300000000000000000000000000000000000000000000000000000000",
+          releaseNotes: "- 新增公司分配与导入分组展示\n- 支持应用内下载并重启安装",
+          forceUpdate: false,
+          isActive: true,
+          publishedBy: "winjay",
+          publishedAt: new Date(Date.now() - 3600_000).toISOString(),
+          updatedAt: new Date(Date.now() - 3600_000).toISOString()
+        }
+      ]);
       state.lastSyncedAt = new Date();
       renderAll();
       if (!silent) notify("已刷新本地演示数据");
@@ -512,7 +880,9 @@
     state.currentUser = data.currentUser;
     state.admins = Array.isArray(data.admins) ? data.admins : [];
     state.nodes = Array.isArray(data.nodes) ? data.nodes : [];
+    state.subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
     state.accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    state.stats = data.stats && typeof data.stats === "object" ? data.stats : null;
     state.lastSyncedAt = new Date();
     renderAll();
     if (!silent) notify("已同步最新节点与账号状态");
@@ -627,6 +997,8 @@
           openAdminDialog(null);
         } else if (state.activeTab === "nodes") {
           openNodeDialog(null);
+        } else if (state.activeTab === "subscriptions") {
+          openSubscriptionDialog(null);
         } else {
           openAccountDialog(null);
         }
@@ -836,6 +1208,8 @@
       loadAuditLogs(true);
     } else if (tabName === "admins") {
       loadAdminOps(true);
+    } else if (tabName === "releases") {
+      loadReleases(true);
     }
   }
 
@@ -970,6 +1344,8 @@
         await loadAuditLogs(true);
       } else if (state.activeTab === "admins") {
         await loadAdminOps(true);
+      } else if (state.activeTab === "releases") {
+        await loadReleases(true);
       }
     } catch (err) {
       if (err.status !== 401) notify(err.message || "同步失败");
@@ -1019,18 +1395,13 @@
     }
     document.getElementById("admin-email-label").textContent = user.email || user.username || "";
 
-    const modePill = document.getElementById("sidebar-mode-pill");
-    if (state.mode === "demo") {
-      modePill.textContent = "演示数据";
-      modePill.classList.add("demo");
-    } else {
-      modePill.textContent = "控制面";
-      modePill.classList.remove("demo");
-    }
+    document.getElementById("sidebar-demo-label").hidden = state.mode !== "demo";
 
     const totalDevices = state.accounts.reduce((sum, acc) => sum + (acc.devices?.length || 0), 0);
     document.getElementById("nav-count-accounts").textContent = String(state.accounts.length);
     document.getElementById("nav-count-nodes").textContent = String(state.nodes.length);
+    const navSubCount = document.getElementById("nav-count-subscriptions");
+    if (navSubCount) navSubCount.textContent = String(state.subscriptions.length);
     document.getElementById("nav-count-devices").textContent = String(totalDevices);
     document.getElementById("nav-count-admins").textContent = String(state.admins.length);
   }
@@ -1048,7 +1419,7 @@
       <div class="lg-menu-label">按授权节点筛选</div>
       <button type="button" class="lg-menu-item" role="menuitemradio" aria-checked="${!state.filterNodeId}" data-pick-filter="">
         <span class="lg-menu-item-left"><span class="lg-menu-check">${!state.filterNodeId ? "✓" : ""}</span><span>全部节点</span></span>
-        <span class="mono" style="font-size:11.5px;color:var(--lg-subtle);">${state.accounts.length}</span>
+        <span class="mono" style="font-size:var(--type-meta);color:var(--lg-subtle);">${state.accounts.length}</span>
       </button>
       <div class="lg-menu-sep" role="separator"></div>
       ${state.nodes.map((n) => {
@@ -1061,7 +1432,7 @@
               ${flagIcon(n.regionCode)}
               <span>${escapeHtml(n.name)}</span>
             </span>
-            <span class="mono" style="font-size:11.5px;color:var(--lg-subtle);">${count}</span>
+            <span class="mono" style="font-size:var(--type-meta);color:var(--lg-subtle);">${count}</span>
           </button>
         `;
       }).join("")}
@@ -1115,15 +1486,30 @@
           `;
         }).join("");
 
+        const sids = acc.subscriptionIds || [];
+        const assignedSubs = state.subscriptions.filter((s) => sids.includes(s.id));
+        const subChipsHTML = assignedSubs.map((s) => {
+          const disabledCls = s.status === "disabled" ? "disabled" : "";
+          const suffix = s.status === "disabled" ? " · 停用" : "";
+          return `
+            <span class="sub-chip ${disabledCls}">
+              <span>${escapeHtml(s.name)}${suffix}</span>
+            </span>
+          `;
+        }).join("");
+
         const assignMenuId = `assign-menu-${acc.id}`;
+        const assignSubMenuId = `assign-sub-menu-${acc.id}`;
         const moreMenuId = `more-menu-${acc.id}`;
         const isDisabled = acc.status === "disabled";
         const devs = acc.devices || [];
+        const traffic = normalizeTrafficTotals(acc.monthlyTraffic);
+        const trafficTitle = `统计月份：${traffic.periodMonth}\n下行 ↓ ${formatBytes(traffic.rxBytes)} · 上行 ↑ ${formatBytes(traffic.txBytes)}`;
 
         return `
           <div class="account-row ${isDisabled ? "disabled-row" : ""}">
             <div class="user-cell">
-              <span class="user-avatar">${escapeHtml((acc.username || "?").slice(0, 1).toUpperCase())}</span>
+              ${renderUserAvatar(acc.avatarId, acc.username)}
               <div class="user-text">
                 <div class="user-name">
                   <span>${escapeHtml(acc.username)}</span>
@@ -1135,32 +1521,64 @@
             </div>
 
             <div class="nodes-cell">
-              ${chipsHTML || '<span style="font-size:12px;color:var(--lg-subtle);">暂未分配节点</span>'}
-              <div class="lg-menu-anchor">
-                <button type="button" class="assign-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
-                  <span>分配</span>
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-                </button>
-                <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配节点">
-                  <div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用节点</div>
-                  ${state.nodes.map((n) => {
-                    const checked = nids.includes(n.id);
-                    const badge = getLatencyBadge(n);
-                    const busy = state.busyKeys.has(`toggle:${acc.id}:${n.id}`);
-                    return `
-                      <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-node="${escapeHtml(acc.id)}|${escapeHtml(n.id)}" ${busy ? "disabled" : ""}>
-                        <span class="lg-menu-item-left">
-                          <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
-                          ${flagIcon(n.regionCode)}
-                          <span>${escapeHtml(n.name)}</span>
-                        </span>
-                        <span class="mono" style="font-size:11px;color:${badge.colorVar};">${escapeHtml(badge.text)}</span>
-                      </button>
-                    `;
-                  }).join("")}
+              <div class="account-assign-stack">
+                <div class="account-assign-row">
+                  ${chipsHTML || '<span style="font-size:var(--type-meta);color:var(--lg-subtle);">暂未分配节点</span>'}
+                  <div class="lg-menu-anchor">
+                    <button type="button" class="assign-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
+                      <span>节点</span>
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配节点">
+                      <div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用节点</div>
+                      ${state.nodes.map((n) => {
+                        const checked = nids.includes(n.id);
+                        const badge = getLatencyBadge(n);
+                        const busy = state.busyKeys.has(`toggle:${acc.id}:${n.id}`);
+                        return `
+                          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-node="${escapeHtml(acc.id)}|${escapeHtml(n.id)}" ${busy ? "disabled" : ""}>
+                            <span class="lg-menu-item-left">
+                              <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
+                              ${flagIcon(n.regionCode)}
+                              <span>${escapeHtml(n.name)}</span>
+                            </span>
+                            <span class="mono" style="font-size:var(--type-caption);color:${badge.colorVar};">${escapeHtml(badge.text)}</span>
+                          </button>
+                        `;
+                      }).join("")}
+                    </div>
+                  </div>
                 </div>
+                ${state.subscriptions.length > 0 || assignedSubs.length > 0 ? `
+                <div class="account-assign-row">
+                  ${subChipsHTML || '<span style="font-size:var(--type-meta);color:var(--lg-subtle);">未分配订阅</span>'}
+                  <div class="lg-menu-anchor">
+                    <button type="button" class="assign-trigger sub-trigger" data-menu-trigger="${escapeHtml(assignSubMenuId)}" aria-haspopup="menu" aria-expanded="false">
+                      <span>订阅</span>
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    </button>
+                    <div class="lg-menu-card" id="${escapeHtml(assignSubMenuId)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配订阅">
+                      <div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用订阅</div>
+                      ${state.subscriptions.map((s) => {
+                        const checked = sids.includes(s.id);
+                        const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${s.id}`);
+                        return `
+                          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-sub="${escapeHtml(acc.id)}|${escapeHtml(s.id)}|${escapeHtml(assignSubMenuId)}" ${busy ? "disabled" : ""}>
+                            <span class="lg-menu-item-left">
+                              <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
+                              <span>${escapeHtml(s.name)}</span>
+                            </span>
+                            <span class="mono" style="font-size:var(--type-caption);color:${s.status === "disabled" ? "var(--lg-muted)" : "var(--lg-subtle)"};">${s.status === "disabled" ? "停用" : `${s.proxyCount} 节点`}</span>
+                          </button>
+                        `;
+                      }).join("")}
+                    </div>
+                  </div>
+                </div>` : ""}
               </div>
             </div>
+
+            <div class="traffic-cell mono ${traffic.totalBytes === 0 ? "is-zero" : ""}" title="${escapeHtml(trafficTitle)}">${escapeHtml(formatBytes(traffic.totalBytes))}</div>
 
             <div class="device-cell mono">${devs.length} / ${acc.maxDevices} 台</div>
 
@@ -1171,7 +1589,7 @@
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(moreMenuId)}" role="menu" aria-label="${escapeHtml(acc.username)} 操作菜单">
                   <button type="button" class="lg-menu-item" role="menuitem" data-open-detail="${escapeHtml(acc.id)}">
-                    <span class="lg-menu-item-left">查看已绑定设备</span>
+                    <span class="lg-menu-item-left">查看流量与设备</span>
                   </button>
                   <button type="button" class="lg-menu-item" role="menuitem" data-edit-acc="${escapeHtml(acc.id)}">
                     <span class="lg-menu-item-left">编辑 / 重置密码</span>
@@ -1190,8 +1608,12 @@
 
     const totalDevs = state.accounts.reduce((s, a) => s + (a.devices?.length || 0), 0);
     const onlineCount = state.nodes.filter((n) => n.status === "online").length;
+    const accountsMonthlyBytes = state.accounts.reduce((s, a) => s + normalizeTrafficTotals(a.monthlyTraffic).totalBytes, 0);
+    const totalMonthlyBytes = typeof state.stats?.totalMonthlyTrafficBytes === "number" && state.mode === "live"
+      ? state.stats.totalMonthlyTrafficBytes
+      : accountsMonthlyBytes;
     document.getElementById("summary-text").textContent =
-      `${state.accounts.length} 位用户 · ${onlineCount}/${state.nodes.length} 节点在线 · ${totalDevs} 台设备`;
+      `${state.accounts.length} 位用户 · ${onlineCount}/${state.nodes.length} 节点在线 · ${totalDevs} 台设备 · 本月流量 ${formatBytes(totalMonthlyBytes)}`;
     document.getElementById("footer-sync-meta").textContent = state.mode === "demo"
       ? "演示数据"
       : state.lastSyncedAt
@@ -1212,6 +1634,14 @@
         e.stopPropagation();
         const [accId, nodeId] = btn.dataset.toggleNode.split("|");
         await handleToggleAccountNode(accId, nodeId);
+      });
+    });
+
+    container.querySelectorAll("[data-toggle-sub]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const [accId, subId, menuId] = btn.dataset.toggleSub.split("|");
+        await handleToggleAccountSubscription(accId, subId, menuId);
       });
     });
 
@@ -1246,7 +1676,7 @@
     });
   }
 
-  async function handleToggleAccountNode(accId, nodeId) {
+  async function handleToggleAccountNode(accId, nodeId, requestedAssignment) {
     const acc = state.accounts.find((a) => a.id === accId);
     const node = state.nodes.find((n) => n.id === nodeId);
     if (!acc || !node) return;
@@ -1254,6 +1684,8 @@
     if (state.busyKeys.has(key)) return;
 
     const currentlyAssigned = (acc.nodeIds || []).includes(nodeId);
+    const fromMembersDialog = requestedAssignment !== undefined;
+    if (currentlyAssigned === requestedAssignment) return;
     state.busyKeys.add(key);
 
     try {
@@ -1275,9 +1707,12 @@
           method: currentlyAssigned ? "DELETE" : "PUT",
           body: currentlyAssigned ? undefined : {}
         });
-        acc.nodeIds = Array.isArray(res.nodeIds) ? res.nodeIds : [];
-        acc.defaultNodeId = res.defaultNodeId ?? null;
-        acc.syncVersion = res.syncVersion ?? acc.syncVersion;
+        const current = state.accounts.find((a) => a.id === accId);
+        if (current && res.syncVersion >= (current.syncVersion || 0)) {
+          current.nodeIds = res.nodeIds;
+          current.defaultNodeId = res.defaultNodeId ?? null;
+          current.syncVersion = res.syncVersion;
+        }
       }
 
       state.busyKeys.delete(key);
@@ -1286,7 +1721,7 @@
       // Keep the assign menu open for smooth multi-node toggling
       const menu = document.getElementById(`assign-menu-${acc.id}`);
       const trig = document.querySelector(`[data-menu-trigger="assign-menu-${acc.id}"]`);
-      if (menu && trig) {
+      if (!fromMembersDialog && menu && trig) {
         menu.classList.add("open");
         trig.setAttribute("aria-expanded", "true");
         positionMenuCard(menu, trig);
@@ -1300,15 +1735,662 @@
     } catch (err) {
       state.busyKeys.delete(key);
       renderAccounts();
+      if (fromMembersDialog) throw err;
       if (err.status !== 401) notify(err.message || "更新节点授权失败");
     }
   }
 
-  function renderNodesGrid() {
-    const grid = document.getElementById("nodes-grid");
+  function syncLocalSubBindingsFromAccounts() {
+    for (const sub of state.subscriptions) {
+      const uids = state.accounts
+        .filter((a) => (a.subscriptionIds || []).includes(sub.id))
+        .map((a) => a.id);
+      sub.assignedUserIds = uids;
+      sub.assignedCount = uids.length;
+    }
+  }
+
+  function syncLocalAccountBindingsFromSub(sub) {
+    const uidSet = new Set(sub.assignedUserIds || []);
+    for (const acc of state.accounts) {
+      const cur = new Set(acc.subscriptionIds || []);
+      if (uidSet.has(acc.id)) cur.add(sub.id);
+      else cur.delete(sub.id);
+      acc.subscriptionIds = [...cur];
+    }
+  }
+
+  function reopenMenuCard(menuId) {
+    if (!menuId) return;
+    const menu = document.getElementById(menuId);
+    const trig = document.querySelector(`[data-menu-trigger="${menuId}"]`);
+    if (menu && trig) {
+      menu.classList.add("open");
+      trig.setAttribute("aria-expanded", "true");
+      positionMenuCard(menu, trig);
+    }
+  }
+
+  async function handleToggleAccountSubscription(accId, subId, reopenMenuId) {
+    const acc = state.accounts.find((a) => a.id === accId);
+    const sub = state.subscriptions.find((s) => s.id === subId);
+    if (!acc || !sub) return;
+    const key = `toggle-sub:${accId}:${subId}`;
+    if (state.busyKeys.has(key)) return;
+
+    const currentlyAssigned = (acc.subscriptionIds || []).includes(subId);
+    state.busyKeys.add(key);
+    if (state.mode !== "demo") {
+      renderAccounts();
+      renderSubscriptionsTable();
+      reopenMenuCard(reopenMenuId);
+    }
+
+    try {
+      if (state.mode === "demo") {
+        acc.subscriptionIds = currentlyAssigned
+          ? (acc.subscriptionIds || []).filter((id) => id !== subId)
+          : [...(acc.subscriptionIds || []), subId];
+        acc.syncVersion = (acc.syncVersion || 1) + 1;
+        syncDemoAssignedCounts();
+        pushDemoAudit(
+          currentlyAssigned ? "admin.account_subscription_revoked" : "admin.account_subscription_granted",
+          "user",
+          acc.username,
+          { subscriptionId: subId, subscriptionName: sub.name }
+        );
+      } else {
+        const res = await apiRequest(
+          `/api/v1/admin/accounts/${encodeURIComponent(accId)}/subscriptions/${encodeURIComponent(subId)}`,
+          { method: currentlyAssigned ? "DELETE" : "PUT" }
+        );
+        const current = state.accounts.find((a) => a.id === accId);
+        if (current && (res.syncVersion === undefined || res.syncVersion >= (current.syncVersion || 0))) {
+          current.subscriptionIds = Array.isArray(res.subscriptionIds) ? res.subscriptionIds : [];
+          if (res.syncVersion !== undefined) current.syncVersion = res.syncVersion;
+          syncLocalSubBindingsFromAccounts();
+        }
+      }
+
+      state.busyKeys.delete(key);
+      renderAll();
+      reopenMenuCard(reopenMenuId);
+
+      const latestAcc = state.accounts.find((a) => a.id === accId) || acc;
+      notify(
+        currentlyAssigned
+          ? `已收回 ${latestAcc.username} 的订阅「${sub.name}」（v${latestAcc.syncVersion}）`
+          : `已为 ${latestAcc.username} 分配订阅「${sub.name}」（v${latestAcc.syncVersion}）`
+      );
+    } catch (err) {
+      state.busyKeys.delete(key);
+      renderAll();
+      reopenMenuCard(reopenMenuId);
+      if (err.status !== 401) notify(err.message || "更新订阅分配失败");
+    }
+  }
+
+  // ================================================================
+  // TAB 2.5: Clash Subscriptions List, Refresh, Status & User Assignment
+  // ================================================================
+  function formatSubExpire(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function formatSubscriptionUrlHost(rawUrl) {
+    if (!rawUrl) return "";
+    try {
+      return new URL(rawUrl).host;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function renderSubscriptionsTable() {
+    const container = document.getElementById("subscriptions-list");
+    const summaryEl = document.getElementById("subscriptions-summary-text");
+    const metaEl = document.getElementById("subscriptions-meta-text");
+    if (!container) return;
+
+    const q = state.subSearchQuery.trim().toLowerCase();
+    const rows = state.subscriptions.filter((s) => {
+      if (!q) return true;
+      const srcLabel = (SUB_SOURCE_LABELS[s.sourceType] || s.sourceType || "").toLowerCase();
+      return (s.name || "").toLowerCase().includes(q) ||
+        (s.id || "").toLowerCase().includes(q) ||
+        srcLabel.includes(q);
+    });
+
+    if (!rows.length) {
+      if (!state.subscriptions.length && !q) {
+        container.innerHTML = `
+          <div class="empty-state empty-state-cta">
+            <div>暂无公司导入订阅，支持上传 Clash YAML、直接粘贴或远程 URL 拉取</div>
+            <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-sub">${PLUS_ICON_SVG}<span>新增订阅</span></button>
+          </div>
+        `;
+      } else {
+        container.innerHTML = `<div class="empty-state">没有匹配的订阅</div>`;
+      }
+    } else {
+      container.innerHTML = rows.map((sub) => {
+        const isDisabled = sub.status === "disabled";
+        const srcLabel = SUB_SOURCE_LABELS[sub.sourceType] || sub.sourceType || "上传文件";
+        const assignedIds = new Set(sub.assignedUserIds || []);
+        const assignedUsers = state.accounts.filter((a) => assignedIds.has(a.id));
+        const userNames = assignedUsers.map((a) => a.username).join("、");
+        const assignMenuId = `sub-assign-menu-${sub.id}`;
+        const moreMenuId = `sub-more-menu-${sub.id}`;
+        const statusBusy = state.busyKeys.has(`sub-status:${sub.id}`);
+        const refreshBusy = state.busyKeys.has(`sub-refresh:${sub.id}`);
+
+        const usedBytes = Math.max(0, Number(sub.uploadBytes || 0)) + Math.max(0, Number(sub.downloadBytes || 0));
+        const totalBytes = Math.max(0, Number(sub.totalBytes || 0));
+        const hasTraffic = totalBytes > 0 || usedBytes > 0;
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 1000) / 10) : 0;
+        const level = pct >= 100 ? "exceeded" : pct >= 80 ? "warning" : "normal";
+        const expireDate = formatSubExpire(sub.expireAt);
+
+        let usageHtml = '<span class="sub-usage-empty">未上报流量</span>';
+        if (hasTraffic) {
+          usageHtml = `
+            <div class="node-quota-figures mono">
+              <strong>${escapeHtml(formatBytes(usedBytes))}</strong>
+              ${totalBytes > 0 ? `<span class="node-quota-sep">/</span><span>${escapeHtml(formatBytes(totalBytes))}</span>` : ""}
+            </div>
+            ${totalBytes > 0 ? `<div class="node-quota-track"><span class="node-quota-fill ${level}" style="width:${Math.min(100, Math.max(pct > 0 ? 3 : 0, pct))}%;"></span></div>` : ""}
+            ${expireDate ? `<div class="mono" style="font-size:var(--type-caption);color:var(--lg-subtle);">到期 ${escapeHtml(expireDate)}</div>` : ""}
+          `;
+        } else if (expireDate) {
+          usageHtml = `<div class="mono" style="font-size:var(--type-meta);">到期 ${escapeHtml(expireDate)}</div>`;
+        }
+
+        const timeLabel = sub.sourceType === "url" && sub.lastFetchedAt
+          ? `拉取于 ${formatRelativeTime(sub.lastFetchedAt)}`
+          : `更新于 ${formatRelativeTime(sub.updatedAt)}`;
+        const metaTitle = formatSubscriptionUrlHost(sub.sourceUrl) || sub.id;
+
+        return `
+          <div class="sub-row ${isDisabled ? "disabled-row" : ""}" role="row">
+            <div class="sub-cell-main" role="cell">
+              <div class="sub-title-row">
+                <span class="sub-title">${escapeHtml(sub.name)}</span>
+                <span class="sub-source-badge ${escapeHtml(sub.sourceType || "upload")}">${escapeHtml(srcLabel)}</span>
+                ${sub.isDefault ? '<span class="sub-default-badge">新用户默认</span>' : ""}
+              </div>
+              <div class="sub-meta-line mono" title="${escapeHtml(metaTitle)}">
+                ${escapeHtml(sub.id)} · ${escapeHtml(timeLabel)}
+              </div>
+            </div>
+
+            <div class="sub-stats-cell" role="cell">
+              <span class="proto-chip mono">${Number(sub.proxyCount || 0)} 节点</span>
+              <span class="proto-chip mono">${Number(sub.groupCount || 0)} 组</span>
+              <span class="proto-chip mono">${Number(sub.ruleCount || 0)} 规则</span>
+            </div>
+
+            <div class="sub-usage-cell" role="cell">
+              ${usageHtml}
+            </div>
+
+            <div class="node-status-cell" role="cell">
+              <div class="lg-segmented node-status-seg" role="group" aria-label="${escapeHtml(sub.name)} 状态">
+                <button type="button" data-sub-status="active" data-sub-id="${escapeHtml(sub.id)}" aria-pressed="${!isDisabled}" ${statusBusy ? "disabled" : ""}>启用</button>
+                <button type="button" data-sub-status="disabled" data-sub-id="${escapeHtml(sub.id)}" aria-pressed="${isDisabled}" ${statusBusy ? "disabled" : ""}>停用</button>
+              </div>
+            </div>
+
+            <div class="node-users-cell" role="cell" title="${escapeHtml(userNames || "暂未分配用户")}">
+              <div style="display:flex;align-items:center;gap:6px;justify-content:flex-end;">
+                <span class="node-users-count mono ${assignedUsers.length === 0 ? "is-zero" : ""}">${assignedUsers.length} 人</span>
+                <div class="lg-menu-anchor">
+                  <button type="button" class="assign-trigger sub-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
+                    <span>分配</span>
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                  </button>
+                  <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" role="menu" aria-label="为「${escapeHtml(sub.name)}」分配用户">
+                    <div class="lg-menu-label">分配「${escapeHtml(sub.name)}」给用户</div>
+                    ${state.accounts.length ? state.accounts.map((acc) => {
+                      const checked = assignedIds.has(acc.id);
+                      const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${sub.id}`);
+                      return `
+                        <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-sub-toggle-user="${escapeHtml(acc.id)}|${escapeHtml(sub.id)}|${escapeHtml(assignMenuId)}" ${busy ? "disabled" : ""}>
+                          <span class="lg-menu-item-left">
+                            <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
+                            <span>${escapeHtml(acc.username)}</span>
+                          </span>
+                          <span style="font-size:var(--type-caption);color:var(--lg-subtle);">${escapeHtml(acc.role || "成员")}</span>
+                        </button>
+                      `;
+                    }).join("") : '<div class="lg-menu-label">暂无可分配用户</div>'}
+                  </div>
+                </div>
+              </div>
+              ${userNames ? `<span class="node-users-names">${escapeHtml(userNames)}</span>` : ""}
+            </div>
+
+            <div class="sub-actions-cell" role="cell">
+              ${sub.sourceType === "url" ? `<button type="button" class="lg-button" data-size="sm" data-refresh-sub="${escapeHtml(sub.id)}" ${refreshBusy ? 'data-loading="true" disabled' : ""}>${refreshBusy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>拉取中…</span>' : "拉取更新"}</button>` : ""}
+              <div class="lg-menu-anchor">
+                <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(moreMenuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(sub.name)} 更多操作">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                </button>
+                <div class="lg-menu-card" id="${escapeHtml(moreMenuId)}" role="menu" aria-label="${escapeHtml(sub.name)} 操作菜单">
+                  <button type="button" class="lg-menu-item" role="menuitem" data-edit-sub="${escapeHtml(sub.id)}">
+                    <span class="lg-menu-item-left">编辑 / 查看 YAML</span>
+                  </button>
+                  ${sub.sourceType === "url" ? `<button type="button" class="lg-menu-item" role="menuitem" data-refresh-sub="${escapeHtml(sub.id)}"><span class="lg-menu-item-left">拉取远程更新</span></button>` : ""}
+                  <div class="lg-menu-sep" role="separator"></div>
+                  <button type="button" class="lg-menu-item" role="menuitem" data-destructive="true" data-delete-sub="${escapeHtml(sub.id)}">
+                    <span class="lg-menu-item-left">删除订阅</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const activeCount = state.subscriptions.filter((s) => s.status === "active").length;
+    const totalProxies = state.subscriptions.reduce((sum, s) => sum + Number(s.proxyCount || 0), 0);
+    if (summaryEl) {
+      summaryEl.textContent = q
+        ? `显示 ${rows.length} / ${state.subscriptions.length} 条订阅 · ${activeCount} 启用中`
+        : `共 ${state.subscriptions.length} 条订阅 · ${activeCount} 启用中`;
+    }
+    if (metaEl) {
+      metaEl.textContent = `累计 ${totalProxies} 个订阅节点`;
+    }
+
+    const emptyAddBtn = container.querySelector("#btn-empty-add-sub");
+    if (emptyAddBtn) {
+      emptyAddBtn.addEventListener("click", () => openSubscriptionDialog(null));
+    }
+
+    container.querySelectorAll("[data-sub-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setSubscriptionStatus(btn.dataset.subId, btn.dataset.subStatus);
+      });
+    });
+
+    container.querySelectorAll("[data-sub-toggle-user]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const [accId, subId, menuId] = btn.dataset.subToggleUser.split("|");
+        await handleToggleAccountSubscription(accId, subId, menuId);
+      });
+    });
+
+    container.querySelectorAll("[data-edit-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const sub = state.subscriptions.find((s) => s.id === btn.dataset.editSub);
+        if (sub) openSubscriptionDialog(sub);
+      });
+    });
+
+    container.querySelectorAll("[data-refresh-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const sub = state.subscriptions.find((s) => s.id === btn.dataset.refreshSub);
+        if (sub) refreshSubscription(sub);
+      });
+    });
+
+    container.querySelectorAll("[data-delete-sub]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const sub = state.subscriptions.find((s) => s.id === btn.dataset.deleteSub);
+        if (!sub) return;
+        openConfirmDialog({
+          title: `删除订阅「${sub.name}」`,
+          message: `确定永久删除订阅 ${sub.name} 吗？`,
+          note: "已分配该订阅的客户端下次同步时将自动移除此订阅。",
+          confirmText: "删除",
+          onConfirm: () => deleteSubscription(sub)
+        });
+      });
+    });
+  }
+
+  async function setSubscriptionStatus(subId, nextStatus) {
+    const sub = state.subscriptions.find((s) => s.id === subId);
+    if (!sub || sub.status === nextStatus) return;
+    const key = `sub-status:${subId}`;
+    if (state.busyKeys.has(key)) return;
+    state.busyKeys.add(key);
+    renderSubscriptionsTable();
+
+    try {
+      let affectedUsers = 0;
+      if (state.mode === "demo") {
+        sub.status = nextStatus;
+        sub.updatedAt = new Date().toISOString();
+        affectedUsers = (sub.assignedUserIds || []).length;
+        for (const acc of state.accounts) {
+          if ((acc.subscriptionIds || []).includes(subId)) {
+            acc.syncVersion = (acc.syncVersion || 1) + 1;
+          }
+        }
+        pushDemoAudit("admin.subscription_updated", "subscription", sub.id, {
+          name: sub.name,
+          status: nextStatus,
+          changedFields: ["status"],
+          affectedUsers
+        });
+      } else {
+        const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(subId)}`, {
+          method: "PATCH",
+          body: { status: nextStatus }
+        });
+        if (res?.subscription) {
+          const idx = state.subscriptions.findIndex((s) => s.id === subId);
+          if (idx >= 0) state.subscriptions[idx] = res.subscription;
+          syncLocalAccountBindingsFromSub(res.subscription);
+        }
+        affectedUsers = Number(res?.affectedUsers || 0);
+      }
+      state.busyKeys.delete(key);
+      renderAll();
+      const label = nextStatus === "active" ? "启用" : "停用";
+      notify(
+        affectedUsers > 0
+          ? `订阅「${sub.name}」已${label}，${affectedUsers} 位用户将自动同步`
+          : `订阅「${sub.name}」已${label}`
+      );
+    } catch (err) {
+      state.busyKeys.delete(key);
+      renderSubscriptionsTable();
+      if (err.status !== 401) notify(err.message || "更新订阅状态失败");
+    }
+  }
+
+  async function refreshSubscription(sub) {
+    const key = `sub-refresh:${sub.id}`;
+    if (state.busyKeys.has(key)) return;
+    state.busyKeys.add(key);
+    renderSubscriptionsTable();
+    try {
+      let affectedUsers = 0;
+      if (state.mode === "demo") {
+        sub.lastFetchedAt = new Date().toISOString();
+        sub.updatedAt = sub.lastFetchedAt;
+        affectedUsers = (sub.assignedUserIds || []).length;
+        pushDemoAudit("admin.subscription_refreshed", "subscription", sub.id, {
+          name: sub.name,
+          proxyCount: sub.proxyCount,
+          affectedUsers
+        });
+      } else {
+        const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(sub.id)}/refresh`, {
+          method: "POST"
+        });
+        if (res?.subscription) {
+          const idx = state.subscriptions.findIndex((s) => s.id === sub.id);
+          if (idx >= 0) state.subscriptions[idx] = res.subscription;
+        }
+        affectedUsers = Number(res?.affectedUsers || 0);
+      }
+      state.busyKeys.delete(key);
+      renderAll();
+      notify(
+        affectedUsers > 0
+          ? `已拉取更新「${sub.name}」，${affectedUsers} 位用户将自动同步`
+          : `已拉取更新「${sub.name}」`
+      );
+    } catch (err) {
+      state.busyKeys.delete(key);
+      renderSubscriptionsTable();
+      if (err.status !== 401) notify(err.message || "拉取远程订阅失败");
+    }
+  }
+
+  async function deleteSubscription(sub) {
+    if (state.mode === "demo") {
+      demoStore.subscriptions = (demoStore.subscriptions || []).filter((s) => s.id !== sub.id);
+      state.subscriptions = demoStore.subscriptions;
+      for (const acc of demoStore.accounts) {
+        if ((acc.subscriptionIds || []).includes(sub.id)) {
+          acc.subscriptionIds = acc.subscriptionIds.filter((id) => id !== sub.id);
+          acc.syncVersion = (acc.syncVersion || 1) + 1;
+        }
+      }
+      pushDemoAudit("admin.subscription_deleted", "subscription", sub.id, { name: sub.name });
+    } else {
+      await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(sub.id)}`, { method: "DELETE" });
+      state.subscriptions = state.subscriptions.filter((s) => s.id !== sub.id);
+      for (const acc of state.accounts) {
+        if ((acc.subscriptionIds || []).includes(sub.id)) {
+          acc.subscriptionIds = acc.subscriptionIds.filter((id) => id !== sub.id);
+        }
+      }
+    }
+    renderAll();
+    notify(`已删除订阅「${sub.name}」`);
+  }
+
+  const PROBE_ICON_SVG = '<svg class="ms-probe-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
+
+  function getFilteredNodes() {
+    const q = state.nodeSearchQuery.trim().toLowerCase();
+    return state.nodes.filter((n) => {
+      if (!q) return true;
+      return (n.name || "").toLowerCase().includes(q) ||
+        (n.id || "").toLowerCase().includes(q) ||
+        (n.serverLabel || "").toLowerCase().includes(q) ||
+        (n.regionCode || "").toLowerCase().includes(q) ||
+        (n.exitIP || "").toLowerCase().includes(q) ||
+        (n.endpointHost || "").toLowerCase().includes(q);
+    });
+  }
+
+  function buildNodeLatencyTooltip(node) {
+    const meta = state.nodeProbeMeta.get(node.id);
+    if (meta) {
+      const targetPart = meta.target
+        ? `TCP ${meta.target}${meta.protocol ? ` (${meta.protocol})` : ""}`
+        : "未配置可探测地址";
+      const timePart = meta.probedAt ? formatLocalDateTime(meta.probedAt) : "";
+      if (meta.ok && meta.latencyMs != null) {
+        return `最近测速：${meta.latencyMs} ms · ${targetPart}${timePart ? `\n时间：${timePart}` : ""}\n点击重新测试延迟`;
+      }
+      return `最近测速：${meta.error || "连接超时"} · ${targetPart}${timePart ? `\n时间：${timePart}` : ""}\n点击重新测试延迟`;
+    }
+    if (node.latencyMs == null) {
+      return "尚未测试延迟，点击立即测试";
+    }
+    if (node.latencyMs < 0) {
+      return "上次测速超时，点击重新测试";
+    }
+    return `参考延迟 ${Math.round(Number(node.latencyMs))} ms，点击重新测试`;
+  }
+
+  function renderNodeLatencyButtonHTML(node) {
+    const probing = state.busyKeys.has(`node-probe:${node.id}`);
+    if (probing) {
+      return `
+        <button type="button" class="ms-badge ms-badge-btn is-probing mono" data-probe-node="${escapeHtml(node.id)}" disabled aria-busy="true" aria-label="正在测试 ${escapeHtml(node.name)} 延迟" title="正在测试节点连通延迟…">
+          <span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>
+          <span>测速中</span>
+        </button>
+      `;
+    }
+    const badge = getLatencyBadge(node, { preferLatency: true });
+    const tip = buildNodeLatencyTooltip(node);
+    return `
+      <button type="button" class="ms-badge ms-badge-btn ${badge.cls} mono" data-probe-node="${escapeHtml(node.id)}" aria-label="测试 ${escapeHtml(node.name)} 延迟，当前 ${escapeHtml(badge.text)}" title="${escapeHtml(tip)}">
+        <span>${escapeHtml(badge.text)}</span>
+        ${PROBE_ICON_SVG}
+      </button>
+    `;
+  }
+
+  function updateNodeLatencyCell(nodeId) {
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    const container = document.getElementById("nodes-list");
+    if (!container) return;
+    const rowEl = Array.from(container.querySelectorAll(".node-row")).find(
+      (el) => el.dataset.nodeId === nodeId
+    );
+    if (!rowEl) return;
+
+    const cell = rowEl.querySelector(".node-latency-cell");
+    if (cell) {
+      cell.innerHTML = renderNodeLatencyButtonHTML(node);
+      const btn = cell.querySelector("[data-probe-node]");
+      if (btn) {
+        btn.addEventListener("click", () => probeSingleNode(node.id));
+      }
+    }
+
+    const menuProbeBtn = rowEl.querySelector("[data-menu-probe-node]");
+    if (menuProbeBtn) {
+      const probing = state.busyKeys.has(`node-probe:${node.id}`);
+      menuProbeBtn.disabled = probing;
+      const labelEl = menuProbeBtn.querySelector(".lg-menu-item-left");
+      if (labelEl) {
+        labelEl.textContent = probing ? "测速中…" : "测试延迟";
+      }
+    }
+  }
+
+  const nodeMembersDialog = document.getElementById("node-members-dialog");
+  const memberPicker = document.getElementById("node-member-picker");
+  const memberList = document.getElementById("node-member-list");
+  const memberError = document.getElementById("node-members-error");
+  const addMember = document.getElementById("node-member-add");
+
+  function renderNodeMembers() {
+    const nodeId = nodeMembersDialog.dataset.nodeId;
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) {
+      nodeMembersDialog.close();
+      return;
+    }
+    const members = [];
+    const available = [];
+    for (const acc of state.accounts) {
+      if ((acc.nodeIds || []).includes(nodeId)) members.push(acc);
+      else available.push(acc);
+    }
+    document.getElementById("node-members-title").textContent = `${node.name} · 已分配 ${members.length} 人`;
+    const selected = memberPicker.value;
+    const busy = nodeMembersDialog.hasAttribute("aria-busy");
+    memberPicker.replaceChildren(new Option(available.length ? "选择用户…" : "暂无可添加的用户", ""));
+    for (const acc of available) {
+      memberPicker.add(new Option([acc.username, acc.email].filter(Boolean).join(" · "), acc.id));
+    }
+    if (available.some((acc) => acc.id === selected)) memberPicker.value = selected;
+    memberPicker.disabled = busy || !available.length;
+    addMember.disabled = memberPicker.disabled || !memberPicker.value;
+    memberList.innerHTML = members.length ? members.map((acc) => `
+      <li>
+        <div class="user-text">
+          <strong>${escapeHtml(acc.username)}</strong>
+          <span class="user-email">${escapeHtml(acc.email)}</span>
+        </div>
+        <button type="button" class="lg-button" data-variant="ghost" data-size="sm"
+          data-remove-member="${escapeHtml(acc.id)}" aria-label="移除 ${escapeHtml(acc.username)} 的节点权限"${busy ? " disabled" : ""}>移除</button>
+      </li>`).join("") : '<li class="field-hint">暂无已分配用户</li>';
+  }
+
+  async function changeNodeMember(accountId, assigned) {
+    const nodeId = nodeMembersDialog.dataset.nodeId;
+    if (!accountId || !nodeId || nodeMembersDialog.hasAttribute("aria-busy")) return;
+    nodeMembersDialog.setAttribute("aria-busy", "true");
+    memberError.textContent = "";
+    renderNodeMembers();
+    try {
+      await handleToggleAccountNode(accountId, nodeId, assigned);
+    } catch (err) {
+      if (nodeMembersDialog.open && nodeMembersDialog.dataset.nodeId === nodeId && err.status !== 401) {
+        memberError.textContent = err.message || "更新节点授权失败";
+      }
+    } finally {
+      nodeMembersDialog.removeAttribute("aria-busy");
+      if (nodeMembersDialog.open) {
+        renderNodeMembers();
+        if (nodeMembersDialog.dataset.nodeId === nodeId) {
+          (memberPicker.disabled ? nodeMembersDialog.querySelector("[data-close-dialog]") : memberPicker).focus();
+        }
+      }
+    }
+  }
+
+  memberPicker.addEventListener("change", () => { addMember.disabled = !memberPicker.value; });
+  document.getElementById("node-member-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    changeNodeMember(memberPicker.value, true);
+  });
+  memberList.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-remove-member]");
+    if (button) changeNodeMember(button.dataset.removeMember, false);
+  });
+  document.getElementById("nodes-list").addEventListener("click", (event) => {
+    const trigger = event.target.closest("[data-node-members]");
+    if (!trigger) return;
+    nodeMembersDialog.dataset.nodeId = trigger.dataset.nodeMembers;
+    memberError.textContent = "";
+    memberPicker.value = "";
+    renderNodeMembers();
+    nodeMembersDialog.showModal();
+  });
+  nodeMembersDialog.addEventListener("close", () => {
+    const id = nodeMembersDialog.dataset.nodeId;
+    delete nodeMembersDialog.dataset.nodeId;
+    if (id && state.currentUser && state.activeTab === "nodes") {
+      document.querySelector(`[data-node-members="${CSS.escape(id)}"]`)?.focus();
+    }
+  });
+
+  // Reset Escape dismissal when the user returns to a node.
+  const nodeList = document.getElementById("nodes-list");
+  for (const type of ["pointerover", "focusin"]) {
+    nodeList.addEventListener(type, (event) => {
+      const cell = event.target.closest(".node-cell-main");
+      if (!cell || cell.contains(event.relatedTarget)) return;
+      delete cell.dataset.tipDismissed;
+      const box = cell.getBoundingClientRect();
+      const below = document.documentElement.clientHeight - box.bottom;
+      const tip = cell.querySelector(".node-info-tip");
+      cell.toggleAttribute("data-tip-above", tip.offsetHeight > below && box.top > below);
+    });
+  }
+  nodeList.addEventListener("click", (event) => {
+    const summary = event.target.closest(".node-summary");
+    if (summary) {
+      delete summary.parentElement.dataset.tipDismissed;
+      summary.focus();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    for (const cell of nodeList.querySelectorAll(".node-cell-main:is(:hover, :focus-within)")) {
+      cell.dataset.tipDismissed = "";
+    }
+  });
+
+  function renderNodesTable() {
+    const container = document.getElementById("nodes-list");
+    const summaryEl = document.getElementById("nodes-summary-text");
+    const quotaMetaEl = document.getElementById("nodes-quota-meta");
+    const probeAllBtn = document.getElementById("btn-probe-all-nodes");
+    const q = state.nodeSearchQuery.trim().toLowerCase();
+    const rows = getFilteredNodes();
+
+    if (probeAllBtn && !state.busyKeys.has("node-probe-all")) {
+      probeAllBtn.disabled = rows.length === 0;
+    }
+
     if (!state.nodes.length) {
-      grid.innerHTML = `
-        <div class="lg-glass list-card empty-state empty-state-cta" style="grid-column:1 / -1;">
+      container.innerHTML = `
+        <div class="empty-state empty-state-cta">
           <div>暂无节点</div>
           <div style="display:flex;gap:10px;flex-wrap:wrap;">
             <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-node">${PLUS_ICON_SVG}<span>新增服务器</span></button>
@@ -1316,95 +2398,181 @@
           </div>
         </div>
       `;
-      grid.querySelector("#btn-empty-add-node")?.addEventListener("click", () => openNodeDialog(null));
-      grid.querySelector("#btn-empty-deploy-node")?.addEventListener("click", () => openDeployDialog(null));
+      container.querySelector("#btn-empty-add-node")?.addEventListener("click", () => openNodeDialog(null));
+      container.querySelector("#btn-empty-deploy-node")?.addEventListener("click", () => openDeployDialog(null));
+      summaryEl.textContent = "共 0 个节点";
+      quotaMetaEl.textContent = "";
       return;
     }
 
-    grid.innerHTML = state.nodes.map((n) => {
-      const users = state.accounts.filter((a) => (a.nodeIds || []).includes(n.id));
-      const badge = getLatencyBadge(n);
-      const switchBusy = state.busyKeys.has(`node-status:${n.id}`);
-      const statusBtn = (st, label) => {
-        const loading = state.busyKeys.has(`node-status:${n.id}:${st}`);
-        const content = loading
-          ? `<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>${label}</span>`
-          : label;
-        return `<button type="button" data-node-status="${st}" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === st}"${loading ? ' data-loading="true"' : ""}${switchBusy ? " disabled" : ""}>${content}</button>`;
-      };
-      const protos = Array.isArray(n.protocols) && n.protocols.length
-        ? n.protocols
-        : [n.hasWireGuard ? "WG" : null, n.hasExtraProxies ? "Proxy" : null].filter(Boolean);
-      const endpointLabel = n.endpointHost
-        ? `${n.endpointHost}${n.endpointPort ? `:${n.endpointPort}` : ""}`
-        : (n.exitIP || "未配置地址");
+    if (!rows.length) {
+      container.innerHTML = `<div class="empty-state">没有匹配的节点</div>`;
+    } else {
+      container.innerHTML = rows.map((n) => {
+        const users = state.accounts.filter((a) => (a.nodeIds || []).includes(n.id));
+        const switchBusy = state.busyKeys.has(`node-status:${n.id}`);
+        const probing = state.busyKeys.has(`node-probe:${n.id}`);
+        const menuId = `node-more-${n.id}`;
+        const statusBtn = (st, label) => {
+          const loading = state.busyKeys.has(`node-status:${n.id}:${st}`);
+          const content = loading
+            ? `<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>${label}</span>`
+            : label;
+          return `<button type="button" data-node-status="${st}" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === st}"${loading ? ' data-loading="true"' : ""}${switchBusy ? " disabled" : ""}>${content}</button>`;
+        };
+        const protos = Array.isArray(n.protocols) && n.protocols.length
+          ? n.protocols
+          : [n.hasWireGuard ? "WG" : null, n.hasExtraProxies ? "Proxy" : null].filter(Boolean);
+        const host = n.endpointHost || "";
+        const endpointLabel = host && n.endpointPort
+          ? `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${n.endpointPort}`
+          : host || n.exitIP || "未配置地址";
+        const trafficSummary = getNodeTrafficSummary(n);
+        const barWidth = trafficSummary.totalBytes > 0
+          ? Math.max(2, Math.min(100, trafficSummary.usagePercent))
+          : 0;
+        const warningBadgeHTML = trafficSummary.warningLevel === "exceeded"
+          ? '<span class="quota-badge exceeded">超额</span>'
+          : trafficSummary.warningLevel === "warning"
+            ? '<span class="quota-badge warning">预警</span>'
+            : "";
+        const trafficTitle = `统计月份：${trafficSummary.periodMonth}\n下行 ↓ ${formatBytes(trafficSummary.rxBytes)} · 上行 ↑ ${formatBytes(trafficSummary.txBytes)}\n月配额：${formatBytes(trafficSummary.monthlyQuotaBytes)}（${formatUsagePercent(trafficSummary.usagePercent)}）`;
 
-      return `
-        <article class="lg-glass node-card" data-glint="true">
-          <div class="node-card-top">
-            <div class="node-card-id">
+        return `
+          <div class="node-row ${n.status === "offline" ? "is-offline" : ""}" data-node-id="${escapeHtml(n.id)}" role="row">
+            <div class="node-cell-main" role="cell">
               ${flagIcon(n.regionCode)}
-              <div class="node-card-titles">
-                <div class="node-card-name">
-                  <span>${escapeHtml(n.name)}</span>
-                  ${n.serverLabel ? `<span class="node-card-region">· ${escapeHtml(n.serverLabel)}</span>` : ""}
-                </div>
-                <div class="node-card-sub mono" title="${escapeHtml(endpointLabel)}">${escapeHtml(n.exitIP || endpointLabel)} · ${escapeHtml(n.id)}</div>
+              <button type="button" class="node-summary" aria-label="查看 ${escapeHtml(n.name)} 的完整节点信息" aria-describedby="node-tip-${escapeHtml(n.id)}">
+                <strong>${escapeHtml(n.name)}</strong>
+                ${n.serverLabel ? `<span>· ${escapeHtml(n.serverLabel)}</span>` : ""}
+                <span class="mono">${escapeHtml(n.exitIP || endpointLabel)} · ${escapeHtml(n.id)}</span>
+                ${protos.map((p) => `<span class="proto-chip mono">${escapeHtml(p)}</span>`).join(" ")}
+                ${n.relay ? '<span class="proto-chip mono">SSH Relay</span>' : ""}
+              </button>
+              <div class="node-info-tip" id="node-tip-${escapeHtml(n.id)}" role="tooltip">
+                <strong>${escapeHtml(n.name)}</strong>
+                <span>服务器　${escapeHtml(n.serverLabel || "—")}</span>
+                <span>地区　${escapeHtml(n.regionCode || "—")}</span>
+                <span>节点 ID　${escapeHtml(n.id)}</span>
+                <span>连接地址　${escapeHtml(endpointLabel)}</span>
+                <span>出口 IP　${escapeHtml(n.exitIP || "—")}</span>
+                <span>协议　${escapeHtml([...protos, ...(n.relay ? ["SSH Relay"] : [])].join("、") || "—")}</span>
               </div>
             </div>
-            <div class="node-card-controls">
-              <span class="ms-badge ${badge.cls} mono">${escapeHtml(badge.text)}</span>
+
+            <div class="node-status-cell" role="cell">
+              <div class="lg-segmented node-status-seg" role="group" aria-label="切换 ${escapeHtml(n.name)} 运行状态">
+                ${statusBtn("online", "在线")}
+                ${statusBtn("maintenance", "维护中")}
+                ${statusBtn("offline", "已停用")}
+              </div>
+            </div>
+
+            <div class="node-latency-cell" role="cell">
+              ${renderNodeLatencyButtonHTML(n)}
+            </div>
+
+            <div class="node-quota-cell level-${trafficSummary.warningLevel}" role="cell" title="${escapeHtml(trafficTitle)}">
+              <div class="node-quota-head">
+                <span class="node-quota-figures mono">
+                  <strong>${escapeHtml(formatBytes(trafficSummary.totalBytes))}</strong>
+                  <span class="node-quota-sep">/</span>
+                  <span>${escapeHtml(formatBytes(trafficSummary.monthlyQuotaBytes))}</span>
+                </span>
+                <span class="node-quota-right">
+                  ${warningBadgeHTML}
+                  <span class="node-quota-pct mono">${escapeHtml(formatUsagePercent(trafficSummary.usagePercent))}</span>
+                </span>
+              </div>
+              <div class="node-quota-track" role="progressbar" aria-label="${escapeHtml(n.name)} 本月流量使用率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, Math.round(trafficSummary.usagePercent))}">
+                <span class="node-quota-fill ${trafficSummary.warningLevel}" style="width:${barWidth}%;"></span>
+              </div>
+            </div>
+
+            <div class="node-users-cell" role="cell">
+              <button type="button" class="node-users-count node-member-trigger mono" data-node-members="${escapeHtml(n.id)}"
+                aria-haspopup="dialog" aria-controls="node-members-dialog" aria-label="${escapeHtml(n.name)} 已分配 ${users.length} 人">${users.length} 人</button>
+            </div>
+
+            <div class="row-actions-cell" role="cell">
+              <div class="lg-menu-anchor">
+                <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(menuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(n.name)} 更多操作">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                </button>
+                <div class="lg-menu-card" id="${escapeHtml(menuId)}" role="menu" aria-label="${escapeHtml(n.name)} 操作菜单">
+                  <button type="button" class="lg-menu-item" role="menuitem" data-menu-probe-node="${escapeHtml(n.id)}"${probing ? " disabled" : ""}>
+                    <span class="lg-menu-item-left">${probing ? "测速中…" : "测试延迟"}</span>
+                  </button>
+                  <button type="button" class="lg-menu-item" role="menuitem" data-edit-node="${escapeHtml(n.id)}">
+                    <span class="lg-menu-item-left">编辑配置</span>
+                  </button>
+                  <button type="button" class="lg-menu-item" role="menuitem" data-deploy-node="${escapeHtml(n.id)}">
+                    <span class="lg-menu-item-left">部署脚本</span>
+                  </button>
+                  <div class="lg-menu-sep" role="separator"></div>
+                  <button type="button" class="lg-menu-item" role="menuitem" data-destructive="true" data-delete-node="${escapeHtml(n.id)}">
+                    <span class="lg-menu-item-left">删除节点</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
+        `;
+      }).join("");
+    }
 
-          <div class="node-status-bar">
-            <div class="proto-list">
-              ${protos.map((p) => `<span class="proto-chip mono">${escapeHtml(p)}</span>`).join("")}
-              ${n.relay ? '<span class="proto-chip mono">SSH Relay</span>' : ""}
-            </div>
-            <div class="lg-segmented node-status-seg" role="group" aria-label="切换 ${escapeHtml(n.name)} 运行状态">
-              ${statusBtn("online", "在线")}
-              ${statusBtn("maintenance", "维护中")}
-              ${statusBtn("offline", "已停用")}
-            </div>
-          </div>
+    const onlineCount = state.nodes.filter((n) => n.status === "online").length;
+    const maintCount = state.nodes.filter((n) => n.status === "maintenance").length;
+    const offlineCount = state.nodes.filter((n) => n.status === "offline").length;
+    const statusParts = [`${onlineCount} 在线`];
+    if (maintCount > 0) statusParts.push(`${maintCount} 维护中`);
+    if (offlineCount > 0) statusParts.push(`${offlineCount} 已停用`);
+    summaryEl.textContent = q
+      ? `显示 ${rows.length} / ${state.nodes.length} 个节点 · ${statusParts.join(" · ")}`
+      : `共 ${state.nodes.length} 个节点 · ${statusParts.join(" · ")}`;
 
-          <div class="node-card-foot">
-            <span class="node-card-users" title="${escapeHtml(users.map((u) => u.username).join("、") || "无")}">
-              已分配（${users.length}）：${escapeHtml(users.map((u) => u.username).join("、") || "无")}
-            </span>
-            <div class="node-card-actions">
-              <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-edit-node="${escapeHtml(n.id)}">配置</button>
-              <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-deploy-node="${escapeHtml(n.id)}">部署</button>
-              <button type="button" class="lg-button" data-size="sm" data-variant="ghost" style="color:var(--lg-destructive);" data-delete-node="${escapeHtml(n.id)}">删除</button>
-            </div>
-          </div>
-        </article>
-      `;
-    }).join("");
+    const totalTrafficBytes = state.nodes.reduce((sum, n) => sum + getNodeTrafficSummary(n).totalBytes, 0);
+    const totalQuotaBytes = state.nodes.reduce((sum, n) => sum + getNodeTrafficSummary(n).monthlyQuotaBytes, 0);
+    quotaMetaEl.textContent = `本月总流量 ${formatBytes(totalTrafficBytes)} / ${formatBytes(totalQuotaBytes)}`;
 
-    grid.querySelectorAll("[data-node-status]").forEach((btn) => {
+    container.querySelectorAll("[data-node-status]").forEach((btn) => {
       btn.addEventListener("click", () => {
         setNodeStatus(btn.dataset.nodeId, btn.dataset.nodeStatus);
       });
     });
 
-    grid.querySelectorAll("[data-edit-node]").forEach((btn) => {
+    container.querySelectorAll("[data-probe-node]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        probeSingleNode(btn.dataset.probeNode);
+      });
+    });
+
+    container.querySelectorAll("[data-menu-probe-node]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        probeSingleNode(btn.dataset.menuProbeNode);
+      });
+    });
+
+    container.querySelectorAll("[data-edit-node]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
         const node = state.nodes.find((n) => n.id === btn.dataset.editNode);
         if (node) openNodeDialog(node);
       });
     });
 
-    grid.querySelectorAll("[data-deploy-node]").forEach((btn) => {
+    container.querySelectorAll("[data-deploy-node]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        closeAllMenus();
         const node = state.nodes.find((n) => n.id === btn.dataset.deployNode);
         openDeployDialog(node || null);
       });
     });
 
-    grid.querySelectorAll("[data-delete-node]").forEach((btn) => {
+    container.querySelectorAll("[data-delete-node]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        closeAllMenus();
         const node = state.nodes.find((n) => n.id === btn.dataset.deleteNode);
         if (!node) return;
         openConfirmDialog({
@@ -1437,15 +2605,12 @@
     if (state.busyKeys.has(key)) return;
     state.busyKeys.add(key);
     state.busyKeys.add(targetKey);
-    renderNodesGrid();
+    renderNodesTable();
 
     try {
       let affectedCount = 0;
       if (state.mode === "demo") {
         node.status = nextStatus;
-        if (nextStatus === "online" && node.latencyMs === null) {
-          node.latencyMs = 165;
-        }
         affectedCount = bumpLocalSyncForNode(nodeId);
         pushDemoAudit("admin.node_updated", "node", node.id, {
           name: node.name,
@@ -1460,7 +2625,14 @@
         });
         if (res?.node) {
           const idx = state.nodes.findIndex((x) => x.id === nodeId);
-          if (idx >= 0) state.nodes[idx] = res.node;
+          if (idx >= 0) {
+            const prev = state.nodes[idx];
+            state.nodes[idx] = {
+              ...prev,
+              ...res.node,
+              monthlyTraffic: res.node.monthlyTraffic ?? prev.monthlyTraffic
+            };
+          }
         }
         const localAffected = bumpLocalSyncForNode(nodeId);
         affectedCount = typeof res?.affectedUsers === "number" ? res.affectedUsers : localAffected;
@@ -1477,8 +2649,155 @@
     } catch (err) {
       state.busyKeys.delete(key);
       state.busyKeys.delete(targetKey);
-      renderNodesGrid();
+      renderNodesTable();
       if (err.status !== 401) notify(err.message || "更新节点状态失败");
+    }
+  }
+
+  async function probeSingleNode(nodeId, { silent = false } = {}) {
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return { ok: false, skipped: true };
+    const key = `node-probe:${nodeId}`;
+    if (state.busyKeys.has(key)) return { ok: false, skipped: true };
+    state.busyKeys.add(key);
+    updateNodeLatencyCell(nodeId);
+
+    try {
+      let probe;
+      if (state.mode === "demo") {
+        await new Promise((resolve) => setTimeout(resolve, 260 + Math.floor(Math.random() * 260)));
+        const probedAt = new Date().toISOString();
+        const host = node.endpointHost || node.exitIP || "203.0.113.10";
+        const port = node.endpointPort && node.endpointPort !== 51820 ? node.endpointPort : 443;
+        if (node.status === "offline") {
+          node.latencyMs = -1;
+          probe = {
+            nodeId: node.id,
+            ok: false,
+            latencyMs: -1,
+            target: `${host}:${port}`,
+            protocol: "TCP:443",
+            method: "tcp",
+            error: "连接超时",
+            probedAt
+          };
+        } else {
+          const base = node.regionCode === "HK" ? 42 : node.regionCode === "JP" ? 68 : node.regionCode === "SG" ? 95 : 165;
+          const jitter = Math.floor(Math.random() * 48);
+          const ms = base + jitter;
+          node.latencyMs = ms;
+          probe = {
+            nodeId: node.id,
+            ok: true,
+            latencyMs: ms,
+            target: `${host}:${port}`,
+            protocol: "VLESS",
+            method: "tcp",
+            error: null,
+            probedAt
+          };
+        }
+      } else {
+        const res = await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(nodeId)}/probe`, {
+          method: "POST"
+        });
+        probe = res?.probe || null;
+        if (res?.node) {
+          const idx = state.nodes.findIndex((x) => x.id === nodeId);
+          if (idx >= 0) {
+            const prev = state.nodes[idx];
+            state.nodes[idx] = {
+              ...prev,
+              ...res.node,
+              monthlyTraffic: res.node.monthlyTraffic ?? prev.monthlyTraffic
+            };
+          }
+        }
+      }
+
+      if (probe) {
+        state.nodeProbeMeta.set(nodeId, probe);
+      }
+      state.busyKeys.delete(key);
+      updateNodeLatencyCell(nodeId);
+      if (!silent) {
+        renderAccounts();
+        if (probe?.ok && probe.latencyMs != null) {
+          notify(`「${node.name}」延迟 ${probe.latencyMs} ms${probe.target ? `（${probe.target}）` : ""}`);
+        } else if (probe?.latencyMs === -1) {
+          notify(`「${node.name}」${probe.error || "连接超时"}${probe.target ? `（${probe.target}）` : ""}`);
+        } else {
+          notify(`「${node.name}」无法测试：${probe?.error || "未配置可探测地址"}`);
+        }
+      }
+      return {
+        ok: Boolean(probe?.ok),
+        timeout: probe?.latencyMs === -1,
+        skipped: probe?.latencyMs === null,
+        probe
+      };
+    } catch (err) {
+      state.busyKeys.delete(key);
+      updateNodeLatencyCell(nodeId);
+      if (!silent && err.status !== 401) {
+        notify(err.message || `测试「${node.name}」延迟失败`);
+      }
+      return { ok: false, error: err };
+    }
+  }
+
+  async function probeAllVisibleNodes() {
+    const key = "node-probe-all";
+    if (state.busyKeys.has(key)) return;
+    const targets = getFilteredNodes();
+    if (!targets.length) {
+      notify("当前没有可测试的节点");
+      return;
+    }
+
+    const btn = document.getElementById("btn-probe-all-nodes");
+    state.busyKeys.add(key);
+    setButtonLoading(btn, true, "测速中…");
+
+    const CONCURRENCY = 3;
+    let cursor = 0;
+    let okCount = 0;
+    let timeoutCount = 0;
+    let skipCount = 0;
+    let failedCount = 0;
+
+    async function worker() {
+      while (cursor < targets.length) {
+        const current = targets[cursor++];
+        if (!current) continue;
+        const result = await probeSingleNode(current.id, { silent: true });
+        if (result.ok) okCount += 1;
+        else if (result.timeout) timeoutCount += 1;
+        else if (result.skipped) skipCount += 1;
+        else failedCount += 1;
+      }
+    }
+
+    try {
+      const workers = Array.from(
+        { length: Math.min(CONCURRENCY, targets.length) },
+        () => worker()
+      );
+      await Promise.all(workers);
+      renderAccounts();
+
+      const parts = [];
+      if (okCount > 0) parts.push(`${okCount} 个可达`);
+      if (timeoutCount > 0) parts.push(`${timeoutCount} 个超时`);
+      if (skipCount > 0) parts.push(`${skipCount} 个无探测地址`);
+      if (failedCount > 0) parts.push(`${failedCount} 个请求失败`);
+      notify(`测速完成：${parts.join("，") || "无结果"}`);
+    } finally {
+      state.busyKeys.delete(key);
+      setButtonLoading(btn, false);
+      if (btn) {
+        btn.disabled = getFilteredNodes().length === 0;
+      }
     }
   }
 
@@ -1492,6 +2811,7 @@
           ...dev,
           accountId: acc.id,
           username: acc.username,
+          avatarId: acc.avatarId || "",
           email: acc.email,
           role: acc.role,
           isAdmin: acc.isAdmin
@@ -1511,30 +2831,36 @@
     if (!rows.length) {
       container.innerHTML = `<div class="empty-state">${flattened.length ? "没有匹配的设备" : "暂无已登录设备"}</div>`;
     } else {
-      container.innerHTML = rows.map((d) => `
+      container.innerHTML = rows.map((d) => {
+        const devTraffic = normalizeTrafficTotals(d.monthlyTraffic);
+        const trafficTitle = `统计月份：${devTraffic.periodMonth}\n下行 ↓ ${formatBytes(devTraffic.rxBytes)} · 上行 ↑ ${formatBytes(devTraffic.txBytes)}`;
+        return `
         <div class="device-row">
           <div style="min-width:0;">
             <div class="device-title">${escapeHtml(d.deviceName || "macOS Device")}</div>
             <div class="device-sub">${escapeHtml(d.osVersion || "macOS")}</div>
           </div>
           <div class="user-cell">
-            <span class="user-avatar" style="width:26px;height:26px;border-radius:8px;font-size:11px;">${escapeHtml((d.username || "?").slice(0, 1).toUpperCase())}</span>
+            ${renderUserAvatar(d.avatarId, d.username, { size: "sm" })}
             <div class="user-text">
-              <div style="font-size:13px;font-weight:550;">${escapeHtml(d.username)}</div>
+              <div style="font-size:var(--type-label);font-weight:550;">${escapeHtml(d.username)}</div>
               <div class="user-email">${escapeHtml(d.role || "")}</div>
             </div>
           </div>
           <div><span class="device-ip-pill mono">${escapeHtml(d.tunnelIP || "待分配")}/32</span></div>
+          <div class="device-traffic mono ${devTraffic.totalBytes === 0 ? "is-zero" : ""}" title="${escapeHtml(trafficTitle)}">${escapeHtml(formatBytes(devTraffic.totalBytes))}</div>
           <div class="device-seen" title="${escapeHtml(formatLocalDateTime(d.lastSeenAt))}">${escapeHtml(formatRelativeTime(d.lastSeenAt))}</div>
           <div style="display:flex;justify-content:flex-end;">
             <button type="button" class="lg-button" data-size="sm" data-destructive="true" data-revoke-device="${escapeHtml(d.accountId)}|${escapeHtml(d.id)}">撤销</button>
           </div>
         </div>
-      `).join("");
+      `;
+      }).join("");
     }
 
+    const totalDevBytes = flattened.reduce((sum, d) => sum + normalizeTrafficTotals(d.monthlyTraffic).totalBytes, 0);
     document.getElementById("devices-summary-text").textContent =
-      `共 ${flattened.length} 台设备 · ${state.accounts.filter((a) => (a.devices?.length || 0) > 0).length} 位用户`;
+      `共 ${flattened.length} 台设备 · ${state.accounts.filter((a) => (a.devices?.length || 0) > 0).length} 位用户 · 本月流量 ${formatBytes(totalDevBytes)}`;
 
     container.querySelectorAll("[data-revoke-device]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1762,6 +3088,14 @@
     "admin.account_deleted": { label: "删除用户", dot: "danger", group: "account" },
     "admin.account_node_granted": { label: "授予节点权限", dot: "ok", group: "account" },
     "admin.account_node_revoked": { label: "收回节点权限", dot: "warn", group: "account" },
+    "admin.account_subscription_granted": { label: "分配订阅", dot: "ok", group: "subscription" },
+    "admin.account_subscription_revoked": { label: "收回订阅", dot: "warn", group: "subscription" },
+    "admin.subscription_created": { label: "新增订阅", dot: "ok", group: "subscription" },
+    "admin.subscription_updated": { label: "更新订阅", dot: "", group: "subscription" },
+    "admin.subscription_refreshed": { label: "拉取更新订阅", dot: "ok", group: "subscription" },
+    "admin.subscription_deleted": { label: "删除订阅", dot: "danger", group: "subscription" },
+    "client.profile_updated": { label: "用户修改资料", dot: "", group: "account" },
+    "client.password_changed": { label: "用户修改密码", dot: "warn", group: "auth" },
     "admin.device_revoked": { label: "管理员撤销设备", dot: "danger", group: "device" },
     "client.device_revoked": { label: "用户自行移除设备", dot: "warn", group: "device" },
     "admin.node_created": { label: "新增节点", dot: "ok", group: "node" },
@@ -1773,21 +3107,83 @@
     "admin.cache_cleared": { label: "清理热数据缓存", dot: "", group: "admin" }
   };
 
+  const AUDIT_FIELD_LABELS = {
+    username: "用户名",
+    email: "邮箱",
+    role: "角色",
+    status: "状态",
+    maxDevices: "最大设备数",
+    avatarId: "头像",
+    password: "密码",
+    profile: "资料",
+    nodeIds: "节点权限",
+    subscriptionIds: "订阅权限",
+    assignedUserIds: "分配用户",
+    isDefault: "默认分配",
+    sourceType: "来源方式",
+    sourceUrl: "远程地址",
+    rawYaml: "YAML 内容",
+    monthlyQuotaBytes: "月流量上限",
+    name: "名称",
+    regionCode: "地区",
+    serverLabel: "机房",
+    exitIP: "出口 IP",
+    endpointHost: "Endpoint 主机",
+    endpointPort: "端口",
+    latencyMs: "参考延迟",
+    sortOrder: "排序",
+    wireGuardConfig: "WireGuard 配置",
+    extraProxiesYAML: "附加代理 YAML",
+    relay: "SSH 中继",
+    config: "配置"
+  };
+
   function formatAuditDetail(entry) {
     const detail = entry.detail && typeof entry.detail === "object" ? entry.detail : {};
     const parts = [];
-    if (detail.username) parts.push(`账号 ${detail.username}`);
+    if (entry.action === "client.profile_updated") {
+      if (detail.previousUsername && detail.username && detail.previousUsername !== detail.username) {
+        parts.push(`用户名 ${detail.previousUsername} → ${detail.username}`);
+      } else if (detail.username) {
+        parts.push(`用户名 ${detail.username}`);
+      }
+      if (detail.avatarId !== undefined) {
+        parts.push(`头像 → ${avatarDisplayLabel(detail.avatarId)}`);
+      }
+    } else if (entry.action === "client.password_changed") {
+      if (detail.username) parts.push(`账号 ${detail.username}`);
+      if (typeof detail.revokedOtherDevices === "number") {
+        parts.push(
+          detail.revokedOtherDevices > 0
+            ? `已自动下线其他 ${detail.revokedOtherDevices} 台设备`
+            : "密码已更新（无其他在线设备）"
+        );
+      } else {
+        parts.push("已更新密码并下线其他设备");
+      }
+    } else {
+      if (detail.username) parts.push(`账号 ${detail.username}`);
+      if (detail.avatarId !== undefined && detail.avatarId !== null) {
+        parts.push(`头像 ${avatarDisplayLabel(detail.avatarId)}`);
+      }
+    }
     if (detail.role) parts.push(`角色 ${detail.role}`);
-    if (detail.name) parts.push(`节点 ${detail.name}`);
+    if (detail.name) parts.push(`${entry.targetType === "subscription" ? "订阅" : "节点"} ${detail.name}`);
+    if (detail.subscriptionName) parts.push(`订阅 ${detail.subscriptionName}`);
+    else if (detail.subscriptionId) parts.push(`订阅 ${detail.subscriptionId}`);
     if (detail.nodeId) parts.push(`节点 ${detail.nodeId}`);
     if (detail.status) parts.push(`状态 → ${detail.status}`);
+    if (typeof detail.monthlyQuotaBytes === "number" && detail.monthlyQuotaBytes > 0) {
+      parts.push(`月上限 ${formatBytes(detail.monthlyQuotaBytes)}`);
+    }
     if (typeof detail.affectedUsers === "number" && detail.affectedUsers > 0) {
       parts.push(`触发 ${detail.affectedUsers} 位用户同步`);
     }
     if (detail.deviceName) parts.push(`设备 ${detail.deviceName}`);
     if (detail.tunnelIP) parts.push(`IP ${detail.tunnelIP}/32`);
     if (Array.isArray(detail.changedFields) && detail.changedFields.length) {
-      parts.push(`变更：${detail.changedFields.join(", ")}`);
+      const mapped = detail.changedFields.map((f) => AUDIT_FIELD_LABELS[f] || f);
+      parts.push(`变更：${mapped.join("、")}`);
     }
     if (Array.isArray(detail.nodeIds)) {
       parts.push(`初始节点 ${detail.nodeIds.length} 个`);
@@ -1836,19 +3232,24 @@
   }
 
   function renderAll() {
+    if (nodeMembersDialog.open) renderNodeMembers();
     renderSidebarMeta();
     renderFilterMenu();
     renderAccounts();
-    renderNodesGrid();
+    renderNodesTable();
+    renderSubscriptionsTable();
     renderDevices();
     renderAdmins();
     renderAdminSessions();
     renderCacheStats();
+    renderReleases();
     renderAudit();
     applySiblingIndices(document.getElementById("accounts-list"));
-    applySiblingIndices(document.getElementById("nodes-grid"));
+    applySiblingIndices(document.getElementById("nodes-list"));
+    applySiblingIndices(document.getElementById("subscriptions-list"));
     applySiblingIndices(document.getElementById("devices-list"));
     applySiblingIndices(document.getElementById("admins-list"));
+    applySiblingIndices(document.getElementById("releases-list"));
     applySiblingIndices(document.getElementById("audit-list"));
     requestAnimationFrame(syncSidebarActivePill);
   }
@@ -1859,6 +3260,16 @@
   document.getElementById("search-input").addEventListener("input", (e) => {
     state.searchQuery = e.target.value;
     renderAccounts();
+  });
+
+  document.getElementById("node-search-input").addEventListener("input", (e) => {
+    state.nodeSearchQuery = e.target.value;
+    renderNodesTable();
+  });
+
+  document.getElementById("subscription-search-input")?.addEventListener("input", (e) => {
+    state.subSearchQuery = e.target.value;
+    renderSubscriptionsTable();
   });
 
   document.getElementById("device-search-input").addEventListener("input", (e) => {
@@ -1882,11 +3293,360 @@
   });
 
   // ================================================================
+  // TAB 5: Client App Releases Push & Management
+  // ================================================================
+  async function loadReleases(silent = true) {
+    if (state.mode === "demo") {
+      state.releases = demoStore.releases || [];
+      renderReleases();
+      if (!silent) notify("已刷新版本推送列表");
+      return;
+    }
+
+    const refreshBtn = document.getElementById("btn-refresh-releases");
+    const listEl = document.getElementById("releases-list");
+    if (!state.releases.length && listEl) {
+      listEl.innerHTML = skeletonHTML(2);
+    }
+    if (!silent) setButtonLoading(refreshBtn, true, "刷新中…");
+    try {
+      const data = await apiRequest("/api/v1/admin/releases");
+      state.releases = Array.isArray(data.releases) ? data.releases : [];
+      renderReleases();
+      if (!silent) notify("已刷新版本推送列表");
+    } catch (err) {
+      if (err.status !== 401) {
+        notify(err.message || "加载版本推送列表失败");
+      }
+    } finally {
+      if (!silent) setButtonLoading(refreshBtn, false);
+    }
+  }
+
+  function renderReleases() {
+    const container = document.getElementById("releases-list");
+    const summaryEl = document.getElementById("releases-summary-text");
+    const activeMetaEl = document.getElementById("releases-active-meta");
+    const navBadgeEl = document.getElementById("nav-release-badge");
+    if (!container) return;
+
+    const releases = Array.isArray(state.releases) ? state.releases : [];
+    const activeRelease = releases.find((r) => r.isActive) || null;
+    if (navBadgeEl) {
+      navBadgeEl.textContent = activeRelease ? `v${activeRelease.version}` : "";
+    }
+
+    if (!releases.length) {
+      container.innerHTML = `
+        <div class="empty-state empty-state-cta">
+          <div>暂未推送客户端更新</div>
+          <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-release">${PLUS_ICON_SVG}<span>推送新版本</span></button>
+        </div>
+      `;
+      container.querySelector("#btn-empty-add-release")?.addEventListener("click", () => openReleaseDialog(null));
+      summaryEl.textContent = "共 0 条发布记录";
+      activeMetaEl.textContent = "当前无生效推送";
+      return;
+    }
+
+    container.innerHTML = releases.map((rel) => {
+      const menuId = `release-more-${rel.id}`;
+      const notesFirstLine = String(rel.releaseNotes || "").split(/\r?\n/).find((l) => l.trim()) || "无更新说明";
+      const shaShort = rel.sha256 ? `SHA-256: ${rel.sha256.slice(0, 16)}…` : "未配置 SHA-256 校验";
+      const publishedRel = formatRelativeTime(rel.publishedAt);
+      const publishedFull = `${formatLocalDateTime(rel.publishedAt)}${rel.publishedBy ? ` · ${rel.publishedBy}` : ""}`;
+      const busy = state.busyKeys.has(`release:${rel.id}`);
+
+      return `
+        <div class="release-row ${rel.isActive ? "" : "inactive-row"}" role="row">
+          <div class="release-main" role="cell">
+            <div class="release-ver-line">
+              <span class="release-ver mono">v${escapeHtml(rel.version)}</span>
+              <span class="proto-chip mono">Build ${escapeHtml(String(rel.build || 1))}</span>
+              ${rel.forceUpdate ? '<span class="quota-badge warning">强制提醒</span>' : ""}
+            </div>
+            <div class="release-notes-preview" title="${escapeHtml(rel.releaseNotes || "")}">${escapeHtml(notesFirstLine)}</div>
+          </div>
+
+          <div role="cell">
+            <span class="ms-badge ${rel.isActive ? "green" : "muted"}">${rel.isActive ? "推送中" : "已停用"}</span>
+          </div>
+
+          <div class="release-pkg" role="cell">
+            <a class="release-url-link mono" href="${escapeHtml(rel.downloadUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(rel.downloadUrl)}">${escapeHtml(rel.downloadUrl)}</a>
+            <span class="release-sha mono" title="${escapeHtml(rel.sha256 || "")}">${escapeHtml(shaShort)}</span>
+          </div>
+
+          <div class="device-seen" role="cell" title="${escapeHtml(publishedFull)}">
+            <div>${escapeHtml(publishedRel)}</div>
+            <div class="user-email">${escapeHtml(rel.publishedBy || "管理员")}</div>
+          </div>
+
+          <div class="row-actions-cell" role="cell">
+            <div class="lg-menu-anchor">
+              <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(menuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="v${escapeHtml(rel.version)} 更多操作">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+              </button>
+              <div class="lg-menu-card" id="${escapeHtml(menuId)}" role="menu" aria-label="v${escapeHtml(rel.version)} 操作菜单">
+                <button type="button" class="lg-menu-item" role="menuitem" data-toggle-release="${escapeHtml(rel.id)}" ${busy ? "disabled" : ""}>
+                  <span class="lg-menu-item-left">${rel.isActive ? "撤回推送" : "设为当前推送"}</span>
+                </button>
+                <button type="button" class="lg-menu-item" role="menuitem" data-edit-release="${escapeHtml(rel.id)}">
+                  <span class="lg-menu-item-left">编辑信息</span>
+                </button>
+                <div class="lg-menu-sep" role="separator"></div>
+                <button type="button" class="lg-menu-item" role="menuitem" data-destructive="true" data-delete-release="${escapeHtml(rel.id)}">
+                  <span class="lg-menu-item-left">删除记录</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    summaryEl.textContent = `共 ${releases.length} 条发布记录`;
+    activeMetaEl.textContent = activeRelease
+      ? `当前推送：macOS v${activeRelease.version} (Build ${activeRelease.build})`
+      : "当前无生效推送";
+
+    container.querySelectorAll("[data-toggle-release]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const rel = state.releases.find((r) => r.id === btn.dataset.toggleRelease);
+        if (rel) toggleReleaseActive(rel);
+      });
+    });
+
+    container.querySelectorAll("[data-edit-release]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const rel = state.releases.find((r) => r.id === btn.dataset.editRelease);
+        if (rel) openReleaseDialog(rel);
+      });
+    });
+
+    container.querySelectorAll("[data-delete-release]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        const rel = state.releases.find((r) => r.id === btn.dataset.deleteRelease);
+        if (!rel) return;
+        openConfirmDialog({
+          title: `删除发布记录 v${rel.version}`,
+          message: `确定要删除 macOS v${rel.version}（Build ${rel.build}）的发布记录吗？`,
+          note: rel.isActive ? "该版本当前正在推送，删除后客户端将不再收到此版本更新提示。" : "仅移除历史记录，不影响已安装的客户端。",
+          confirmText: "删除",
+          onConfirm: () => deleteRelease(rel)
+        });
+      });
+    });
+  }
+
+  const releaseDialog = document.getElementById("release-dialog");
+  const releaseForm = document.getElementById("release-form");
+  const releaseFormError = document.getElementById("release-form-error");
+
+  function openReleaseDialog(rel) {
+    releaseFormError.textContent = "";
+    const isEdit = Boolean(rel);
+    document.getElementById("release-dialog-title").textContent = isEdit ? `编辑版本 v${rel.version}` : "推送客户端新版本";
+    document.getElementById("release-submit-btn").textContent = isEdit ? "保存修改" : "推送更新";
+    document.getElementById("rel-id").value = isEdit ? rel.id : "";
+    document.getElementById("rel-version").value = isEdit ? rel.version : "";
+    const nextBuild = isEdit
+      ? (rel.build || 1)
+      : Math.max(1, ...state.releases.map((r) => Number(r.build) || 0)) + (state.releases.length ? 1 : 0);
+    document.getElementById("rel-build").value = String(nextBuild);
+    document.getElementById("rel-download-url").value = isEdit ? rel.downloadUrl : "";
+    document.getElementById("rel-sha256").value = isEdit ? (rel.sha256 || "") : "";
+    document.getElementById("rel-notes").value = isEdit ? (rel.releaseNotes || "") : "";
+    document.getElementById("rel-active").checked = isEdit ? Boolean(rel.isActive) : true;
+    document.getElementById("rel-force").checked = isEdit ? Boolean(rel.forceUpdate) : false;
+    releaseDialog.showModal();
+    document.getElementById("rel-version").focus();
+  }
+
+  document.getElementById("btn-add-release")?.addEventListener("click", () => openReleaseDialog(null));
+  document.getElementById("btn-refresh-releases")?.addEventListener("click", () => loadReleases(false));
+
+  releaseForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    releaseFormError.textContent = "";
+    const id = document.getElementById("rel-id").value.trim();
+    const version = document.getElementById("rel-version").value.trim().replace(/^[vV]/, "");
+    const build = Math.max(1, Number.parseInt(document.getElementById("rel-build").value, 10) || 1);
+    const downloadUrl = document.getElementById("rel-download-url").value.trim();
+    const sha256 = document.getElementById("rel-sha256").value.trim().toLowerCase();
+    const releaseNotes = document.getElementById("rel-notes").value.trim();
+    const isActive = document.getElementById("rel-active").checked;
+    const forceUpdate = document.getElementById("rel-force").checked;
+
+    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+      releaseFormError.textContent = "版本号格式无效，请使用三段语义化版本（如 1.0.3）";
+      return;
+    }
+    if (!/^https:\/\/\S+$/i.test(downloadUrl)) {
+      releaseFormError.textContent = "请填写有效的 https:// DMG 下载地址";
+      return;
+    }
+    if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
+      releaseFormError.textContent = "SHA-256 应为 64 位十六进制字符串，或留空";
+      return;
+    }
+
+    const submitBtn = document.getElementById("release-submit-btn");
+    setButtonLoading(submitBtn, true, id ? "保存中…" : "推送中…");
+    try {
+      const payload = { platform: "macos", version, build, downloadUrl, sha256, releaseNotes, forceUpdate, isActive };
+      if (state.mode === "demo") {
+        const list = demoStore.releases || (demoStore.releases = []);
+        if (isActive) list.forEach((r) => { r.isActive = false; });
+        if (id) {
+          const item = list.find((r) => r.id === id);
+          if (item) Object.assign(item, payload, { updatedAt: new Date().toISOString() });
+        } else {
+          list.unshift({
+            id: `rel_demo_${Date.now().toString(36)}`,
+            ...payload,
+            publishedBy: state.currentUser?.username || "winjay",
+            publishedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          });
+        }
+        state.releases = [...list];
+      } else if (id) {
+        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(id)}`, { method: "PATCH", body: payload });
+        await loadReleases(true);
+      } else {
+        await apiRequest("/api/v1/admin/releases", { method: "POST", body: payload });
+        await loadReleases(true);
+      }
+      renderReleases();
+      releaseDialog.close();
+      notify(isActive ? `已向客户端推送 v${version}` : `已保存版本 v${version}`);
+    } catch (err) {
+      releaseFormError.textContent = err.message || "提交版本信息失败";
+    } finally {
+      setButtonLoading(submitBtn, false);
+    }
+  });
+
+  async function toggleReleaseActive(rel) {
+    const key = `release:${rel.id}`;
+    if (state.busyKeys.has(key)) return;
+    const nextActive = !rel.isActive;
+    state.busyKeys.add(key);
+    renderReleases();
+    try {
+      if (state.mode === "demo") {
+        if (nextActive) state.releases.forEach((r) => { r.isActive = false; });
+        rel.isActive = nextActive;
+        rel.updatedAt = new Date().toISOString();
+      } else {
+        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, {
+          method: "PATCH",
+          body: { isActive: nextActive }
+        });
+        await loadReleases(true);
+      }
+      notify(nextActive ? `已恢复推送 v${rel.version}` : `已撤回 v${rel.version} 的更新推送`);
+    } catch (err) {
+      if (err.status !== 401) notify(err.message || "更新推送状态失败");
+    } finally {
+      state.busyKeys.delete(key);
+      renderReleases();
+    }
+  }
+
+  async function deleteRelease(rel) {
+    try {
+      if (state.mode === "demo") {
+        demoStore.releases = (demoStore.releases || []).filter((r) => r.id !== rel.id);
+        state.releases = [...demoStore.releases];
+      } else {
+        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, { method: "DELETE" });
+        await loadReleases(true);
+      }
+      renderReleases();
+      notify(`已删除发布记录 v${rel.version}`);
+    } catch (err) {
+      if (err.status !== 401) notify(err.message || "删除发布记录失败");
+    }
+  }
+
+  // ================================================================
   // Dialog 1: Create / Edit Account
   // ================================================================
   const accountDialog = document.getElementById("account-dialog");
   const accountForm = document.getElementById("account-form");
   const accountFormError = document.getElementById("account-form-error");
+  const accAvatarIdInput = document.getElementById("acc-avatar-id");
+  const accAvatarPreview = document.getElementById("acc-avatar-preview");
+  const accAvatarName = document.getElementById("acc-avatar-name");
+  const accAvatarPreviewBtn = document.getElementById("acc-avatar-preview-btn");
+  const accAvatarToggleBtn = document.getElementById("btn-toggle-avatar-picker");
+  const accAvatarPanel = document.getElementById("acc-avatar-picker-panel");
+  const accAvatarGrid = document.getElementById("acc-avatar-grid");
+  const accUsernameInput = document.getElementById("acc-username");
+
+  function setAvatarPickerExpanded(expanded) {
+    accAvatarPanel.hidden = !expanded;
+    accAvatarToggleBtn.setAttribute("aria-expanded", String(expanded));
+    accAvatarToggleBtn.textContent = expanded ? "收起" : "选择头像";
+  }
+
+  function renderAvatarPickerGrid(selectedId, usernameForFallback) {
+    const fallbackInitial = (String(usernameForFallback || "?").trim() || "?").slice(0, 1).toUpperCase();
+    const defaultBtn = `
+      <button type="button" class="avatar-pick-option" data-pick-avatar="" aria-pressed="${selectedId === ""}">
+        <span class="avatar-pick-thumb" id="acc-avatar-default-thumb">${escapeHtml(fallbackInitial)}</span>
+        <span class="avatar-pick-label">默认</span>
+      </button>
+    `;
+    const animalBtns = AVATAR_CATALOG.map((item) => `
+      <button type="button" class="avatar-pick-option" data-pick-avatar="${escapeHtml(item.id)}" aria-pressed="${selectedId === item.id}" title="${escapeHtml(item.name)} (${escapeHtml(item.id)})">
+        <span class="avatar-pick-thumb">
+          <img class="avatar-img" src="./avatars/${escapeHtml(item.id)}.jpg" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />
+        </span>
+        <span class="avatar-pick-label">${escapeHtml(item.name)}</span>
+      </button>
+    `).join("");
+    accAvatarGrid.innerHTML = defaultBtn + animalBtns;
+  }
+
+  function syncAccountAvatarPreview(avatarId, usernameForFallback) {
+    const normalized = normalizeAvatarId(avatarId);
+    accAvatarIdInput.value = normalized;
+    const uname = usernameForFallback !== undefined ? usernameForFallback : accUsernameInput.value;
+    accAvatarPreview.innerHTML = renderUserAvatar(normalized, uname || "?", { size: "md" });
+    accAvatarName.textContent = avatarDisplayLabel(normalized);
+    accAvatarGrid.querySelectorAll("[data-pick-avatar]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.pickAvatar === normalized));
+    });
+  }
+
+  accAvatarToggleBtn.addEventListener("click", () => {
+    setAvatarPickerExpanded(accAvatarPanel.hidden);
+  });
+
+  accAvatarPreviewBtn.addEventListener("click", () => {
+    setAvatarPickerExpanded(accAvatarPanel.hidden);
+  });
+
+  accAvatarGrid.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-pick-avatar]");
+    if (!btn) return;
+    syncAccountAvatarPreview(btn.dataset.pickAvatar || "");
+  });
+
+  accUsernameInput.addEventListener("input", () => {
+    const fallbackInitial = (accUsernameInput.value.trim() || "?").slice(0, 1).toUpperCase();
+    const defaultThumb = document.getElementById("acc-avatar-default-thumb");
+    if (defaultThumb) defaultThumb.textContent = fallbackInitial;
+    if (!accAvatarIdInput.value) {
+      syncAccountAvatarPreview("", accUsernameInput.value);
+    }
+  });
 
   function openAccountDialog(existingAcc) {
     const isEdit = Boolean(existingAcc);
@@ -1901,6 +3661,11 @@
     document.getElementById("acc-email").value = isEdit ? existingAcc.email : "";
     document.getElementById("acc-quota").value = isEdit ? String(existingAcc.maxDevices || 3) : "3";
 
+    const initialAvatarId = isEdit ? normalizeAvatarId(existingAcc.avatarId) : "";
+    renderAvatarPickerGrid(initialAvatarId, isEdit ? existingAcc.username : "");
+    syncAccountAvatarPreview(initialAvatarId, isEdit ? existingAcc.username : "");
+    setAvatarPickerExpanded(false);
+
     const statusField = document.getElementById("acc-status-field");
     statusField.hidden = !isEdit;
     document.getElementById("acc-status").value = isEdit ? (existingAcc.status || "active") : "active";
@@ -1908,7 +3673,8 @@
     const pwLabel = document.getElementById("acc-password-label");
     const pwField = document.getElementById("acc-password");
     pwLabel.textContent = isEdit ? "重置密码" : "初始密码";
-    pwField.placeholder = isEdit ? "留空保持不变" : "留空自动生成";
+    pwField.value = isEdit ? "" : "123456";
+    pwField.placeholder = isEdit ? "留空保持不变" : "默认 123456";
 
     const selectedNodes = isEdit
       ? new Set(existingAcc.nodeIds || [])
@@ -1916,9 +3682,9 @@
 
     document.getElementById("acc-node-picks").innerHTML = state.nodes.map((n) => {
       const statusTag = n.status === "maintenance"
-        ? '<span style="margin-left:auto;font-size:10.5px;color:var(--lg-warn);font-weight:600;flex-shrink:0;">维护</span>'
+        ? '<span style="margin-left:auto;font-size:var(--type-caption);color:var(--lg-warn);font-weight:600;flex-shrink:0;">维护</span>'
         : n.status === "offline"
-          ? '<span style="margin-left:auto;font-size:10.5px;color:var(--lg-muted);font-weight:600;flex-shrink:0;">已停用</span>'
+          ? '<span style="margin-left:auto;font-size:var(--type-caption);color:var(--lg-muted);font-weight:600;flex-shrink:0;">已停用</span>'
           : "";
       return `
         <label class="node-pick">
@@ -1929,6 +3695,29 @@
         </label>
       `;
     }).join("");
+
+    const selectedSubs = isEdit
+      ? new Set(existingAcc.subscriptionIds || [])
+      : new Set(state.subscriptions.filter((s) => s.isDefault && s.status === "active").map((s) => s.id));
+    const subPicksField = document.getElementById("acc-subs-field");
+    const subPicksContainer = document.getElementById("acc-sub-picks");
+    if (subPicksField && subPicksContainer) {
+      subPicksField.hidden = state.subscriptions.length === 0;
+      subPicksContainer.innerHTML = state.subscriptions.map((s) => {
+        const tag = s.status === "disabled"
+          ? '<span style="margin-left:auto;font-size:var(--type-caption);color:var(--lg-muted);font-weight:600;flex-shrink:0;">停用</span>'
+          : s.isDefault
+            ? '<span style="margin-left:auto;font-size:var(--type-caption);color:#4F46E5;font-weight:600;flex-shrink:0;">默认</span>'
+            : `<span class="mono" style="margin-left:auto;font-size:var(--type-caption);color:var(--lg-subtle);flex-shrink:0;">${Number(s.proxyCount || 0)} 节点</span>`;
+        return `
+          <label class="node-pick">
+            <input type="checkbox" name="subscriptionIds" value="${escapeHtml(s.id)}" ${selectedSubs.has(s.id) ? "checked" : ""} />
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.name)}</span>
+            ${tag}
+          </label>
+        `;
+      }).join("");
+    }
 
     accountDialog.showModal();
   }
@@ -1943,10 +3732,12 @@
     const username = String(fd.get("username") || "").trim();
     const email = String(fd.get("email") || "").trim();
     const role = String(fd.get("role") || "").trim();
+    const avatarId = normalizeAvatarId(fd.get("avatarId"));
     const password = String(fd.get("password") || "");
     const maxDevices = Math.max(1, Math.min(50, Number(fd.get("maxDevices") || 3)));
     const status = String(fd.get("status") || "active");
     const nodeIds = fd.getAll("nodeIds").map(String);
+    const subscriptionIds = fd.getAll("subscriptionIds").map(String);
 
     if (!username || !email) {
       accountFormError.textContent = "请填写用户名与有效邮箱。";
@@ -1962,22 +3753,28 @@
 
     try {
       if (editingId) {
-        const payload = { username, email, role, status, maxDevices, nodeIds };
+        const payload = { username, email, role, avatarId, status, maxDevices, nodeIds, subscriptionIds };
         if (password) payload.password = password;
 
         if (state.mode === "demo") {
           const acc = state.accounts.find((a) => a.id === editingId);
           if (acc) {
+            const avatarChanged = normalizeAvatarId(acc.avatarId) !== avatarId;
             acc.username = username;
             acc.email = email;
             acc.role = role || "成员";
+            acc.avatarId = avatarId;
             acc.status = status;
             acc.maxDevices = maxDevices;
             acc.nodeIds = nodeIds;
+            acc.subscriptionIds = subscriptionIds;
             acc.syncVersion = (acc.syncVersion || 1) + 1;
             if (status === "disabled") acc.devices = [];
             syncDemoAssignedCounts();
-            pushDemoAudit("admin.account_updated", "user", username, { username, status, changedFields: password ? ["profile", "password"] : ["profile"] });
+            const changedFields = ["profile"];
+            if (avatarChanged) changedFields.push("avatarId");
+            if (password) changedFields.push("password");
+            pushDemoAudit("admin.account_updated", "user", username, { username, avatarId, status, changedFields });
           }
         } else {
           const res = await apiRequest(`/api/v1/admin/accounts/${encodeURIComponent(editingId)}`, {
@@ -1986,7 +3783,16 @@
           });
           if (res?.account) {
             const idx = state.accounts.findIndex((a) => a.id === editingId);
-            if (idx >= 0) state.accounts[idx] = res.account;
+            if (idx >= 0) {
+              const prev = state.accounts[idx];
+              state.accounts[idx] = {
+                ...prev,
+                ...res.account,
+                monthlyTraffic: res.account.monthlyTraffic ?? prev.monthlyTraffic,
+                nodeTraffic: res.account.nodeTraffic ?? prev.nodeTraffic
+              };
+            }
+            syncLocalSubBindingsFromAccounts();
           }
         }
         accountDialog.close();
@@ -1995,12 +3801,13 @@
       } else {
         let generatedPassword = "";
         if (state.mode === "demo") {
-          generatedPassword = password ? "" : `yg-${Math.random().toString(36).slice(2, 10)}A9`;
+          generatedPassword = password ? "" : "123456";
           const newAcc = {
             id: `00000000-0000-4000-8000-${String(Date.now()).slice(-12)}`,
             username,
             email,
             role: role || "成员",
+            avatarId,
             isAdmin: false,
             accountType: "user",
             status: "active",
@@ -2009,26 +3816,38 @@
             syncVersion: 1,
             nodeIds,
             defaultNodeId: nodeIds[0] || null,
+            subscriptionIds,
+            monthlyTraffic: {
+              periodMonth: currentPeriodMonth(),
+              rxBytes: 0,
+              txBytes: 0,
+              totalBytes: 0
+            },
+            nodeTraffic: [],
             devices: []
           };
           demoStore.accounts.push(newAcc);
           syncDemoAssignedCounts();
-          pushDemoAudit("admin.account_created", "user", username, { username, maxDevices, nodeIds });
+          pushDemoAudit("admin.account_created", "user", username, { username, avatarId, maxDevices, nodeIds, subscriptionIds });
         } else {
           const res = await apiRequest("/api/v1/admin/accounts", {
             method: "POST",
-            body: { username, email, password, role, maxDevices, nodeIds }
+            body: { username, email, password, role, avatarId, maxDevices, nodeIds, subscriptionIds }
           });
-          if (res?.account) state.accounts.push(res.account);
+          if (res?.account) {
+            state.accounts.push(res.account);
+            syncLocalSubBindingsFromAccounts();
+          }
           generatedPassword = res?.generatedPassword || "";
         }
 
         accountDialog.close();
         renderAll();
-        if (generatedPassword) {
+        const usedDefaultPw = (!password.trim() && (!generatedPassword || generatedPassword === "123456")) || password === "123456";
+        if (generatedPassword && generatedPassword !== "123456") {
           openSecretDialog(username, generatedPassword, "用户");
         } else {
-          notify(`已创建用户 ${username}`);
+          notify(usedDefaultPw ? `已创建用户 ${username}（初始密码 123456）` : `已创建用户 ${username}`);
         }
       }
     } catch (err) {
@@ -2047,6 +3866,7 @@
     } else {
       await apiRequest(`/api/v1/admin/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" });
       state.accounts = state.accounts.filter((a) => a.id !== acc.id);
+      syncLocalSubBindingsFromAccounts();
     }
     renderAll();
     notify(`已删除用户 ${acc.username}`);
@@ -2220,31 +4040,113 @@
     if (!acc) return;
     const nids = acc.nodeIds || [];
     const assigned = state.nodes.filter((n) => nids.includes(n.id));
+    const sids = acc.subscriptionIds || [];
+    const assignedSubs = state.subscriptions.filter((s) => sids.includes(s.id));
     const devs = acc.devices || [];
+    const userTraffic = normalizeTrafficTotals(acc.monthlyTraffic);
+    const nodeBreakdown = (Array.isArray(acc.nodeTraffic) ? acc.nodeTraffic : [])
+      .map((item) => {
+        const rxBytes = Math.max(0, Number(item?.rxBytes) || 0);
+        const txBytes = Math.max(0, Number(item?.txBytes) || 0);
+        const totalRaw = Number(item?.totalBytes);
+        const totalBytes = Number.isFinite(totalRaw) && totalRaw >= 0 ? totalRaw : rxBytes + txBytes;
+        return { nodeId: String(item?.nodeId || ""), rxBytes, txBytes, totalBytes };
+      })
+      .filter((item) => item.nodeId && item.totalBytes > 0)
+      .sort((a, b) => b.totalBytes - a.totalBytes);
+    const maxNodeTraffic = nodeBreakdown.length ? nodeBreakdown[0].totalBytes : 0;
+    const isDisabled = acc.status === "disabled";
 
-    document.getElementById("detail-dialog-title").textContent = `${acc.username} · 设备与同步预览`;
+    document.getElementById("detail-dialog-title").textContent = `${acc.username} · 流量与设备详情`;
     document.getElementById("detail-dialog-body").innerHTML = `
-      <div style="font-size:12.5px;color:var(--lg-muted);margin-bottom:10px;">
-        该账号在 macOS 客户端登录后将同步以下 <strong>${assigned.length}</strong> 个节点（版本 <span class="mono">v${acc.syncVersion || 1}</span>）：
+      <div class="detail-profile-hero">
+        <div class="detail-profile-main">
+          ${renderUserAvatar(acc.avatarId, acc.username, { size: "lg" })}
+          <div class="user-text">
+            <div class="user-name">
+              <span>${escapeHtml(acc.username)}</span>
+              <span class="role-chip">${escapeHtml(acc.role || "成员")}</span>
+              ${isDisabled ? '<span class="role-chip disabled">已停用</span>' : ""}
+            </div>
+            <div class="user-email">${escapeHtml(acc.email || "")}</div>
+            <div class="user-email mono" style="font-size:var(--type-caption);margin-top:2px;">同步版本 v${acc.syncVersion || 1}${normalizeAvatarId(acc.avatarId) ? ` · ${escapeHtml(avatarDisplayLabel(acc.avatarId))}` : ""}</div>
+          </div>
+        </div>
+        <div class="detail-traffic-summary">
+          <div class="detail-traffic-kicker mono">本月流量 · ${escapeHtml(userTraffic.periodMonth)}</div>
+          <div class="detail-traffic-total mono">${escapeHtml(formatBytes(userTraffic.totalBytes))}</div>
+          <div class="detail-traffic-sub mono">↓ ${escapeHtml(formatBytes(userTraffic.rxBytes))} · ↑ ${escapeHtml(formatBytes(userTraffic.txBytes))}</div>
+        </div>
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;">
+
+      <div class="detail-section-head">
+        <span>按节点流量明细</span>
+        <span class="mono">${escapeHtml(userTraffic.periodMonth)}</span>
+      </div>
+      <div class="detail-node-traffic-list">
+        ${nodeBreakdown.length ? nodeBreakdown.map((item) => {
+          const node = state.nodes.find((n) => n.id === item.nodeId);
+          const sharePct = userTraffic.totalBytes > 0
+            ? Math.round((item.totalBytes / userTraffic.totalBytes) * 1000) / 10
+            : 0;
+          const barPct = maxNodeTraffic > 0 ? Math.max(4, Math.round((item.totalBytes / maxNodeTraffic) * 100)) : 0;
+          return `
+            <div class="detail-node-traffic-row">
+              <div class="detail-node-traffic-top">
+                <span class="detail-node-traffic-name">
+                  ${node ? flagIcon(node.regionCode) : ""}
+                  <span>${escapeHtml(node ? node.name : item.nodeId)}</span>
+                </span>
+                <span class="detail-node-traffic-val mono">${escapeHtml(formatBytes(item.totalBytes))}</span>
+              </div>
+              <div class="detail-node-bar-track" aria-hidden="true">
+                <span class="detail-node-bar-fill" style="width:${barPct}%;"></span>
+              </div>
+              <div class="detail-node-traffic-sub mono">↓ ${escapeHtml(formatBytes(item.rxBytes))} · ↑ ${escapeHtml(formatBytes(item.txBytes))} · 占比 ${escapeHtml(formatUsagePercent(sharePct))}</div>
+            </div>
+          `;
+        }).join("") : '<div style="font-size:var(--type-label);color:var(--lg-subtle);padding:4px 0;">本月暂无节点流量记录。</div>'}
+      </div>
+
+      <div class="detail-section-head">
+        <span>可同步节点（${assigned.length}）</span>
+        <span class="mono">v${acc.syncVersion || 1}</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
         ${assigned.map((n) => {
           const cls = n.status === "maintenance" ? "maint" : n.status === "offline" ? "offline" : "";
           const suffix = n.status === "maintenance" ? " · 维护" : n.status === "offline" ? " · 已停用" : "";
           return `<span class="node-chip ${cls}">${flagIcon(n.regionCode)}<span>${escapeHtml(n.name)}${suffix}</span></span>`;
-        }).join("") || '<span style="font-size:12px;color:var(--lg-subtle);">未分配节点</span>'}
+        }).join("") || '<span style="font-size:var(--type-meta);color:var(--lg-subtle);">未分配节点</span>'}
       </div>
-      <div style="font-size:12px;font-weight:600;color:var(--lg-muted);margin-bottom:8px;">已绑定 Mac 设备（${devs.length} / ${acc.maxDevices}）</div>
+
+      <div class="detail-section-head">
+        <span>可同步订阅（${assignedSubs.length}）</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+        ${assignedSubs.map((s) => {
+          const cls = s.status === "disabled" ? "disabled" : "";
+          const suffix = s.status === "disabled" ? " · 已停用" : ` · ${Number(s.proxyCount || 0)} 节点`;
+          return `<span class="sub-chip ${cls}"><span>${escapeHtml(s.name)}${suffix}</span></span>`;
+        }).join("") || '<span style="font-size:var(--type-meta);color:var(--lg-subtle);">未分配订阅</span>'}
+      </div>
+
+      <div class="detail-section-head">
+        <span>已绑定 Mac 设备（${devs.length} / ${acc.maxDevices}）</span>
+      </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
-        ${devs.length ? devs.map((d) => `
+        ${devs.length ? devs.map((d) => {
+          const devTraffic = normalizeTrafficTotals(d.monthlyTraffic, userTraffic.periodMonth);
+          return `
           <div class="detail-device-card">
             <div style="min-width:0;">
-              <div style="font-size:13px;font-weight:600;">${escapeHtml(d.deviceName || "macOS Device")}</div>
-              <div class="mono" style="font-size:11.5px;color:var(--lg-muted);">${escapeHtml(d.tunnelIP || "-")}/32 · ${escapeHtml(formatRelativeTime(d.lastSeenAt))}</div>
+              <div style="font-size:var(--type-label);font-weight:600;">${escapeHtml(d.deviceName || "macOS Device")}</div>
+              <div class="mono" style="font-size:var(--type-meta);color:var(--lg-muted);">${escapeHtml(d.tunnelIP || "-")}/32 · ${escapeHtml(formatRelativeTime(d.lastSeenAt))} · 本月 ${escapeHtml(formatBytes(devTraffic.totalBytes))}</div>
             </div>
             <button type="button" class="lg-button" data-size="sm" data-destructive="true" data-detail-revoke="${escapeHtml(acc.id)}|${escapeHtml(d.id)}">撤销</button>
           </div>
-        `).join("") : '<div style="font-size:12.5px;color:var(--lg-subtle);padding:8px 0;">尚无设备登录，首次登录将自动签发独立隧道 IP。</div>'}
+        `;
+        }).join("") : '<div style="font-size:var(--type-label);color:var(--lg-subtle);padding:8px 0;">尚无设备登录，首次登录将自动签发独立隧道 IP。</div>'}
       </div>
     `;
 
@@ -2392,7 +4294,16 @@
     document.getElementById("node-exit-ip").value = isEdit ? (existingNode.exitIP || "") : (prefill?.exitIP || "");
     document.getElementById("node-endpoint-host").value = isEdit ? (existingNode.endpointHost || "") : (prefill?.endpointHost || "");
     document.getElementById("node-endpoint-port").value = isEdit && existingNode.endpointPort ? String(existingNode.endpointPort) : (prefill?.endpointPort ? String(prefill.endpointPort) : "");
-    document.getElementById("node-latency").value = isEdit && existingNode.latencyMs !== null && existingNode.latencyMs !== undefined ? String(existingNode.latencyMs) : "";
+    const initialQuotaBytes = isEdit
+      ? Number(existingNode.monthlyQuotaBytes || existingNode.monthlyTraffic?.monthlyQuotaBytes || DEFAULT_NODE_MONTHLY_QUOTA_BYTES)
+      : DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+    const quotaInputEl = document.getElementById("node-monthly-quota-gb");
+    quotaInputEl.value = formatQuotaGBInput(initialQuotaBytes);
+    quotaInputEl.dataset.dirty = "0";
+    document.getElementById("node-latency").value =
+      isEdit && existingNode.latencyMs !== null && existingNode.latencyMs !== undefined && Number(existingNode.latencyMs) >= 0
+        ? String(existingNode.latencyMs)
+        : "";
     document.getElementById("node-sort").value = isEdit ? String(existingNode.sortOrder ?? 10) : String((state.nodes.length + 1) * 10);
 
     document.getElementById("node-relay-host").value = existingNode?.relay?.host || "";
@@ -2420,6 +4331,9 @@
           nodeExtraInput.value = res.node.extraProxiesYAML || "";
           if (res.node.endpointHost) document.getElementById("node-endpoint-host").value = res.node.endpointHost;
           if (res.node.endpointPort) document.getElementById("node-endpoint-port").value = String(res.node.endpointPort);
+          if (res.node.monthlyQuotaBytes && quotaInputEl.dataset.dirty !== "1") {
+            quotaInputEl.value = formatQuotaGBInput(res.node.monthlyQuotaBytes);
+          }
           if (res.node.relay) {
             editingNodeHadRelay = true;
             document.getElementById("node-relay-host").value = res.node.relay.host || "";
@@ -2438,6 +4352,10 @@
       }
     }
   }
+
+  document.getElementById("node-monthly-quota-gb").addEventListener("input", (e) => {
+    e.currentTarget.dataset.dirty = "1";
+  });
 
   document.getElementById("btn-add-node").addEventListener("click", () => openNodeDialog(null));
   document.getElementById("node-open-deploy-btn").addEventListener("click", () => {
@@ -2467,6 +4385,8 @@
     const endpointHost = String(fd.get("endpointHost") || "").trim();
     const endpointPortRaw = String(fd.get("endpointPort") || "").trim();
     const endpointPort = endpointPortRaw === "" ? null : Number(endpointPortRaw);
+    const monthlyQuotaGBRaw = String(fd.get("monthlyQuotaGB") || "").trim();
+    const monthlyQuotaGB = monthlyQuotaGBRaw === "" ? 1000 : Number(monthlyQuotaGBRaw);
     const latencyRaw = String(fd.get("latencyMs") || "").trim();
     const latencyMs = latencyRaw === "" ? null : Number(latencyRaw);
     const sortOrder = Number(fd.get("sortOrder") || 10);
@@ -2481,6 +4401,11 @@
       nodeFormError.textContent = "请填写节点名称。";
       return;
     }
+    if (!Number.isFinite(monthlyQuotaGB) || monthlyQuotaGB < MIN_NODE_MONTHLY_QUOTA_GB || monthlyQuotaGB > MAX_NODE_MONTHLY_QUOTA_GB) {
+      nodeFormError.textContent = `月流量上限需在 ${MIN_NODE_MONTHLY_QUOTA_GB} 至 ${MAX_NODE_MONTHLY_QUOTA_GB} GB（100 TB）之间。`;
+      return;
+    }
+    const monthlyQuotaBytes = Math.round(monthlyQuotaGB * 1_000_000_000);
     if ((relayHost && !relayUser) || (!relayHost && relayUser)) {
       nodeFormError.textContent = "SSH 中继需同时填写主机与用户名。";
       return;
@@ -2504,6 +4429,7 @@
           exitIP,
           endpointHost: endpointHost || null,
           endpointPort,
+          monthlyQuotaBytes,
           sortOrder
         };
         if (latencyMs !== null && !Number.isNaN(latencyMs)) payload.latencyMs = latencyMs;
@@ -2516,11 +4442,28 @@
         if (state.mode === "demo") {
           const target = state.nodes.find((n) => n.id === editingId);
           if (target) {
-            Object.assign(target, { name, regionCode, serverLabel, status, exitIP, endpointHost, endpointPort, latencyMs, sortOrder, relay: relayObj });
+            const quotaChanged = Number(target.monthlyQuotaBytes || DEFAULT_NODE_MONTHLY_QUOTA_BYTES) !== monthlyQuotaBytes;
+            const prevTraffic = getNodeTrafficSummary(target);
+            Object.assign(target, {
+              name,
+              regionCode,
+              serverLabel,
+              status,
+              exitIP,
+              endpointHost,
+              endpointPort,
+              monthlyQuotaBytes,
+              monthlyTraffic: buildNodeTrafficSummary(prevTraffic.rxBytes, prevTraffic.txBytes, monthlyQuotaBytes, prevTraffic.periodMonth),
+              latencyMs,
+              sortOrder,
+              relay: relayObj
+            });
             if (wireGuardConfig) { target.hasWireGuard = true; target.wireGuardConfig = wireGuardConfig; }
             if (extraProxiesYAML) { target.hasExtraProxies = true; target.extraProxiesYAML = extraProxiesYAML; }
+            state.stats = computeDemoStats();
             affectedCount = bumpLocalSyncForNode(editingId);
-            pushDemoAudit("admin.node_updated", "node", target.id, { name, status, changedFields: ["config"], affectedUsers: affectedCount });
+            const changedFields = quotaChanged ? ["config", "monthlyQuotaBytes"] : ["config"];
+            pushDemoAudit("admin.node_updated", "node", target.id, { name, status, monthlyQuotaBytes, changedFields, affectedUsers: affectedCount });
           }
         } else {
           const res = await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(editingId)}`, {
@@ -2529,7 +4472,16 @@
           });
           if (res?.node) {
             const idx = state.nodes.findIndex((n) => n.id === editingId);
-            if (idx >= 0) state.nodes[idx] = res.node;
+            if (idx >= 0) {
+              const prev = state.nodes[idx];
+              const nextTraffic = res.node.monthlyTraffic || buildNodeTrafficSummary(
+                prev.monthlyTraffic?.rxBytes || 0,
+                prev.monthlyTraffic?.txBytes || 0,
+                res.node.monthlyQuotaBytes || monthlyQuotaBytes,
+                prev.monthlyTraffic?.periodMonth
+              );
+              state.nodes[idx] = { ...res.node, monthlyTraffic: nextTraffic };
+            }
           }
           const localAffected = bumpLocalSyncForNode(editingId);
           affectedCount = typeof res?.affectedUsers === "number" ? res.affectedUsers : localAffected;
@@ -2550,6 +4502,7 @@
           exitIP,
           endpointHost: endpointHost || undefined,
           endpointPort,
+          monthlyQuotaBytes,
           status,
           latencyMs,
           wireGuardConfig,
@@ -2577,9 +4530,12 @@
             wireGuardConfig,
             extraProxiesYAML,
             sortOrder,
-            assignedCount: 0
+            assignedCount: 0,
+            monthlyQuotaBytes,
+            monthlyTraffic: buildNodeTrafficSummary(0, 0, monthlyQuotaBytes, currentPeriodMonth())
           });
-          pushDemoAudit("admin.node_created", "node", newId, { name, regionCode, status });
+          state.stats = computeDemoStats();
+          pushDemoAudit("admin.node_created", "node", newId, { name, regionCode, status, monthlyQuotaBytes });
         } else {
           const res = await apiRequest("/api/v1/admin/nodes", {
             method: "POST",
@@ -2593,6 +4549,545 @@
       }
     } catch (err) {
       nodeFormError.textContent = err.message || "保存节点失败";
+    } finally {
+      setButtonLoading(submitBtn, false);
+    }
+  });
+
+  // ================================================================
+  // Dialog 3.5: Create / Edit Subscription (Upload / Paste / Remote URL)
+  // ================================================================
+  const subDialog = document.getElementById("subscription-dialog");
+  const subForm = document.getElementById("subscription-form");
+  const subFormError = document.getElementById("subscription-form-error");
+  const subEditingIdInput = document.getElementById("sub-editing-id");
+  const subSourceTypeInput = document.getElementById("sub-source-type");
+  const subNameInput = document.getElementById("sub-name");
+  const subStatusField = document.getElementById("sub-status-field");
+  const subStatusSelect = document.getElementById("sub-status");
+  const subUrlField = document.getElementById("sub-url-field");
+  const subSourceUrlInput = document.getElementById("sub-source-url");
+  const subYamlField = document.getElementById("sub-yaml-field");
+  const subYamlLabel = document.getElementById("sub-yaml-label");
+  const subYamlMeta = document.getElementById("sub-yaml-meta");
+  const subRawYamlInput = document.getElementById("sub-raw-yaml");
+  const subYamlFileInput = document.getElementById("sub-yaml-file");
+  const subImportFileBtn = document.getElementById("btn-import-sub-file");
+  const subIsDefaultInput = document.getElementById("sub-is-default");
+  const subUserPicks = document.getElementById("sub-user-picks");
+
+  let subDialogInitialRawYaml = "";
+  let subDialogRawYamlLoaded = false;
+  let subDialogRawYamlDirty = false;
+
+  function stripInlineYamlComment(raw) {
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\" && inDouble) {
+        escaped = true;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        if (inSingle && raw[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        inSingle = !inSingle;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (!inSingle && !inDouble && ch === "#") {
+        if (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t") {
+          return raw.slice(0, i);
+        }
+      }
+    }
+    return raw;
+  }
+
+  function countFlowArrayItems(rawInner) {
+    const inner = rawInner.trim();
+    if (!inner) return 0;
+    let count = 0;
+    let hasToken = false;
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (escaped) {
+        escaped = false;
+        hasToken = true;
+        continue;
+      }
+      if (ch === "\\" && inDouble) {
+        escaped = true;
+        hasToken = true;
+        continue;
+      }
+      if (ch === "'" && !inDouble) {
+        if (inSingle && inner[i + 1] === "'") {
+          i += 1;
+          hasToken = true;
+          continue;
+        }
+        inSingle = !inSingle;
+        hasToken = true;
+        continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        hasToken = true;
+        continue;
+      }
+      if (inSingle || inDouble) {
+        hasToken = true;
+        continue;
+      }
+      if (ch === "{" || ch === "[") {
+        depth += 1;
+        hasToken = true;
+      } else if (ch === "}" || ch === "]") {
+        depth = Math.max(0, depth - 1);
+        hasToken = true;
+      } else if (ch === "," && depth === 0) {
+        if (hasToken) {
+          count += 1;
+          hasToken = false;
+        }
+      } else if (!/\s/.test(ch)) {
+        hasToken = true;
+      }
+    }
+    if (hasToken) count += 1;
+    return count;
+  }
+
+  function estimateClashYamlCounts(raw) {
+    const text = String(raw || "").replace(/^\uFEFF/, "");
+    const bytes = new TextEncoder().encode(text).byteLength;
+    let section = null;
+    let itemIndent = null;
+    let proxyCount = 0;
+    let groupCount = 0;
+    let ruleCount = 0;
+    for (const rawLine of text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed === "---" || trimmed === "...") {
+        section = null;
+        itemIndent = null;
+        continue;
+      }
+      let indent = 0;
+      while (indent < rawLine.length && (rawLine[indent] === " " || rawLine[indent] === "\t")) {
+        indent += rawLine[indent] === "\t" ? 2 : 1;
+      }
+      const isSeq =
+        trimmed === "-" ||
+        trimmed.startsWith("- ") ||
+        trimmed.startsWith("-\t") ||
+        /^-\s*[\{\["']/.test(trimmed);
+      if (indent === 0 && !isSeq) {
+        const idx = rawLine.indexOf(":");
+        if (idx > 0) {
+          const k = rawLine.slice(0, idx).trim().replace(/^["']|["']$/g, "").toLowerCase();
+          const rest = stripInlineYamlComment(rawLine.slice(idx + 1)).trim();
+          itemIndent = null;
+          if (k === "proxies") {
+            section = "proxies";
+            if (rest.startsWith("[") && rest.endsWith("]")) {
+              proxyCount += countFlowArrayItems(rest.slice(1, -1));
+              section = null;
+            }
+          } else if (k === "proxy-groups") {
+            section = "proxy-groups";
+            if (rest.startsWith("[") && rest.endsWith("]")) {
+              groupCount += countFlowArrayItems(rest.slice(1, -1));
+              section = null;
+            }
+          } else if (k === "rules") {
+            section = "rules";
+            if (rest.startsWith("[") && rest.endsWith("]")) {
+              ruleCount += countFlowArrayItems(rest.slice(1, -1));
+              section = null;
+            }
+          } else {
+            section = null;
+          }
+          continue;
+        }
+      }
+      if (section && isSeq) {
+        if (itemIndent === null || indent < itemIndent) itemIndent = indent;
+        if (indent === itemIndent) {
+          if (section === "proxies") proxyCount += 1;
+          else if (section === "proxy-groups") groupCount += 1;
+          else if (section === "rules") ruleCount += 1;
+        }
+      }
+    }
+    return { bytes, proxyCount, groupCount, ruleCount };
+  }
+
+  function updateSubYamlMeta() {
+    if (!subYamlMeta || !subRawYamlInput) return;
+    const text = subRawYamlInput.value;
+    if (!text.trim()) {
+      subYamlMeta.textContent = "";
+      return;
+    }
+    const info = estimateClashYamlCounts(text);
+    const sizeText = formatBytes(info.bytes);
+    subYamlMeta.textContent = info.bytes > MAX_SUBSCRIPTION_YAML_BYTES
+      ? `${sizeText}（超出 4 MB 上限）`
+      : `${sizeText} · ${info.proxyCount} 节点 · ${info.groupCount} 组 · ${info.ruleCount} 规则`;
+  }
+
+  function applySubSourceMode(mode, isEdit) {
+    const safeMode = (mode === "paste" || mode === "url") ? mode : "upload";
+    if (subSourceTypeInput) subSourceTypeInput.value = safeMode;
+    document.querySelectorAll("[data-sub-source]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.subSource === safeMode));
+    });
+    if (subUrlField) subUrlField.hidden = safeMode !== "url";
+    if (subYamlField) subYamlField.hidden = safeMode === "url" && !isEdit;
+    if (subImportFileBtn) subImportFileBtn.hidden = safeMode !== "upload";
+    if (subYamlLabel) {
+      subYamlLabel.textContent = safeMode === "url"
+        ? "当前缓存 YAML（可只读查看或手动覆盖）"
+        : "Clash YAML 内容";
+    }
+  }
+
+  document.querySelectorAll("[data-sub-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const isEdit = Boolean(subEditingIdInput?.value.trim());
+      applySubSourceMode(btn.dataset.subSource, isEdit);
+    });
+  });
+
+  subRawYamlInput?.addEventListener("input", () => {
+    subDialogRawYamlDirty = true;
+    updateSubYamlMeta();
+  });
+
+  subImportFileBtn?.addEventListener("click", () => {
+    if (!subYamlFileInput) return;
+    subYamlFileInput.value = "";
+    subYamlFileInput.click();
+  });
+
+  subYamlFileInput?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_SUBSCRIPTION_YAML_BYTES) {
+      subFormError.textContent = "YAML 文件超过 4 MB 上限，请精简后重试。";
+      return;
+    }
+    try {
+      const content = (await file.text()).replace(/^\uFEFF/, "");
+      if (!content.trim()) {
+        subFormError.textContent = "所选文件内容为空。";
+        return;
+      }
+      subFormError.textContent = "";
+      subRawYamlInput.value = content;
+      subDialogRawYamlDirty = true;
+      if (subNameInput && !subNameInput.value.trim()) {
+        subNameInput.value = file.name.replace(/\.(ya?ml|txt)$/i, "");
+      }
+      updateSubYamlMeta();
+      notify(`已载入 ${file.name}`);
+    } catch (_) {
+      subFormError.textContent = "读取 YAML 文件失败。";
+    }
+  });
+
+  document.getElementById("btn-sub-pick-all")?.addEventListener("click", () => {
+    subUserPicks?.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = true; });
+  });
+
+  document.getElementById("btn-sub-pick-none")?.addEventListener("click", () => {
+    subUserPicks?.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
+  });
+
+  async function openSubscriptionDialog(existingSub) {
+    if (!subDialog || !subForm) return;
+    const isEdit = Boolean(existingSub);
+    subForm.reset();
+    subFormError.textContent = "";
+
+    document.getElementById("subscription-dialog-title").textContent = isEdit
+      ? `编辑订阅 · ${existingSub.name}`
+      : "新增订阅";
+    document.getElementById("subscription-submit-btn").textContent = isEdit ? "保存" : "导入并保存";
+    subEditingIdInput.value = isEdit ? existingSub.id : "";
+    subNameInput.value = isEdit ? existingSub.name : "";
+    subStatusField.hidden = !isEdit;
+    subStatusSelect.value = isEdit ? (existingSub.status || "active") : "active";
+    subSourceUrlInput.value = isEdit ? (existingSub.sourceUrl || "") : "";
+    subRawYamlInput.value = isEdit ? (existingSub.rawYaml || "") : "";
+    subIsDefaultInput.checked = isEdit ? Boolean(existingSub.isDefault) : false;
+
+    subDialogInitialRawYaml = isEdit ? (existingSub.rawYaml || "") : "";
+    subDialogRawYamlLoaded = !isEdit || state.mode !== "live" || Boolean(existingSub.rawYaml);
+    subDialogRawYamlDirty = false;
+
+    applySubSourceMode(isEdit ? (existingSub.sourceType || "upload") : "upload", isEdit);
+    updateSubYamlMeta();
+
+    const selectedUsers = new Set(isEdit ? (existingSub.assignedUserIds || []) : []);
+    subUserPicks.innerHTML = state.accounts.length
+      ? state.accounts.map((acc) => `
+          <label class="node-pick">
+            <input type="checkbox" name="assignedUserIds" value="${escapeHtml(acc.id)}" ${selectedUsers.has(acc.id) ? "checked" : ""} />
+            ${renderUserAvatar(acc.avatarId, acc.username, { size: "sm" })}
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(acc.username)}</span>
+            <span style="margin-left:auto;font-size:var(--type-caption);color:var(--lg-subtle);flex-shrink:0;">${escapeHtml(acc.role || "成员")}</span>
+          </label>
+        `).join("")
+      : '<div style="font-size:var(--type-meta);color:var(--lg-subtle);padding:6px 2px;">暂无用户，可先创建订阅后再分配。</div>';
+
+    subDialog.showModal();
+
+    if (isEdit && state.mode === "live") {
+      subRawYamlInput.classList.add("is-loading");
+      subRawYamlInput.placeholder = "正在加载已保存的 Clash YAML…";
+      try {
+        const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(existingSub.id)}`);
+        if (subEditingIdInput.value === existingSub.id && res?.subscription) {
+          const loadedYaml = res.subscription.rawYaml || "";
+          subDialogInitialRawYaml = loadedYaml;
+          subDialogRawYamlLoaded = true;
+          if (!subDialogRawYamlDirty) {
+            subRawYamlInput.value = loadedYaml;
+            updateSubYamlMeta();
+          }
+          if (res.subscription.sourceUrl && (!subSourceUrlInput.value.trim() || subSourceUrlInput.value === (existingSub.sourceUrl || ""))) {
+            subSourceUrlInput.value = res.subscription.sourceUrl;
+          }
+        }
+      } catch (_) {
+        // Keep editable even if detail fetch fails
+      } finally {
+        subRawYamlInput.classList.remove("is-loading");
+        subRawYamlInput.placeholder = "proxies:\n  - name: Tokyo\n    ...";
+      }
+    }
+  }
+
+  document.getElementById("btn-add-subscription")?.addEventListener("click", () => openSubscriptionDialog(null));
+
+  subForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    subFormError.textContent = "";
+    const fd = new FormData(subForm);
+    const editingId = String(fd.get("editingSubId") || "").trim();
+    const name = String(fd.get("name") || "").trim();
+    const sourceType = String(fd.get("sourceType") || "upload").trim();
+    const sourceUrl = String(fd.get("sourceUrl") || "").trim();
+    const rawYaml = String(fd.get("rawYaml") || "");
+    const status = String(fd.get("status") || "active").trim();
+    const isDefault = subIsDefaultInput.checked;
+    const assignedUserIds = fd.getAll("assignedUserIds").map(String);
+
+    if (!name) {
+      subFormError.textContent = "请填写订阅名称。";
+      return;
+    }
+    if (sourceType === "url") {
+      if (!/^https?:\/\/\S+$/i.test(sourceUrl)) {
+        subFormError.textContent = "请填写有效的 http:// 或 https:// 远程订阅地址。";
+        return;
+      }
+    } else if (!editingId && !rawYaml.trim()) {
+      subFormError.textContent = "请上传或粘贴 Clash YAML 订阅内容。";
+      return;
+    }
+
+    const rawYamlModified = editingId
+      ? Boolean(
+          rawYaml.trim() &&
+          subDialogRawYamlDirty &&
+          (!subDialogRawYamlLoaded || rawYaml !== subDialogInitialRawYaml)
+        )
+      : sourceType !== "url" && Boolean(rawYaml.trim());
+
+    if (rawYamlModified) {
+      const bytes = new TextEncoder().encode(rawYaml).byteLength;
+      if (bytes > MAX_SUBSCRIPTION_YAML_BYTES) {
+        subFormError.textContent = "Clash YAML 内容超过 4 MB 上限。";
+        return;
+      }
+    }
+
+    const existingTarget = editingId ? state.subscriptions.find((s) => s.id === editingId) : null;
+    const willFetchRemote = sourceType === "url" && (
+      !editingId ||
+      (!rawYamlModified && (
+        !existingTarget ||
+        existingTarget.sourceType !== "url" ||
+        (existingTarget.sourceUrl || "") !== sourceUrl
+      ))
+    );
+
+    const submitBtn = document.getElementById("subscription-submit-btn");
+    setButtonLoading(
+      submitBtn,
+      true,
+      willFetchRemote ? "拉取保存中…" : editingId ? "保存中…" : "导入中…"
+    );
+
+    try {
+      if (editingId) {
+        const payload = {
+          name,
+          status,
+          isDefault,
+          sourceType,
+          assignedUserIds
+        };
+        if (sourceType === "url") {
+          payload.sourceUrl = sourceUrl;
+        }
+        if (rawYamlModified) {
+          payload.rawYaml = rawYaml;
+        }
+
+        let affectedUsers = 0;
+        if (state.mode === "demo") {
+          const target = state.subscriptions.find((s) => s.id === editingId);
+          if (target) {
+            const wasUrl = target.sourceType === "url";
+            const counts = rawYamlModified ? estimateClashYamlCounts(rawYaml) : null;
+            Object.assign(target, {
+              name,
+              status,
+              isDefault,
+              sourceType,
+              sourceUrl: sourceType === "url" ? sourceUrl : null,
+              assignedUserIds,
+              assignedCount: assignedUserIds.length,
+              updatedAt: new Date().toISOString()
+            });
+            if (wasUrl && sourceType !== "url") {
+              target.uploadBytes = 0;
+              target.downloadBytes = 0;
+              target.totalBytes = 0;
+              target.expireAt = null;
+              target.lastFetchedAt = null;
+            }
+            if (counts) {
+              target.rawYaml = rawYaml;
+              target.proxyCount = counts.proxyCount;
+              target.groupCount = counts.groupCount;
+              target.ruleCount = counts.ruleCount;
+            }
+            syncLocalAccountBindingsFromSub(target);
+            affectedUsers = assignedUserIds.length;
+            pushDemoAudit("admin.subscription_updated", "subscription", target.id, {
+              name,
+              status,
+              changedFields: ["name", "assignedUserIds"],
+              affectedUsers
+            });
+          }
+        } else {
+          const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(editingId)}`, {
+            method: "PATCH",
+            body: payload
+          });
+          if (res?.subscription) {
+            const idx = state.subscriptions.findIndex((s) => s.id === editingId);
+            if (idx >= 0) state.subscriptions[idx] = res.subscription;
+            syncLocalAccountBindingsFromSub(res.subscription);
+          }
+          affectedUsers = Number(res?.affectedUsers || 0);
+        }
+        closeDialogSmooth(subDialog);
+        renderAll();
+        notify(
+          affectedUsers > 0
+            ? `已保存订阅「${name}」，${affectedUsers} 位用户将自动同步`
+            : `已保存订阅「${name}」`
+        );
+      } else {
+        const payload = {
+          name,
+          sourceType,
+          isDefault,
+          assignedUserIds
+        };
+        if (sourceType === "url") {
+          payload.sourceUrl = sourceUrl;
+        } else {
+          payload.rawYaml = rawYaml;
+        }
+
+        if (state.mode === "demo") {
+          const nowIso = new Date().toISOString();
+          const demoYaml = rawYaml.trim() || "proxies:\n  - name: Remote-01\n    type: vless\n    server: 198.51.100.22\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies: [Remote-01]\nrules:\n  - MATCH,Proxies\n";
+          const counts = estimateClashYamlCounts(demoYaml);
+          const created = {
+            id: `sub_demo_${Date.now().toString(36)}`,
+            name,
+            sourceType,
+            sourceUrl: sourceType === "url" ? sourceUrl : null,
+            rawYaml: demoYaml,
+            proxyCount: counts.proxyCount,
+            groupCount: counts.groupCount,
+            ruleCount: counts.ruleCount,
+            uploadBytes: 0,
+            downloadBytes: 0,
+            totalBytes: 0,
+            expireAt: null,
+            status: "active",
+            isDefault,
+            lastFetchedAt: sourceType === "url" ? nowIso : null,
+            contentHash: "demo-" + Date.now().toString(16),
+            assignedUserIds,
+            assignedCount: assignedUserIds.length,
+            createdAt: nowIso,
+            updatedAt: nowIso
+          };
+          demoStore.subscriptions = demoStore.subscriptions || [];
+          demoStore.subscriptions.unshift(created);
+          state.subscriptions = demoStore.subscriptions;
+          syncLocalAccountBindingsFromSub(created);
+          pushDemoAudit("admin.subscription_created", "subscription", created.id, {
+            name,
+            sourceType,
+            proxyCount: counts.proxyCount,
+            assignedCount: assignedUserIds.length
+          });
+        } else {
+          const res = await apiRequest("/api/v1/admin/subscriptions", {
+            method: "POST",
+            body: payload
+          });
+          if (res?.subscription) {
+            state.subscriptions.unshift(res.subscription);
+            syncLocalAccountBindingsFromSub(res.subscription);
+          }
+        }
+        closeDialogSmooth(subDialog);
+        renderAll();
+        notify(`已新增订阅「${name}」`);
+      }
+    } catch (err) {
+      subFormError.textContent = err.message || "保存订阅失败";
     } finally {
       setButtonLoading(submitBtn, false);
     }
@@ -2895,6 +5390,7 @@
   }
 
   document.getElementById("btn-open-deploy").addEventListener("click", () => openDeployDialog(null, false));
+  document.getElementById("btn-probe-all-nodes")?.addEventListener("click", () => probeAllVisibleNodes());
   [deployNameEl, deployRegionEl, deployLabelEl, deployNodeIdEl, deployPortEl, deploySubnetEl, deployHostEl].forEach((el) => {
     el.addEventListener("input", () => {
       deployEnrollBadge.hidden = true;
@@ -2985,6 +5481,7 @@
       for (const acc of demoStore.accounts) {
         acc.nodeIds = acc.nodeIds.filter((nid) => nid !== node.id);
       }
+      state.stats = computeDemoStats();
       pushDemoAudit("admin.node_deleted", "node", node.id, { name: node.name });
     } else {
       await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" });
@@ -3122,6 +5619,7 @@
       if (modal === "add") openAccountDialog(null);
       if (modal === "admin") openAdminDialog(null);
       if (modal === "node") openNodeDialog(null);
+      if (modal === "subscription") openSubscriptionDialog(null);
       if (modal === "drawer") openDrawer();
       return true;
     }

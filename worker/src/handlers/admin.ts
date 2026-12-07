@@ -13,16 +13,28 @@ import {
   CACHE_NS_NODE_PROBE,
   CACHE_TTL_BOOTSTRAP_SEC,
   CACHE_TTL_NODE_PROBE_SEC,
+  DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
   DEVICE_SELECT_COLS,
+  MAX_NODE_MONTHLY_QUOTA_BYTES,
+  MIN_NODE_MONTHLY_QUOTA_BYTES,
   NODE_SELECT_COLS,
+  SUBSCRIPTION_META_COLS,
   USER_SELECT_COLS,
   adminToCurrentUser,
   adminToView,
   auditRowToView,
   buildAdminAccountView,
+  currentPeriodMonth,
   deviceToView,
+  getNodeMonthlyTraffic,
+  getNodesMonthlyTrafficMap,
   isUniqueViolation,
+  isValidAvatarId,
+  listPeriodTrafficRows,
   listUserNodeBindings,
+  listUserSubscriptionIds,
+  makeNodeTrafficSummary,
+  makeTrafficTotals,
   nodeProbeCacheKey,
   nodeToAdminView,
   pgCacheDeleteKey,
@@ -30,7 +42,10 @@ import {
   pgCacheInvalidateNamespaces,
   pgCachePurgeExpired,
   pgCacheSet,
+  resolveNodeQuotaBytes,
+  subscriptionToAdminView,
   verifyNodesExist,
+  verifySubscriptionsExist,
   writeAuditLog,
 } from "../db.js";
 import {
@@ -44,11 +59,13 @@ import {
   runDeferred,
   scheduleBackground,
 } from "../http.js";
+import { probeNodeLatency } from "../node-probe.js";
 import type {
   AdminAccountView,
   AdminNodeView,
   AdminRow,
   AdminSessionView,
+  AdminSubscriptionView,
   AdminView,
   AuditLogRow,
   CacheNamespaceStat,
@@ -58,6 +75,8 @@ import type {
   NodeProbeCachePayload,
   NodeRow,
   RelayConfig,
+  SubscriptionRow,
+  UserNodeTrafficBreakdown,
   UserRow,
   WorkerEnv,
 } from "../types.js";
@@ -92,16 +111,35 @@ import {
 interface CachedBootstrapPayload {
   admins: AdminView[];
   nodes: AdminNodeView[];
+  subscriptions: AdminSubscriptionView[];
   accounts: AdminAccountView[];
   stats: {
     totalAccounts: number;
     totalAdmins: number;
     totalNodes: number;
+    totalSubscriptions: number;
     onlineNodes: number;
     maintenanceNodes: number;
     offlineNodes: number;
     totalDevices: number;
+    periodMonth: string;
+    totalMonthlyTrafficBytes: number;
+    totalMonthlyQuotaBytes: number;
+    quotaWarningNodes: number;
+    quotaExceededNodes: number;
   };
+}
+
+function parseMonthlyQuotaInput(raw: unknown): number | null {
+  if (
+    typeof raw !== "number" ||
+    !Number.isSafeInteger(raw) ||
+    raw < MIN_NODE_MONTHLY_QUOTA_BYTES ||
+    raw > MAX_NODE_MONTHLY_QUOTA_BYTES
+  ) {
+    return null;
+  }
+  return raw;
 }
 
 function parseRelayInput(raw: unknown): RelayConfig | null | "invalid" {
@@ -283,6 +321,7 @@ export async function handleAdminBootstrap(
   }
 
   const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
   const bypassCache =
     c.req.query("refresh") === "1" || c.req.query("nocache") === "1";
 
@@ -295,8 +334,10 @@ export async function handleAdminBootstrap(
       cached.hit &&
       cached.value &&
       Array.isArray(cached.value.nodes) &&
+      Array.isArray(cached.value.subscriptions) &&
       Array.isArray(cached.value.admins) &&
-      Array.isArray(cached.value.accounts)
+      Array.isArray(cached.value.accounts) &&
+      cached.value.stats?.periodMonth === periodMonth
     ) {
       c.header("X-YG-Cache", "HIT");
       return jsonOk(
@@ -306,6 +347,7 @@ export async function handleAdminBootstrap(
           currentUser: adminToCurrentUser(auth.admin),
           admins: cached.value.admins,
           nodes: cached.value.nodes,
+          subscriptions: cached.value.subscriptions,
           accounts: cached.value.accounts,
           stats: cached.value.stats,
         },
@@ -315,44 +357,104 @@ export async function handleAdminBootstrap(
   }
 
   try {
-    const [nodeRes, adminRes, userRes, bindRes, devRes] = await Promise.all([
-      db.query<NodeRow & { assigned_count: number | string }>(
-        `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
-                n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
-                n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.created_at, n.updated_at,
-                COALESCE(cnt.assigned_count, 0) AS assigned_count
-         FROM nodes n
-         LEFT JOIN (
-           SELECT node_id, COUNT(*)::INT AS assigned_count
-           FROM user_nodes
-           GROUP BY node_id
-         ) cnt ON cnt.node_id = n.id
-         ORDER BY n.sort_order ASC, n.name ASC`
-      ),
-      db.query<AdminRow>(
-        `SELECT ${ADMIN_SELECT_COLS} FROM admins ORDER BY created_at ASC`
-      ),
-      db.query<UserRow>(
-        `SELECT ${USER_SELECT_COLS} FROM users ORDER BY created_at ASC`
-      ),
-      db.query<{ user_id: string; node_id: string; is_default: boolean }>(
-        `SELECT un.user_id, un.node_id, un.is_default
-         FROM user_nodes un
-         JOIN nodes n ON n.id = un.node_id
-         ORDER BY un.is_default DESC, n.sort_order ASC, n.name ASC`
-      ),
-      db.query<DeviceRow>(
-        `SELECT ${DEVICE_SELECT_COLS}
-         FROM devices
-         WHERE revoked_at IS NULL
-         ORDER BY last_seen_at DESC, created_at DESC`
-      ),
-    ]);
+    const [
+      nodeRes,
+      adminRes,
+      userRes,
+      bindRes,
+      devRes,
+      trafficRows,
+      subRes,
+      subBindRes,
+    ] = await Promise.all([
+        db.query<NodeRow & { assigned_count: number | string }>(
+          `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
+                  n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+                  n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
+                  n.created_at, n.updated_at,
+                  COALESCE(cnt.assigned_count, 0) AS assigned_count
+           FROM nodes n
+           LEFT JOIN (
+             SELECT node_id, COUNT(*)::INT AS assigned_count
+             FROM user_nodes
+             GROUP BY node_id
+           ) cnt ON cnt.node_id = n.id
+           ORDER BY n.sort_order ASC, n.name ASC`
+        ),
+        db.query<AdminRow>(
+          `SELECT ${ADMIN_SELECT_COLS} FROM admins ORDER BY created_at ASC`
+        ),
+        db.query<UserRow>(
+          `SELECT ${USER_SELECT_COLS} FROM users ORDER BY created_at ASC`
+        ),
+        db.query<{ user_id: string; node_id: string; is_default: boolean }>(
+          `SELECT un.user_id, un.node_id, un.is_default
+           FROM user_nodes un
+           JOIN nodes n ON n.id = un.node_id
+           ORDER BY un.is_default DESC, n.sort_order ASC, n.name ASC`
+        ),
+        db.query<DeviceRow>(
+          `SELECT ${DEVICE_SELECT_COLS}
+           FROM devices
+           WHERE revoked_at IS NULL
+           ORDER BY last_seen_at DESC, created_at DESC`
+        ),
+        listPeriodTrafficRows(db, periodMonth),
+        db.query<Omit<SubscriptionRow, "raw_yaml">>(
+          `SELECT ${SUBSCRIPTION_META_COLS} FROM subscriptions ORDER BY created_at DESC, name ASC`
+        ),
+        db.query<{ user_id: string; subscription_id: string }>(
+          `SELECT user_id, subscription_id FROM user_subscriptions ORDER BY assigned_at ASC`
+        ),
+      ]);
+
+    const nodeTrafficTotals = new Map<string, { rx: number; tx: number }>();
+    const userTrafficTotals = new Map<string, { rx: number; tx: number }>();
+    const userNodeTrafficTotals = new Map<
+      string,
+      Map<string, { rx: number; tx: number }>
+    >();
+    const deviceTrafficTotals = new Map<string, { rx: number; tx: number }>();
+    let totalMonthlyTrafficBytes = 0;
+
+    for (const tr of trafficRows) {
+      const rx = Math.max(0, Math.floor(Number(tr.rx_bytes ?? 0)));
+      const tx = Math.max(0, Math.floor(Number(tr.tx_bytes ?? 0)));
+      totalMonthlyTrafficBytes += rx + tx;
+
+      const nt = nodeTrafficTotals.get(tr.node_id) ?? { rx: 0, tx: 0 };
+      nt.rx += rx;
+      nt.tx += tx;
+      nodeTrafficTotals.set(tr.node_id, nt);
+
+      const ut = userTrafficTotals.get(tr.user_id) ?? { rx: 0, tx: 0 };
+      ut.rx += rx;
+      ut.tx += tx;
+      userTrafficTotals.set(tr.user_id, ut);
+
+      let perNode = userNodeTrafficTotals.get(tr.user_id);
+      if (!perNode) {
+        perNode = new Map<string, { rx: number; tx: number }>();
+        userNodeTrafficTotals.set(tr.user_id, perNode);
+      }
+      const unt = perNode.get(tr.node_id) ?? { rx: 0, tx: 0 };
+      unt.rx += rx;
+      unt.tx += tx;
+      perNode.set(tr.node_id, unt);
+
+      const dt = deviceTrafficTotals.get(tr.device_id) ?? { rx: 0, tx: 0 };
+      dt.rx += rx;
+      dt.tx += tx;
+      deviceTrafficTotals.set(tr.device_id, dt);
+    }
 
     const nodes: AdminNodeView[] = [];
     let onlineNodes = 0;
     let maintenanceNodes = 0;
     let offlineNodes = 0;
+    let totalMonthlyQuotaBytes = 0;
+    let quotaWarningNodes = 0;
+    let quotaExceededNodes = 0;
     for (const row of nodeRes.rows) {
       if (row.status === "online") {
         onlineNodes += 1;
@@ -361,7 +463,23 @@ export async function handleAdminBootstrap(
       } else if (row.status === "offline") {
         offlineNodes += 1;
       }
-      nodes.push(nodeToAdminView(row, Number(row.assigned_count ?? 0)));
+      const quota = resolveNodeQuotaBytes(row.monthly_quota_bytes);
+      totalMonthlyQuotaBytes += quota;
+      const nt = nodeTrafficTotals.get(row.id);
+      const summary = makeNodeTrafficSummary(
+        periodMonth,
+        nt?.rx ?? 0,
+        nt?.tx ?? 0,
+        quota
+      );
+      if (summary.warningLevel === "exceeded") {
+        quotaExceededNodes += 1;
+      } else if (summary.warningLevel === "warning") {
+        quotaWarningNodes += 1;
+      }
+      nodes.push(
+        nodeToAdminView(row, Number(row.assigned_count ?? 0), summary, periodMonth)
+      );
     }
 
     const admins: AdminView[] = adminRes.rows.map(adminToView);
@@ -381,43 +499,98 @@ export async function handleAdminBootstrap(
     let totalDevices = 0;
     for (const d of devRes.rows) {
       totalDevices += 1;
+      const dt = deviceTrafficTotals.get(d.id);
+      const devTraffic = makeTrafficTotals(
+        periodMonth,
+        dt?.rx ?? 0,
+        dt?.tx ?? 0
+      );
       const list = devicesByUser.get(d.user_id) ?? [];
-      list.push(deviceToView(d, ""));
+      list.push(deviceToView(d, "", devTraffic));
       devicesByUser.set(d.user_id, list);
     }
 
-    const accounts: AdminAccountView[] = userRes.rows.map((u) => ({
-      id: u.id,
-      username: u.username,
-      email: u.email,
-      role: u.role,
-      isAdmin: false,
-      accountType: "user",
-      status: u.status,
-      maxDevices: Number(u.max_devices),
-      expiresAt: formatRFC3339Nullable(u.expires_at),
-      syncVersion: Number(u.sync_version),
-      failedLoginAttempts: Number(u.failed_login_attempts),
-      lockedUntil: formatRFC3339Nullable(u.locked_until),
-      createdAt: formatRFC3339(u.created_at),
-      updatedAt: formatRFC3339(u.updated_at),
-      nodeIds: nodeBindings.get(u.id) ?? [],
-      defaultNodeId: defaultNodes.get(u.id) ?? null,
-      devices: devicesByUser.get(u.id) ?? [],
-    }));
+    const subUsersBySub = new Map<string, string[]>();
+    const subBindingsByUser = new Map<string, string[]>();
+    for (const sb of subBindRes.rows) {
+      const uList = subUsersBySub.get(sb.subscription_id) ?? [];
+      uList.push(sb.user_id);
+      subUsersBySub.set(sb.subscription_id, uList);
+
+      const sList = subBindingsByUser.get(sb.user_id) ?? [];
+      sList.push(sb.subscription_id);
+      subBindingsByUser.set(sb.user_id, sList);
+    }
+
+    const subscriptions: AdminSubscriptionView[] = subRes.rows.map((s) =>
+      subscriptionToAdminView(s, subUsersBySub.get(s.id) ?? [])
+    );
+
+    const accounts: AdminAccountView[] = userRes.rows.map((u) => {
+      const ut = userTrafficTotals.get(u.id);
+      const monthlyTraffic = makeTrafficTotals(
+        periodMonth,
+        ut?.rx ?? 0,
+        ut?.tx ?? 0
+      );
+      const perNode = userNodeTrafficTotals.get(u.id);
+      const nodeTraffic: UserNodeTrafficBreakdown[] = perNode
+        ? [...perNode.entries()]
+            .map(([nodeId, val]) => ({
+              nodeId,
+              rxBytes: val.rx,
+              txBytes: val.tx,
+              totalBytes: val.rx + val.tx,
+            }))
+            .sort(
+              (a, b) =>
+                b.totalBytes - a.totalBytes || a.nodeId.localeCompare(b.nodeId)
+            )
+        : [];
+      return {
+        id: u.id,
+        username: u.username,
+        email: u.email,
+        role: u.role,
+        isAdmin: false,
+        accountType: "user",
+        status: u.status,
+        maxDevices: Number(u.max_devices),
+        expiresAt: formatRFC3339Nullable(u.expires_at),
+        syncVersion: Number(u.sync_version),
+        failedLoginAttempts: Number(u.failed_login_attempts),
+        lockedUntil: formatRFC3339Nullable(u.locked_until),
+        avatarId: u.avatar_id ?? "",
+        monthlyTraffic,
+        nodeTraffic,
+        createdAt: formatRFC3339(u.created_at),
+        updatedAt: formatRFC3339(u.updated_at),
+        nodeIds: nodeBindings.get(u.id) ?? [],
+        defaultNodeId: defaultNodes.get(u.id) ?? null,
+        subscriptionIds: subBindingsByUser.get(u.id) ?? [],
+        devices: devicesByUser.get(u.id) ?? [],
+      };
+    });
 
     const payload: CachedBootstrapPayload = {
       admins,
       nodes,
+      subscriptions,
       accounts,
       stats: {
         totalAccounts: accounts.length,
         totalAdmins: admins.length,
         totalNodes: nodes.length,
+        totalSubscriptions: subscriptions.length,
         onlineNodes,
         maintenanceNodes,
         offlineNodes,
         totalDevices,
+        periodMonth,
+        totalMonthlyTrafficBytes,
+        totalMonthlyQuotaBytes,
+        quotaWarningNodes,
+        quotaExceededNodes,
       },
     };
 
@@ -952,16 +1125,42 @@ export async function handleAdminCreateAccount(
   const rawRole = (getStringField(req, "role") ?? "").trim();
   const role = rawRole || "成员";
 
+  let avatarId = "";
+  if (
+    Object.prototype.hasOwnProperty.call(req, "avatarId") &&
+    req["avatarId"] !== undefined
+  ) {
+    if (typeof req["avatarId"] !== "string") {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+      );
+    }
+    const trimmedAvatar = req["avatarId"].trim();
+    if (!isValidAvatarId(trimmedAvatar)) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+      );
+    }
+    avatarId = trimmedAvatar;
+  }
+
   const expParsed = parseOptionalTime(getStringField(req, "expiresAt") ?? null);
   if (!expParsed.ok) {
     return jsonError(c, 400, "bad_request", expParsed.error);
   }
   const expiresAt = expParsed.value;
 
+  const DEFAULT_USER_INITIAL_PASSWORD = "123456";
   let rawPassword = getStringField(req, "password") ?? "";
   let generatedPassword = "";
   if (rawPassword.trim() === "") {
-    generatedPassword = generateRandomPassword(14);
+    generatedPassword = DEFAULT_USER_INITIAL_PASSWORD;
     rawPassword = generatedPassword;
   } else if (rawPassword.length < 6) {
     return jsonError(c, 400, "bad_request", "密码长度至少需要 6 位");
@@ -975,6 +1174,9 @@ export async function handleAdminCreateAccount(
   }
 
   const nodeIds = dedupeStrings(getStringArrayField(req, "nodeIds"));
+  const reqSubIds = getStringArrayField(req, "subscriptionIds");
+  const explicitSubIds =
+    reqSubIds !== undefined ? dedupeStrings(reqSubIds) : undefined;
   let defaultNodeId = (getStringField(req, "defaultNodeId") ?? "").trim();
   if (defaultNodeId && !nodeIds.includes(defaultNodeId)) {
     return jsonError(
@@ -1010,11 +1212,23 @@ export async function handleAdminCreateAccount(
         }
       }
 
+      if (explicitSubIds !== undefined && explicitSubIds.length > 0) {
+        const missingSubErr = await verifySubscriptionsExist(tx, explicitSubIds);
+        if (missingSubErr) {
+          return {
+            kind: "error",
+            status: 400,
+            code: "bad_request",
+            message: missingSubErr,
+          };
+        }
+      }
+
       let created: UserRow;
       try {
         const insRes = await tx.query<UserRow>(
-          `INSERT INTO users (username, email, role, is_admin, status, password_hash, max_devices, expires_at)
-           VALUES ($1, $2, $3, $4, 'active', $5, $6, $7)
+          `INSERT INTO users (username, email, role, is_admin, status, password_hash, max_devices, expires_at, avatar_id)
+           VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8)
            RETURNING ${USER_SELECT_COLS}`,
           [
             username,
@@ -1024,6 +1238,7 @@ export async function handleAdminCreateAccount(
             pwHash,
             maxDevices,
             expiresAt ? expiresAt.toISOString() : null,
+            avatarId,
           ]
         );
         created = insRes.rows[0]!;
@@ -1047,6 +1262,25 @@ export async function handleAdminCreateAccount(
         );
       }
 
+      let assignedSubIds: string[];
+      if (explicitSubIds !== undefined) {
+        assignedSubIds = explicitSubIds;
+      } else {
+        const defaultSubsRes = await tx.query<{ id: string }>(
+          `SELECT id FROM subscriptions WHERE is_default = TRUE AND status = 'active' ORDER BY created_at ASC`
+        );
+        assignedSubIds = defaultSubsRes.rows.map((r) => r.id);
+      }
+
+      for (const sid of assignedSubIds) {
+        await tx.query(
+          `INSERT INTO user_subscriptions (user_id, subscription_id)
+           VALUES ($1, $2)
+           ON CONFLICT (user_id, subscription_id) DO NOTHING`,
+          [created.id, sid]
+        );
+      }
+
       await writeAuditLog(tx, {
         actorUserId: admin.id,
         actorType: "admin",
@@ -1057,12 +1291,14 @@ export async function handleAdminCreateAccount(
         detail: {
           username: created.username,
           email: created.email,
+          avatarId: created.avatar_id ?? "",
           maxDevices: Number(created.max_devices),
           nodeIds,
+          subscriptionIds: assignedSubIds,
         },
       });
 
-      const account = await buildAdminAccountView(tx, created);
+      const account = await buildAdminAccountView(tx, created, services.now());
       return { kind: "ok", account };
     });
   } catch {
@@ -1161,6 +1397,7 @@ export async function handleAdminUpdateAccount(
       let passwordHash = cur.password_hash;
       let failedAttempts = Number(cur.failed_login_attempts);
       let lockedUntil: Date | string | null = cur.locked_until;
+      let avatarId = cur.avatar_id ?? "";
       let bumpSync = false;
       const changedFields: string[] = [];
 
@@ -1204,6 +1441,33 @@ export async function handleAdminUpdateAccount(
         if (v && v !== role) {
           role = v;
           changedFields.push("role");
+        }
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(req, "avatarId") &&
+        req["avatarId"] !== undefined
+      ) {
+        if (typeof req["avatarId"] !== "string") {
+          return {
+            kind: "error",
+            status: 400,
+            code: "bad_request",
+            message: "无效的头像编号，仅支持内置头像 A01–A30 或留空",
+          };
+        }
+        const v = req["avatarId"].trim();
+        if (!isValidAvatarId(v)) {
+          return {
+            kind: "error",
+            status: 400,
+            code: "bad_request",
+            message: "无效的头像编号，仅支持内置头像 A01–A30 或留空",
+          };
+        }
+        if (v !== avatarId) {
+          avatarId = v;
+          changedFields.push("avatarId");
         }
       }
 
@@ -1354,6 +1618,49 @@ export async function handleAdminUpdateAccount(
         changedFields.push("defaultNodeId");
       }
 
+      const reqSubscriptionIds = getStringArrayField(req, "subscriptionIds");
+      if (reqSubscriptionIds !== undefined) {
+        const newSubIds = dedupeStrings(reqSubscriptionIds);
+        const prevSubIds = await listUserSubscriptionIds(tx, accountId);
+        const prevSubSet = new Set(prevSubIds);
+        const nextSubSet = new Set(newSubIds);
+        let subsChanged = prevSubSet.size !== nextSubSet.size;
+        if (!subsChanged) {
+          for (const sid of nextSubSet) {
+            if (!prevSubSet.has(sid)) {
+              subsChanged = true;
+              break;
+            }
+          }
+        }
+        if (subsChanged) {
+          if (newSubIds.length > 0) {
+            const missingSubErr = await verifySubscriptionsExist(tx, newSubIds);
+            if (missingSubErr) {
+              return {
+                kind: "error",
+                status: 400,
+                code: "bad_request",
+                message: missingSubErr,
+              };
+            }
+          }
+          await tx.query(`DELETE FROM user_subscriptions WHERE user_id = $1`, [
+            accountId,
+          ]);
+          for (const sid of newSubIds) {
+            await tx.query(
+              `INSERT INTO user_subscriptions (user_id, subscription_id)
+               VALUES ($1, $2)
+               ON CONFLICT (user_id, subscription_id) DO NOTHING`,
+              [accountId, sid]
+            );
+          }
+          bumpSync = true;
+          changedFields.push("subscriptionIds");
+        }
+      }
+
       const syncVersion = Number(cur.sync_version) + (bumpSync ? 1 : 0);
 
       let updated: UserRow;
@@ -1362,7 +1669,7 @@ export async function handleAdminUpdateAccount(
           `UPDATE users
            SET username = $2, email = $3, role = $4, is_admin = $5, status = $6,
                password_hash = $7, max_devices = $8, expires_at = $9, sync_version = $10,
-               failed_login_attempts = $11, locked_until = $12, updated_at = NOW()
+               failed_login_attempts = $11, locked_until = $12, avatar_id = $13, updated_at = NOW()
            WHERE id = $1
            RETURNING ${USER_SELECT_COLS}`,
           [
@@ -1378,6 +1685,7 @@ export async function handleAdminUpdateAccount(
             syncVersion,
             failedAttempts,
             lockedUntil instanceof Date ? lockedUntil.toISOString() : lockedUntil,
+            avatarId,
           ]
         );
         updated = updRes.rows[0]!;
@@ -1423,7 +1731,7 @@ export async function handleAdminUpdateAccount(
         },
       });
 
-      const account = await buildAdminAccountView(tx, updated);
+      const account = await buildAdminAccountView(tx, updated, services.now());
       return { kind: "ok", account, revokedPubKeys };
     });
   } catch {
@@ -1846,21 +2154,34 @@ export async function handleAdminListNodes(
   }
 
   const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
   try {
-    const res = await db.query<NodeRow & { assigned_count: number | string }>(
-      `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
-              n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
-              n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.created_at, n.updated_at,
-              COALESCE(cnt.assigned_count, 0) AS assigned_count
-       FROM nodes n
-       LEFT JOIN (
-         SELECT node_id, COUNT(*)::INT AS assigned_count FROM user_nodes GROUP BY node_id
-       ) cnt ON cnt.node_id = n.id
-       ORDER BY n.sort_order ASC, n.name ASC`
-    );
-    const nodes = res.rows.map((row) =>
-      nodeToAdminView(row, Number(row.assigned_count ?? 0))
-    );
+    const [res, nodeTrafficMap] = await Promise.all([
+      db.query<NodeRow & { assigned_count: number | string }>(
+        `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
+                n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+                n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
+                n.created_at, n.updated_at,
+                COALESCE(cnt.assigned_count, 0) AS assigned_count
+         FROM nodes n
+         LEFT JOIN (
+           SELECT node_id, COUNT(*)::INT AS assigned_count FROM user_nodes GROUP BY node_id
+         ) cnt ON cnt.node_id = n.id
+         ORDER BY n.sort_order ASC, n.name ASC`
+      ),
+      getNodesMonthlyTrafficMap(db, periodMonth),
+    ]);
+    const nodes = res.rows.map((row) => {
+      const quota = resolveNodeQuotaBytes(row.monthly_quota_bytes);
+      const t = nodeTrafficMap.get(row.id);
+      const summary = makeNodeTrafficSummary(
+        periodMonth,
+        t?.rxBytes ?? 0,
+        t?.txBytes ?? 0,
+        quota
+      );
+      return nodeToAdminView(row, Number(row.assigned_count ?? 0), summary, periodMonth);
+    });
     return jsonOk(c, { nodes }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "查询节点列表失败");
@@ -1884,11 +2205,13 @@ export async function handleAdminGetNode(
   }
 
   const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
   try {
     const res = await db.query<NodeRow & { assigned_count: number | string }>(
       `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
               n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
-              n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.created_at, n.updated_at,
+              n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
+              n.created_at, n.updated_at,
               (SELECT COUNT(*)::INT FROM user_nodes un WHERE un.node_id = n.id) AS assigned_count
        FROM nodes n
        WHERE n.id = $1`,
@@ -1898,10 +2221,22 @@ export async function handleAdminGetNode(
     if (!row) {
       return jsonError(c, 404, "not_found", "节点不存在");
     }
+    const quota = resolveNodeQuotaBytes(row.monthly_quota_bytes);
+    const monthlyTraffic = await getNodeMonthlyTraffic(
+      db,
+      row.id,
+      periodMonth,
+      quota
+    );
     const includeConfig =
       c.req.query("includeConfig") === "1" ||
       c.req.query("includeConfig") === "true";
-    const baseView = nodeToAdminView(row, Number(row.assigned_count ?? 0));
+    const baseView = nodeToAdminView(
+      row,
+      Number(row.assigned_count ?? 0),
+      monthlyTraffic,
+      periodMonth
+    );
     const nodePayload = includeConfig
       ? {
           ...baseView,
@@ -2043,6 +2378,24 @@ export async function handleAdminCreateNode(
       : (getIntField(req, "latencyMs") ?? null);
   const sortOrder = getIntField(req, "sortOrder") ?? 0;
 
+  let monthlyQuotaBytes = DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+  if (
+    Object.prototype.hasOwnProperty.call(req, "monthlyQuotaBytes") &&
+    req["monthlyQuotaBytes"] !== undefined &&
+    req["monthlyQuotaBytes"] !== null
+  ) {
+    const parsedQuota = parseMonthlyQuotaInput(req["monthlyQuotaBytes"]);
+    if (parsedQuota === null) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "月流量上限须为 1 GB 至 100 TB 之间的正整数（字节）"
+      );
+    }
+    monthlyQuotaBytes = parsedQuota;
+  }
+
   let nodeId = (getStringField(req, "id") ?? "").trim();
   let autoSlug = false;
   if (nodeId) {
@@ -2082,9 +2435,9 @@ export async function handleAdminCreateNode(
           `INSERT INTO nodes (
              id, name, region_code, server_label, exit_ip, status, latency_ms,
              protocols, wireguard_config, extra_proxies_yaml, protocol_type,
-             endpoint_host, endpoint_port, relay_json, sort_order
+             endpoint_host, endpoint_port, relay_json, sort_order, monthly_quota_bytes
            )
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16)
            RETURNING ${NODE_SELECT_COLS}`,
           [
             nodeId,
@@ -2102,6 +2455,7 @@ export async function handleAdminCreateNode(
             endpointPort,
             relayJsonStr,
             sortOrder,
+            monthlyQuotaBytes,
           ]
         );
         created = insRes.rows[0]!;
@@ -2124,6 +2478,7 @@ export async function handleAdminCreateNode(
           regionCode: created.region_code,
           status: created.status,
           protocols: created.protocols ?? [],
+          monthlyQuotaBytes: resolveNodeQuotaBytes(created.monthly_quota_bytes),
         },
       });
 
@@ -2137,7 +2492,12 @@ export async function handleAdminCreateNode(
     return jsonError(c, 409, "conflict", outcome.message);
   }
 
-  const createdNodeView = nodeToAdminView(outcome.node, 0);
+  const createdNodeView = nodeToAdminView(
+    outcome.node,
+    0,
+    undefined,
+    currentPeriodMonth(services.now())
+  );
   const probePayload: NodeProbeCachePayload = {
     nodeId: createdNodeView.id,
     status: createdNodeView.status,
@@ -2223,6 +2583,7 @@ export async function handleAdminUpdateNode(
       let endpointPort: number | null = cur.endpoint_port;
       let relayObj: RelayConfig | null = parseRelayJson(cur.relay_json);
       let sortOrder = Number(cur.sort_order);
+      let monthlyQuotaBytes = resolveNodeQuotaBytes(cur.monthly_quota_bytes);
       let syncChanged = false;
       let protocolSourceChanged = false;
       const changedFields: string[] = [];
@@ -2316,6 +2677,26 @@ export async function handleAdminUpdateNode(
           sortOrder = so;
           syncChanged = true;
           changedFields.push("sortOrder");
+        }
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(req, "monthlyQuotaBytes") &&
+        req["monthlyQuotaBytes"] !== undefined
+      ) {
+        const parsedQuota = parseMonthlyQuotaInput(req["monthlyQuotaBytes"]);
+        if (parsedQuota === null) {
+          return {
+            kind: "error",
+            status: 400,
+            code: "bad_request",
+            message: "月流量上限须为 1 GB 至 100 TB 之间的正整数（字节）",
+          };
+        }
+        if (parsedQuota !== monthlyQuotaBytes) {
+          monthlyQuotaBytes = parsedQuota;
+          syncChanged = true;
+          changedFields.push("monthlyQuotaBytes");
         }
       }
 
@@ -2499,7 +2880,7 @@ export async function handleAdminUpdateNode(
          SET name = $2, region_code = $3, server_label = $4, exit_ip = $5, status = $6,
              latency_ms = $7, protocols = $8, wireguard_config = $9, extra_proxies_yaml = $10,
              protocol_type = $11, endpoint_host = $12, endpoint_port = $13, relay_json = $14::jsonb,
-             sort_order = $15, updated_at = NOW()
+             sort_order = $15, monthly_quota_bytes = $16, updated_at = NOW()
          WHERE id = $1
          RETURNING ${NODE_SELECT_COLS}`,
         [
@@ -2518,6 +2899,7 @@ export async function handleAdminUpdateNode(
           endpointPort,
           relayJsonStr,
           sortOrder,
+          monthlyQuotaBytes,
         ]
       );
       const updated = updRes.rows[0]!;
@@ -2533,10 +2915,19 @@ export async function handleAdminUpdateNode(
         affectedUsers = syncRes.rowCount;
       }
 
-      const cntRes = await tx.query<{ cnt: number | string }>(
-        `SELECT COUNT(*)::INT AS cnt FROM user_nodes WHERE node_id = $1`,
-        [nodeId]
-      );
+      const periodMonth = currentPeriodMonth(services.now());
+      const [cntRes, nodeMonthlyTraffic] = await Promise.all([
+        tx.query<{ cnt: number | string }>(
+          `SELECT COUNT(*)::INT AS cnt FROM user_nodes WHERE node_id = $1`,
+          [nodeId]
+        ),
+        getNodeMonthlyTraffic(
+          tx,
+          nodeId,
+          periodMonth,
+          resolveNodeQuotaBytes(updated.monthly_quota_bytes)
+        ),
+      ]);
       const assigned = Number(cntRes.rows[0]?.cnt ?? 0);
 
       await writeAuditLog(tx, {
@@ -2556,7 +2947,7 @@ export async function handleAdminUpdateNode(
 
       return {
         kind: "ok",
-        node: nodeToAdminView(updated, assigned),
+        node: nodeToAdminView(updated, assigned, nodeMonthlyTraffic, periodMonth),
         affectedUsers,
       };
     });
@@ -2667,6 +3058,111 @@ export async function handleAdminDeleteNode(
   ]);
 
   return jsonOk(c, { ok: true }, 200);
+}
+
+// POST /api/v1/admin/nodes/:id/probe
+export async function handleAdminProbeNode(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const nodeId = (c.req.param("id") ?? "").trim();
+  const nodeIdErr = validateNodeId(nodeId);
+  if (nodeIdErr) {
+    return jsonError(c, 400, "bad_request", nodeIdErr);
+  }
+
+  const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
+
+  let row: (NodeRow & { assigned_count: number | string }) | undefined;
+  try {
+    const res = await db.query<NodeRow & { assigned_count: number | string }>(
+      `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
+              n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+              n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
+              n.created_at, n.updated_at,
+              (SELECT COUNT(*)::INT FROM user_nodes un WHERE un.node_id = n.id) AS assigned_count
+       FROM nodes n
+       WHERE n.id = $1`,
+      [nodeId]
+    );
+    row = res.rows[0];
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取节点信息失败");
+  }
+
+  if (!row) {
+    return jsonError(c, 404, "not_found", "节点不存在");
+  }
+
+  const probe = await probeNodeLatency(row, {
+    probeTcp: services.probeTcp,
+    now: services.now,
+  });
+
+  let updatedRow: NodeRow = row;
+  if (probe.latencyMs !== null) {
+    try {
+      const updRes = await db.query<NodeRow>(
+        `UPDATE nodes
+         SET latency_ms = $2, updated_at = NOW()
+         WHERE id = $1
+         RETURNING ${NODE_SELECT_COLS}`,
+        [nodeId, probe.latencyMs]
+      );
+      if (updRes.rows[0]) {
+        updatedRow = updRes.rows[0];
+      }
+    } catch {
+      return jsonError(c, 500, "internal_error", "保存节点延迟结果失败");
+    }
+  }
+
+  let monthlyTraffic;
+  try {
+    monthlyTraffic = await getNodeMonthlyTraffic(
+      db,
+      updatedRow.id,
+      periodMonth,
+      resolveNodeQuotaBytes(updatedRow.monthly_quota_bytes)
+    );
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取节点流量统计失败");
+  }
+
+  const nodeView = nodeToAdminView(
+    updatedRow,
+    Number(row.assigned_count ?? 0),
+    monthlyTraffic,
+    periodMonth
+  );
+
+  if (probe.latencyMs !== null) {
+    const probePayload: NodeProbeCachePayload = {
+      nodeId: nodeView.id,
+      status: nodeView.status,
+      latencyMs: nodeView.latencyMs,
+      exitIP: nodeView.exitIP,
+      updatedAt: nodeView.updatedAt,
+    };
+    await Promise.all([
+      pgCacheSet(
+        db,
+        nodeProbeCacheKey(nodeView.id),
+        CACHE_NS_NODE_PROBE,
+        probePayload,
+        CACHE_TTL_NODE_PROBE_SEC
+      ),
+      pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]),
+    ]);
+  }
+
+  return jsonOk(c, { node: nodeView, probe }, 200);
 }
 
 // GET /api/v1/admin/audit?limit=50

@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
-import type { DbPool, DbQueryable, QueryResult } from "../src/db.js";
+import {
+  DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+  type DbPool,
+  type DbQueryable,
+  type QueryResult,
+} from "../src/db.js";
 import type {
   AdminRow,
   AdminSessionRow,
   AppCacheRow,
+  AppReleaseRow,
   AuditLogRow,
   DeviceRow,
   NodeRow,
+  SubscriptionRow,
+  SubscriptionSourceType,
+  SubscriptionStatus,
+  TrafficUsageMonthlyRow,
   UserRow,
 } from "../src/types.js";
 
@@ -18,6 +28,12 @@ interface UserNodeRow {
   granted_by: string | null;
 }
 
+interface UserSubscriptionRow {
+  user_id: string;
+  subscription_id: string;
+  assigned_at: string;
+}
+
 interface MockState {
   admins: AdminRow[];
   adminSessions: AdminSessionRow[];
@@ -25,7 +41,11 @@ interface MockState {
   users: UserRow[];
   nodes: NodeRow[];
   userNodes: UserNodeRow[];
+  subscriptions: SubscriptionRow[];
+  userSubscriptions: UserSubscriptionRow[];
   devices: DeviceRow[];
+  trafficUsageMonthly: TrafficUsageMonthlyRow[];
+  appReleases: AppReleaseRow[];
   auditLogs: AuditLogRow[];
   nextAuditId: number;
 }
@@ -54,13 +74,19 @@ export class InMemoryControlPlaneDb implements DbPool {
     users: [],
     nodes: [],
     userNodes: [],
+    subscriptions: [],
+    userSubscriptions: [],
     devices: [],
+    trafficUsageMonthly: [],
+    appReleases: [],
     auditLogs: [],
     nextAuditId: 1,
   };
 
   pingFails = false;
   failAppCache = false;
+  extendedSchemaReady = false;
+  failNextCreateTableWithUnique = false;
   queryLog: string[] = [];
   private readonly nowFn: () => Date;
 
@@ -111,6 +137,74 @@ export class InMemoryControlPlaneDb implements DbPool {
     // SELECT 1
     if (s === "SELECT 1") {
       return { rows: [{ "?column?": 1 }], rowCount: 1 };
+    }
+
+    // ---- IDEMPOTENT EXTENDED SCHEMA CHECK & DDL ----
+    if (
+      s.startsWith(
+        "SELECT to_regclass('traffic_usage_monthly') IS NOT NULL AS has_traffic_usage_monthly"
+      )
+    ) {
+      const ready = this.extendedSchemaReady;
+      return {
+        rows: [
+          {
+            has_traffic_usage_monthly: ready,
+            has_subscriptions: ready,
+            has_user_subscriptions: ready,
+            has_app_releases: ready,
+            has_users_avatar_id: ready,
+            has_nodes_monthly_quota_bytes: ready,
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+
+    if (s.startsWith("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_id")) {
+      for (const u of this.state.users) {
+        if (u.avatar_id === undefined) {
+          u.avatar_id = "";
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (
+      s.startsWith(
+        "ALTER TABLE nodes ADD COLUMN IF NOT EXISTS monthly_quota_bytes"
+      )
+    ) {
+      for (const n of this.state.nodes) {
+        if (n.monthly_quota_bytes === undefined) {
+          n.monthly_quota_bytes = DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (
+      s.startsWith("CREATE TABLE IF NOT EXISTS traffic_usage_monthly") ||
+      s.startsWith("CREATE TABLE IF NOT EXISTS subscriptions") ||
+      s.startsWith("CREATE TABLE IF NOT EXISTS user_subscriptions") ||
+      s.startsWith("CREATE TABLE IF NOT EXISTS app_releases")
+    ) {
+      if (this.failNextCreateTableWithUnique) {
+        this.failNextCreateTableWithUnique = false;
+        throw uniqueError("pg_type_typname_nsp_index");
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (
+      s.startsWith("CREATE INDEX IF NOT EXISTS idx_traffic_monthly_") ||
+      s.startsWith("CREATE INDEX IF NOT EXISTS idx_user_subscriptions_") ||
+      s.startsWith("CREATE INDEX IF NOT EXISTS idx_app_releases_")
+    ) {
+      if (s.startsWith("CREATE INDEX IF NOT EXISTS idx_app_releases_")) {
+        this.extendedSchemaReady = true;
+      }
+      return { rows: [], rowCount: 0 };
     }
 
     // ---- ADMINS TABLE ----
@@ -690,6 +784,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         sync_version: 1,
         failed_login_attempts: 0,
         locked_until: null,
+        avatar_id: "",
         created_at: now,
         updated_at: now,
       };
@@ -700,11 +795,28 @@ export class InMemoryControlPlaneDb implements DbPool {
     // INSERT INTO users (admin create account)
     if (
       s.startsWith(
-        "INSERT INTO users (username, email, role, is_admin, status, password_hash, max_devices, expires_at)"
+        "INSERT INTO users (username, email, role, is_admin, status, password_hash, max_devices, expires_at"
       )
     ) {
-      const [username, email, role, isAdmin, pwHash, maxDevices, expiresAt] =
-        params as [string, string, string, boolean, string, number, string | null];
+      const [
+        username,
+        email,
+        role,
+        isAdmin,
+        pwHash,
+        maxDevices,
+        expiresAt,
+        avatarId,
+      ] = params as [
+        string,
+        string,
+        string,
+        boolean,
+        string,
+        number,
+        string | null,
+        string | undefined,
+      ];
       this.assertUserUnique(username, email);
       const row: UserRow = {
         id: randomUUID(),
@@ -719,11 +831,43 @@ export class InMemoryControlPlaneDb implements DbPool {
         sync_version: 1,
         failed_login_attempts: 0,
         locked_until: null,
+        avatar_id: avatarId ?? "",
         created_at: now,
         updated_at: now,
       };
       this.state.users.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    // UPDATE users profile (client self-service)
+    if (
+      s.startsWith(
+        "UPDATE users SET username = $2, avatar_id = $3, updated_at = NOW() WHERE id = $1"
+      )
+    ) {
+      const [id, username, avatarId] = params as [string, string, string];
+      const user = this.state.users.find((u) => u.id === id);
+      if (!user) return { rows: [], rowCount: 0 };
+      this.assertUserUnique(username, user.email, id);
+      user.username = username;
+      user.avatar_id = avatarId;
+      user.updated_at = now;
+      return { rows: [user], rowCount: 1 };
+    }
+
+    // UPDATE users password (client self-service)
+    if (
+      s ===
+      "UPDATE users SET password_hash = $2, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = $1"
+    ) {
+      const [id, passwordHash] = params as [string, string];
+      const user = this.state.users.find((u) => u.id === id);
+      if (!user) return { rows: [], rowCount: 0 };
+      user.password_hash = passwordHash;
+      user.failed_login_attempts = 0;
+      user.locked_until = null;
+      user.updated_at = now;
+      return { rows: [], rowCount: 1 };
     }
 
     // UPDATE users failed_login_attempts / locked_until
@@ -776,6 +920,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         syncVersion,
         failedAttempts,
         lockedUntil,
+        avatarId,
       ] = params as [
         string,
         string,
@@ -789,6 +934,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         number,
         number,
         string | null,
+        string | undefined,
       ];
       this.assertUserUnique(username, email, id);
       const user = this.state.users.find((u) => u.id === id);
@@ -804,6 +950,9 @@ export class InMemoryControlPlaneDb implements DbPool {
       user.sync_version = syncVersion;
       user.failed_login_attempts = failedAttempts;
       user.locked_until = lockedUntil;
+      if (avatarId !== undefined) {
+        user.avatar_id = avatarId;
+      }
       user.updated_at = now;
       return { rows: [user], rowCount: 1 };
     }
@@ -818,6 +967,32 @@ export class InMemoryControlPlaneDb implements DbPool {
       user.sync_version += 1;
       user.updated_at = now;
       return { rows: [{ sync_version: user.sync_version }], rowCount: 1 };
+    }
+
+    // SELECT id FROM users WHERE id = ANY($1::uuid[])
+    if (s === "SELECT id FROM users WHERE id = ANY($1::uuid[])") {
+      const ids = new Set(params[0] as string[]);
+      const rows = this.state.users
+        .filter((u) => ids.has(u.id))
+        .map((u) => ({ id: u.id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    // Bump sync_version for multiple users
+    if (
+      s ===
+      "UPDATE users SET sync_version = sync_version + 1, updated_at = NOW() WHERE id = ANY($1::uuid[])"
+    ) {
+      const ids = new Set(params[0] as string[]);
+      let count = 0;
+      for (const u of this.state.users) {
+        if (ids.has(u.id)) {
+          u.sync_version += 1;
+          u.updated_at = now;
+          count += 1;
+        }
+      }
+      return { rows: [], rowCount: count };
     }
 
     // Bump sync_version for users assigned to node
@@ -851,7 +1026,13 @@ export class InMemoryControlPlaneDb implements DbPool {
       this.state.userNodes = this.state.userNodes.filter(
         (un) => un.user_id !== id
       );
+      this.state.userSubscriptions = this.state.userSubscriptions.filter(
+        (us) => us.user_id !== id
+      );
       this.state.devices = this.state.devices.filter((d) => d.user_id !== id);
+      this.state.trafficUsageMonthly = this.state.trafficUsageMonthly.filter(
+        (t) => t.user_id !== id
+      );
       for (const log of this.state.auditLogs) {
         if (log.actor_user_id === id) {
           log.actor_user_id = null;
@@ -988,6 +1169,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         endpoint_port: endpointPort,
         relay_json: null,
         sort_order: sortOrder,
+        monthly_quota_bytes: DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
         created_at: now,
         updated_at: now,
       };
@@ -1013,6 +1195,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         endpointPort,
         relayJsonStr,
         sortOrder,
+        monthlyQuotaBytes,
       ] = params as [
         string,
         string,
@@ -1029,6 +1212,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         number | null,
         string | null,
         number,
+        number | undefined,
       ];
       if (this.state.nodes.some((n) => n.id === id)) {
         throw uniqueError("nodes_pkey");
@@ -1049,11 +1233,23 @@ export class InMemoryControlPlaneDb implements DbPool {
         endpoint_port: endpointPort,
         relay_json: relayJsonStr ? JSON.parse(relayJsonStr) : null,
         sort_order: sortOrder,
+        monthly_quota_bytes:
+          monthlyQuotaBytes ?? DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
         created_at: now,
         updated_at: now,
       };
       this.state.nodes.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    // UPDATE nodes latency only (from probe endpoint)
+    if (s.startsWith("UPDATE nodes SET latency_ms = $2")) {
+      const [id, latencyMs] = params as [string, number | null];
+      const node = this.state.nodes.find((n) => n.id === id);
+      if (!node) return { rows: [], rowCount: 0 };
+      node.latency_ms = latencyMs;
+      node.updated_at = now;
+      return { rows: [structuredClone(node)], rowCount: 1 };
     }
 
     // UPDATE nodes
@@ -1074,6 +1270,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         endpointPort,
         relayJsonStr,
         sortOrder,
+        monthlyQuotaBytes,
       ] = params as [
         string,
         string,
@@ -1090,6 +1287,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         number | null,
         string | null,
         number,
+        number | undefined,
       ];
       const node = this.state.nodes.find((n) => n.id === id);
       if (!node) return { rows: [], rowCount: 0 };
@@ -1107,6 +1305,9 @@ export class InMemoryControlPlaneDb implements DbPool {
       node.endpoint_port = endpointPort;
       node.relay_json = relayJsonStr ? JSON.parse(relayJsonStr) : null;
       node.sort_order = sortOrder;
+      if (monthlyQuotaBytes !== undefined) {
+        node.monthly_quota_bytes = monthlyQuotaBytes;
+      }
       node.updated_at = now;
       return { rows: [node], rowCount: 1 };
     }
@@ -1120,7 +1321,34 @@ export class InMemoryControlPlaneDb implements DbPool {
       this.state.userNodes = this.state.userNodes.filter(
         (un) => un.node_id !== id
       );
+      this.state.trafficUsageMonthly = this.state.trafficUsageMonthly.filter(
+        (t) => t.node_id !== id
+      );
       return { rows: [], rowCount: 1 };
+    }
+
+    // SELECT authorized single node for traffic report
+    if (
+      s ===
+      "SELECT n.id, n.monthly_quota_bytes FROM user_nodes un JOIN nodes n ON n.id = un.node_id WHERE un.user_id = $1 AND un.node_id = $2"
+    ) {
+      const [userId, nodeId] = params as [string, string];
+      const bound = this.state.userNodes.some(
+        (un) => un.user_id === userId && un.node_id === nodeId
+      );
+      if (!bound) return { rows: [], rowCount: 0 };
+      const node = this.state.nodes.find((n) => n.id === nodeId);
+      if (!node) return { rows: [], rowCount: 0 };
+      return {
+        rows: [
+          {
+            id: node.id,
+            monthly_quota_bytes:
+              node.monthly_quota_bytes ?? DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+          },
+        ],
+        rowCount: 1,
+      };
     }
 
     // SELECT client sync nodes
@@ -1494,6 +1722,33 @@ export class InMemoryControlPlaneDb implements DbPool {
       return { rows: [{ last_seen_at: now }], rowCount: 1 };
     }
 
+    if (s === "UPDATE devices SET last_seen_at = NOW() WHERE id = $1") {
+      const dev = this.state.devices.find((d) => d.id === String(params[0]));
+      if (!dev) return { rows: [], rowCount: 0 };
+      dev.last_seen_at = now;
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (
+      s ===
+      "UPDATE devices SET revoked_at = NOW(), refresh_token_hash = '' WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL RETURNING wg_public_key"
+    ) {
+      const [userId, keepDeviceId] = params as [string, string];
+      const affected: { wg_public_key: string }[] = [];
+      for (const dev of this.state.devices) {
+        if (
+          dev.user_id === userId &&
+          dev.id !== keepDeviceId &&
+          dev.revoked_at === null
+        ) {
+          dev.revoked_at = now;
+          dev.refresh_token_hash = "";
+          affected.push({ wg_public_key: dev.wg_public_key });
+        }
+      }
+      return { rows: affected, rowCount: affected.length };
+    }
+
     if (
       s ===
       "UPDATE devices SET revoked_at = NOW(), refresh_token_hash = '' WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING wg_public_key"
@@ -1522,6 +1777,636 @@ export class InMemoryControlPlaneDb implements DbPool {
         }
       }
       return { rows: affected, rowCount: affected.length };
+    }
+
+    // ---- TRAFFIC_USAGE_MONTHLY TABLE ----
+    if (s.includes("traffic_usage_monthly")) {
+      if (
+        s.startsWith(
+          "INSERT INTO traffic_usage_monthly (period_month, node_id, user_id, device_id, rx_bytes, tx_bytes, updated_at)"
+        )
+      ) {
+        const [periodMonth, nodeId, userId, deviceId, rxDelta, txDelta] =
+          params as [string, string, string, string, number, number];
+        const existing = this.state.trafficUsageMonthly.find(
+          (row) =>
+            row.period_month === periodMonth &&
+            row.node_id === nodeId &&
+            row.user_id === userId &&
+            row.device_id === deviceId
+        );
+        if (existing) {
+          existing.rx_bytes = Number(existing.rx_bytes) + Number(rxDelta);
+          existing.tx_bytes = Number(existing.tx_bytes) + Number(txDelta);
+          existing.updated_at = now;
+        } else {
+          this.state.trafficUsageMonthly.push({
+            period_month: periodMonth,
+            node_id: nodeId,
+            user_id: userId,
+            device_id: deviceId,
+            rx_bytes: Number(rxDelta),
+            tx_bytes: Number(txDelta),
+            updated_at: now,
+          });
+        }
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (
+        s ===
+        "SELECT COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 AND user_id = $2"
+      ) {
+        const [periodMonth, userId] = params as [string, string];
+        let rx = 0;
+        let tx = 0;
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth && row.user_id === userId) {
+            rx += Number(row.rx_bytes);
+            tx += Number(row.tx_bytes);
+          }
+        }
+        return { rows: [{ rx_bytes: rx, tx_bytes: tx }], rowCount: 1 };
+      }
+
+      if (
+        s ===
+        "SELECT device_id, COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 AND user_id = $2 GROUP BY device_id"
+      ) {
+        const [periodMonth, userId] = params as [string, string];
+        const grouped = new Map<string, { rx: number; tx: number }>();
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth && row.user_id === userId) {
+            const cur = grouped.get(row.device_id) ?? { rx: 0, tx: 0 };
+            cur.rx += Number(row.rx_bytes);
+            cur.tx += Number(row.tx_bytes);
+            grouped.set(row.device_id, cur);
+          }
+        }
+        const rows = [...grouped.entries()].map(([device_id, v]) => ({
+          device_id,
+          rx_bytes: v.rx,
+          tx_bytes: v.tx,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
+      if (
+        s ===
+        "SELECT node_id, COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 AND user_id = $2 GROUP BY node_id"
+      ) {
+        const [periodMonth, userId] = params as [string, string];
+        const grouped = new Map<string, { rx: number; tx: number }>();
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth && row.user_id === userId) {
+            const cur = grouped.get(row.node_id) ?? { rx: 0, tx: 0 };
+            cur.rx += Number(row.rx_bytes);
+            cur.tx += Number(row.tx_bytes);
+            grouped.set(row.node_id, cur);
+          }
+        }
+        const rows = [...grouped.entries()].map(([node_id, v]) => ({
+          node_id,
+          rx_bytes: v.rx,
+          tx_bytes: v.tx,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
+      if (
+        s ===
+        "SELECT COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 AND node_id = $2"
+      ) {
+        const [periodMonth, nodeId] = params as [string, string];
+        let rx = 0;
+        let tx = 0;
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth && row.node_id === nodeId) {
+            rx += Number(row.rx_bytes);
+            tx += Number(row.tx_bytes);
+          }
+        }
+        return { rows: [{ rx_bytes: rx, tx_bytes: tx }], rowCount: 1 };
+      }
+
+      if (
+        s ===
+        "SELECT node_id, COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 AND node_id = ANY($2::text[]) GROUP BY node_id"
+      ) {
+        const periodMonth = String(params[0]);
+        const nodeIds = new Set(params[1] as string[]);
+        const grouped = new Map<string, { rx: number; tx: number }>();
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth && nodeIds.has(row.node_id)) {
+            const cur = grouped.get(row.node_id) ?? { rx: 0, tx: 0 };
+            cur.rx += Number(row.rx_bytes);
+            cur.tx += Number(row.tx_bytes);
+            grouped.set(row.node_id, cur);
+          }
+        }
+        const rows = [...grouped.entries()].map(([node_id, v]) => ({
+          node_id,
+          rx_bytes: v.rx,
+          tx_bytes: v.tx,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
+      if (
+        s ===
+        "SELECT node_id, COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes, COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes FROM traffic_usage_monthly WHERE period_month = $1 GROUP BY node_id"
+      ) {
+        const periodMonth = String(params[0]);
+        const grouped = new Map<string, { rx: number; tx: number }>();
+        for (const row of this.state.trafficUsageMonthly) {
+          if (row.period_month === periodMonth) {
+            const cur = grouped.get(row.node_id) ?? { rx: 0, tx: 0 };
+            cur.rx += Number(row.rx_bytes);
+            cur.tx += Number(row.tx_bytes);
+            grouped.set(row.node_id, cur);
+          }
+        }
+        const rows = [...grouped.entries()].map(([node_id, v]) => ({
+          node_id,
+          rx_bytes: v.rx,
+          tx_bytes: v.tx,
+        }));
+        return { rows, rowCount: rows.length };
+      }
+
+      if (
+        s ===
+        "SELECT node_id, user_id, device_id, rx_bytes, tx_bytes FROM traffic_usage_monthly WHERE period_month = $1"
+      ) {
+        const periodMonth = String(params[0]);
+        const rows = this.state.trafficUsageMonthly
+          .filter((row) => row.period_month === periodMonth)
+          .map((row) => ({
+            node_id: row.node_id,
+            user_id: row.user_id,
+            device_id: row.device_id,
+            rx_bytes: row.rx_bytes,
+            tx_bytes: row.tx_bytes,
+          }));
+        return { rows, rowCount: rows.length };
+      }
+    }
+
+    // ---- SUBSCRIPTIONS & USER_SUBSCRIPTIONS ----
+    if (
+      s.startsWith(
+        "SELECT id, name, source_type, source_url, proxy_count, group_count, rule_count"
+      ) &&
+      s.endsWith("FROM subscriptions ORDER BY created_at DESC, name ASC")
+    ) {
+      const rows = [...this.state.subscriptions]
+        .sort(
+          (a, b) =>
+            String(b.created_at).localeCompare(String(a.created_at)) ||
+            a.name.localeCompare(b.name)
+        )
+        .map(({ raw_yaml: _raw, ...meta }) => meta);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s.startsWith(
+        "SELECT id, name, source_type, source_url, proxy_count, group_count, rule_count"
+      ) &&
+      (s.endsWith("FROM subscriptions WHERE id = $1") ||
+        s.endsWith("FROM subscriptions WHERE id = $1 FOR UPDATE"))
+    ) {
+      const id = String(params[0]);
+      const rows = this.state.subscriptions
+        .filter((sub) => sub.id === id)
+        .map(({ raw_yaml: _raw, ...meta }) => meta);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s.startsWith(
+        "SELECT id, name, source_type, source_url, raw_yaml, proxy_count"
+      ) &&
+      s.endsWith("FROM subscriptions WHERE id = $1")
+    ) {
+      const id = String(params[0]);
+      const rows = this.state.subscriptions.filter((sub) => sub.id === id);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s === "SELECT id FROM subscriptions WHERE id = $1 FOR UPDATE") {
+      const id = String(params[0]);
+      const rows = this.state.subscriptions
+        .filter((sub) => sub.id === id)
+        .map((sub) => ({ id: sub.id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s === "SELECT id, name FROM subscriptions WHERE id = $1") {
+      const id = String(params[0]);
+      const rows = this.state.subscriptions
+        .filter((sub) => sub.id === id)
+        .map((sub) => ({ id: sub.id, name: sub.name }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s === "SELECT name FROM subscriptions WHERE id = $1 FOR UPDATE") {
+      const id = String(params[0]);
+      const rows = this.state.subscriptions
+        .filter((sub) => sub.id === id)
+        .map((sub) => ({ name: sub.name }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s === "SELECT id FROM subscriptions WHERE id = ANY($1::text[])") {
+      const ids = new Set(params[0] as string[]);
+      const rows = this.state.subscriptions
+        .filter((sub) => ids.has(sub.id))
+        .map((sub) => ({ id: sub.id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s ===
+      "SELECT id FROM subscriptions WHERE is_default = TRUE AND status = 'active' ORDER BY created_at ASC"
+    ) {
+      const rows = [...this.state.subscriptions]
+        .filter((sub) => sub.is_default && sub.status === "active")
+        .sort((a, b) =>
+          String(a.created_at).localeCompare(String(b.created_at))
+        )
+        .map((sub) => ({ id: sub.id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s.startsWith("INSERT INTO subscriptions (")) {
+      const [
+        id,
+        name,
+        sourceType,
+        sourceUrl,
+        rawYaml,
+        proxyCount,
+        groupCount,
+        ruleCount,
+        uploadBytes,
+        downloadBytes,
+        totalBytes,
+        expireAt,
+        status,
+        isDefault,
+        lastFetchedAt,
+        contentHash,
+      ] = params as [
+        string,
+        string,
+        SubscriptionSourceType,
+        string | null,
+        string,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        string | null,
+        SubscriptionStatus,
+        boolean,
+        string | null,
+        string,
+      ];
+      if (this.state.subscriptions.some((sub) => sub.id === id)) {
+        throw uniqueError("subscriptions_pkey");
+      }
+      const row: SubscriptionRow = {
+        id,
+        name,
+        source_type: sourceType,
+        source_url: sourceUrl,
+        raw_yaml: rawYaml,
+        proxy_count: proxyCount,
+        group_count: groupCount,
+        rule_count: ruleCount,
+        upload_bytes: uploadBytes,
+        download_bytes: downloadBytes,
+        total_bytes: totalBytes,
+        expire_at: expireAt,
+        status,
+        is_default: isDefault,
+        last_fetched_at: lastFetchedAt,
+        content_hash: contentHash,
+        created_at: now,
+        updated_at: now,
+      };
+      this.state.subscriptions.push(row);
+      if (s.includes("RETURNING id, name, source_type, source_url, proxy_count")) {
+        const { raw_yaml: _raw, ...meta } = row;
+        return { rows: [meta], rowCount: 1 };
+      }
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (
+      s.startsWith(
+        "UPDATE subscriptions SET name = $2, source_type = $3, source_url = $4, upload_bytes = $5"
+      )
+    ) {
+      const [
+        id,
+        name,
+        sourceType,
+        sourceUrl,
+        uploadBytes,
+        downloadBytes,
+        totalBytes,
+        expireAt,
+        status,
+        isDefault,
+        lastFetchedAt,
+      ] = params as [
+        string,
+        string,
+        SubscriptionSourceType,
+        string | null,
+        number,
+        number,
+        number,
+        string | null,
+        SubscriptionStatus,
+        boolean,
+        string | null,
+      ];
+      const sub = this.state.subscriptions.find((item) => item.id === id);
+      if (!sub) return { rows: [], rowCount: 0 };
+      sub.name = name;
+      sub.source_type = sourceType;
+      sub.source_url = sourceUrl;
+      sub.upload_bytes = uploadBytes;
+      sub.download_bytes = downloadBytes;
+      sub.total_bytes = totalBytes;
+      sub.expire_at = expireAt;
+      sub.status = status;
+      sub.is_default = isDefault;
+      sub.last_fetched_at = lastFetchedAt;
+      sub.updated_at = now;
+      if (s.includes("RETURNING id, name, source_type, source_url, proxy_count")) {
+        const { raw_yaml: _raw, ...meta } = sub;
+        return { rows: [meta], rowCount: 1 };
+      }
+      return { rows: [sub], rowCount: 1 };
+    }
+
+    if (s.startsWith("UPDATE subscriptions SET name = $2")) {
+      const [
+        id,
+        name,
+        sourceType,
+        sourceUrl,
+        rawYaml,
+        proxyCount,
+        groupCount,
+        ruleCount,
+        uploadBytes,
+        downloadBytes,
+        totalBytes,
+        expireAt,
+        status,
+        isDefault,
+        lastFetchedAt,
+        contentHash,
+      ] = params as [
+        string,
+        string,
+        SubscriptionSourceType,
+        string | null,
+        string,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        string | null,
+        SubscriptionStatus,
+        boolean,
+        string | null,
+        string,
+      ];
+      const sub = this.state.subscriptions.find((item) => item.id === id);
+      if (!sub) return { rows: [], rowCount: 0 };
+      sub.name = name;
+      sub.source_type = sourceType;
+      sub.source_url = sourceUrl;
+      sub.raw_yaml = rawYaml;
+      sub.proxy_count = proxyCount;
+      sub.group_count = groupCount;
+      sub.rule_count = ruleCount;
+      sub.upload_bytes = uploadBytes;
+      sub.download_bytes = downloadBytes;
+      sub.total_bytes = totalBytes;
+      sub.expire_at = expireAt;
+      sub.status = status;
+      sub.is_default = isDefault;
+      sub.last_fetched_at = lastFetchedAt;
+      sub.content_hash = contentHash;
+      sub.updated_at = now;
+      if (s.includes("RETURNING id, name, source_type, source_url, proxy_count")) {
+        const { raw_yaml: _raw, ...meta } = sub;
+        return { rows: [meta], rowCount: 1 };
+      }
+      return { rows: [sub], rowCount: 1 };
+    }
+
+    if (s.startsWith("UPDATE subscriptions SET raw_yaml = $2")) {
+      const [
+        id,
+        rawYaml,
+        proxyCount,
+        groupCount,
+        ruleCount,
+        uploadBytes,
+        downloadBytes,
+        totalBytes,
+        expireAt,
+        contentHash,
+      ] = params as [
+        string,
+        string,
+        number,
+        number,
+        number,
+        number,
+        number,
+        number,
+        string | null,
+        string,
+      ];
+      const sub = this.state.subscriptions.find((item) => item.id === id);
+      if (!sub) return { rows: [], rowCount: 0 };
+      sub.raw_yaml = rawYaml;
+      sub.proxy_count = proxyCount;
+      sub.group_count = groupCount;
+      sub.rule_count = ruleCount;
+      sub.upload_bytes = uploadBytes;
+      sub.download_bytes = downloadBytes;
+      sub.total_bytes = totalBytes;
+      sub.expire_at = expireAt;
+      sub.content_hash = contentHash;
+      sub.last_fetched_at = now;
+      sub.updated_at = now;
+      if (s.includes("RETURNING id, name, source_type, source_url, proxy_count")) {
+        const { raw_yaml: _raw, ...meta } = sub;
+        return { rows: [meta], rowCount: 1 };
+      }
+      return { rows: [sub], rowCount: 1 };
+    }
+
+    if (s === "DELETE FROM subscriptions WHERE id = $1") {
+      const id = String(params[0]);
+      const idx = this.state.subscriptions.findIndex((item) => item.id === id);
+      if (idx === -1) return { rows: [], rowCount: 0 };
+      this.state.subscriptions.splice(idx, 1);
+      this.state.userSubscriptions = this.state.userSubscriptions.filter(
+        (us) => us.subscription_id !== id
+      );
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (
+      s ===
+      "SELECT user_id, subscription_id FROM user_subscriptions ORDER BY assigned_at ASC"
+    ) {
+      const rows = [...this.state.userSubscriptions]
+        .sort((a, b) => a.assigned_at.localeCompare(b.assigned_at))
+        .map((us) => ({
+          user_id: us.user_id,
+          subscription_id: us.subscription_id,
+        }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s ===
+      "SELECT user_id FROM user_subscriptions WHERE subscription_id = $1 ORDER BY assigned_at ASC"
+    ) {
+      const subId = String(params[0]);
+      const rows = this.state.userSubscriptions
+        .filter((us) => us.subscription_id === subId)
+        .sort((a, b) => a.assigned_at.localeCompare(b.assigned_at))
+        .map((us) => ({ user_id: us.user_id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s ===
+      "SELECT us.subscription_id FROM user_subscriptions us JOIN subscriptions s ON s.id = us.subscription_id WHERE us.user_id = $1 ORDER BY s.created_at DESC, s.name ASC"
+    ) {
+      const userId = String(params[0]);
+      const rows = this.state.userSubscriptions
+        .filter((us) => us.user_id === userId)
+        .map((us) => {
+          const sub = this.state.subscriptions.find(
+            (item) => item.id === us.subscription_id
+          );
+          return sub ? { us, sub } : null;
+        })
+        .filter(
+          (x): x is { us: UserSubscriptionRow; sub: SubscriptionRow } =>
+            x !== null
+        )
+        .sort(
+          (a, b) =>
+            String(b.sub.created_at).localeCompare(String(a.sub.created_at)) ||
+            a.sub.name.localeCompare(b.sub.name)
+        )
+        .map(({ us }) => ({ subscription_id: us.subscription_id }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s.includes(
+        "FROM user_subscriptions us JOIN subscriptions s ON s.id = us.subscription_id"
+      ) &&
+      s.includes("WHERE us.user_id = $1 AND s.status = 'active'")
+    ) {
+      const userId = String(params[0]);
+      const rows = this.state.userSubscriptions
+        .filter((us) => us.user_id === userId)
+        .map((us) =>
+          this.state.subscriptions.find(
+            (item) => item.id === us.subscription_id && item.status === "active"
+          )
+        )
+        .filter((x): x is SubscriptionRow => x !== undefined)
+        .sort(
+          (a, b) =>
+            String(a.created_at).localeCompare(String(b.created_at)) ||
+            a.name.localeCompare(b.name)
+        )
+        .map((sub) => ({
+          id: sub.id,
+          name: sub.name,
+          raw_yaml: sub.raw_yaml,
+          content_hash: sub.content_hash,
+          proxy_count: sub.proxy_count,
+          group_count: sub.group_count,
+          rule_count: sub.rule_count,
+          upload_bytes: sub.upload_bytes,
+          download_bytes: sub.download_bytes,
+          total_bytes: sub.total_bytes,
+          expire_at: sub.expire_at,
+          updated_at: sub.updated_at,
+        }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s ===
+      "INSERT INTO user_subscriptions (user_id, subscription_id) VALUES ($1, $2) ON CONFLICT (user_id, subscription_id) DO NOTHING"
+    ) {
+      const [userId, subId] = params as [string, string];
+      const exists = this.state.userSubscriptions.some(
+        (us) => us.user_id === userId && us.subscription_id === subId
+      );
+      if (!exists) {
+        this.state.userSubscriptions.push({
+          user_id: userId,
+          subscription_id: subId,
+          assigned_at: now,
+        });
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (s === "DELETE FROM user_subscriptions WHERE subscription_id = $1") {
+      const subId = String(params[0]);
+      const before = this.state.userSubscriptions.length;
+      this.state.userSubscriptions = this.state.userSubscriptions.filter(
+        (us) => us.subscription_id !== subId
+      );
+      return { rows: [], rowCount: before - this.state.userSubscriptions.length };
+    }
+
+    if (s === "DELETE FROM user_subscriptions WHERE user_id = $1") {
+      const userId = String(params[0]);
+      const before = this.state.userSubscriptions.length;
+      this.state.userSubscriptions = this.state.userSubscriptions.filter(
+        (us) => us.user_id !== userId
+      );
+      return { rows: [], rowCount: before - this.state.userSubscriptions.length };
+    }
+
+    if (
+      s ===
+      "DELETE FROM user_subscriptions WHERE user_id = $1 AND subscription_id = $2"
+    ) {
+      const [userId, subId] = params as [string, string];
+      const before = this.state.userSubscriptions.length;
+      this.state.userSubscriptions = this.state.userSubscriptions.filter(
+        (us) => !(us.user_id === userId && us.subscription_id === subId)
+      );
+      return { rows: [], rowCount: before - this.state.userSubscriptions.length };
     }
 
     // Audit logs
@@ -1564,6 +2449,169 @@ export class InMemoryControlPlaneDb implements DbPool {
         )
         .slice(0, limit);
       return { rows, rowCount: rows.length };
+    }
+
+    // ---- APP_RELEASES TABLE ----
+    if (
+      s.includes("FROM app_releases WHERE platform = $1 AND is_active = TRUE")
+    ) {
+      const platform = String(params[0]);
+      const rows = this.state.appReleases
+        .filter((r) => r.platform === platform && Boolean(r.is_active))
+        .sort(
+          (a, b) =>
+            String(b.published_at).localeCompare(String(a.published_at)) ||
+            String(b.updated_at).localeCompare(String(a.updated_at))
+        )
+        .slice(0, 1);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s.includes("FROM app_releases WHERE platform = $1 ORDER BY is_active DESC")
+    ) {
+      const platform = String(params[0]);
+      const limit = Number(params[1]) || 30;
+      const rows = this.state.appReleases
+        .filter((r) => r.platform === platform)
+        .sort(
+          (a, b) =>
+            Number(Boolean(b.is_active)) - Number(Boolean(a.is_active)) ||
+            String(b.published_at).localeCompare(String(a.published_at)) ||
+            String(b.updated_at).localeCompare(String(a.updated_at))
+        )
+        .slice(0, limit);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (s.includes("FROM app_releases WHERE id = $1")) {
+      const id = String(params[0]);
+      const rows = this.state.appReleases.filter((r) => r.id === id);
+      return { rows, rowCount: rows.length };
+    }
+
+    if (
+      s ===
+      "UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE"
+    ) {
+      const platform = String(params[0]);
+      let count = 0;
+      for (const r of this.state.appReleases) {
+        if (r.platform === platform && r.is_active) {
+          r.is_active = false;
+          r.updated_at = now;
+          count++;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
+
+    if (
+      s ===
+      "UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE AND id <> $2"
+    ) {
+      const platform = String(params[0]);
+      const excludeId = String(params[1]);
+      let count = 0;
+      for (const r of this.state.appReleases) {
+        if (r.platform === platform && r.is_active && r.id !== excludeId) {
+          r.is_active = false;
+          r.updated_at = now;
+          count++;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
+
+    if (s.startsWith("INSERT INTO app_releases (")) {
+      const [
+        id,
+        platform,
+        version,
+        build,
+        downloadUrl,
+        sha256,
+        releaseNotes,
+        forceUpdate,
+        isActive,
+        publishedBy,
+      ] = params as [
+        string,
+        string,
+        string,
+        number,
+        string,
+        string,
+        string,
+        boolean,
+        boolean,
+        string,
+      ];
+      const row: AppReleaseRow = {
+        id,
+        platform,
+        version,
+        build,
+        download_url: downloadUrl,
+        sha256,
+        release_notes: releaseNotes,
+        force_update: Boolean(forceUpdate),
+        is_active: Boolean(isActive),
+        published_by: publishedBy,
+        published_at: now,
+        updated_at: now,
+      };
+      this.state.appReleases.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (
+      s.startsWith(
+        "UPDATE app_releases SET version = $1, build = $2, download_url = $3"
+      )
+    ) {
+      const [
+        version,
+        build,
+        downloadUrl,
+        sha256,
+        releaseNotes,
+        forceUpdate,
+        isActive,
+        id,
+      ] = params as [
+        string,
+        number,
+        string,
+        string,
+        string,
+        boolean,
+        boolean,
+        string,
+      ];
+      const row = this.state.appReleases.find((r) => r.id === id);
+      if (!row) {
+        return { rows: [], rowCount: 0 };
+      }
+      row.version = version;
+      row.build = build;
+      row.download_url = downloadUrl;
+      row.sha256 = sha256;
+      row.release_notes = releaseNotes;
+      row.force_update = Boolean(forceUpdate);
+      row.is_active = Boolean(isActive);
+      row.updated_at = now;
+      return { rows: [row], rowCount: 1 };
+    }
+
+    if (s.startsWith("DELETE FROM app_releases WHERE id = $1")) {
+      const id = String(params[0]);
+      const idx = this.state.appReleases.findIndex((r) => r.id === id);
+      if (idx < 0) {
+        return { rows: [], rowCount: 0 };
+      }
+      const [removed] = this.state.appReleases.splice(idx, 1);
+      return { rows: removed ? [removed] : [], rowCount: removed ? 1 : 0 };
     }
 
     throw new Error(`MockDB unhandled SQL: ${s}`);

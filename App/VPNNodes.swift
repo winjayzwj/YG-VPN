@@ -220,6 +220,14 @@ struct YGCloudNodePayload: Codable, Equatable, Sendable {
     let endpointPort: Int?
     let relay: YGNodeRelayConfig?
     let isDefault: Bool?
+    let monthlyQuotaBytes: UInt64?
+    let monthlyTraffic: YGNodeTrafficSummary?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, regionCode, serverLabel, exitIP, status, latencyMs, protocols
+        case wireGuardConfig, extraProxiesYAML, protocolType, endpointHost, endpointPort
+        case relay, isDefault, monthlyQuotaBytes, monthlyTraffic
+    }
 
     init(
         id: String,
@@ -236,7 +244,9 @@ struct YGCloudNodePayload: Codable, Equatable, Sendable {
         endpointHost: String? = nil,
         endpointPort: Int? = nil,
         relay: YGNodeRelayConfig? = nil,
-        isDefault: Bool? = nil
+        isDefault: Bool? = nil,
+        monthlyQuotaBytes: UInt64? = nil,
+        monthlyTraffic: YGNodeTrafficSummary? = nil
     ) {
         self.id = id
         self.name = name
@@ -253,6 +263,29 @@ struct YGCloudNodePayload: Codable, Equatable, Sendable {
         self.endpointPort = endpointPort
         self.relay = relay
         self.isDefault = isDefault
+        self.monthlyQuotaBytes = monthlyQuotaBytes
+        self.monthlyTraffic = monthlyTraffic
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.regionCode = try container.decodeIfPresent(String.self, forKey: .regionCode)
+        self.serverLabel = try container.decodeIfPresent(String.self, forKey: .serverLabel)
+        self.exitIP = try container.decodeIfPresent(String.self, forKey: .exitIP)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status)
+        self.latencyMs = try container.decodeIfPresent(Int.self, forKey: .latencyMs)
+        self.protocols = try container.decodeIfPresent([String].self, forKey: .protocols)
+        self.wireGuardConfig = try container.decodeIfPresent(String.self, forKey: .wireGuardConfig)
+        self.extraProxiesYAML = try container.decodeIfPresent(String.self, forKey: .extraProxiesYAML)
+        self.protocolType = try container.decodeIfPresent(String.self, forKey: .protocolType)
+        self.endpointHost = try container.decodeIfPresent(String.self, forKey: .endpointHost)
+        self.endpointPort = try container.decodeIfPresent(Int.self, forKey: .endpointPort)
+        self.relay = try container.decodeIfPresent(YGNodeRelayConfig.self, forKey: .relay)
+        self.isDefault = try container.decodeIfPresent(Bool.self, forKey: .isDefault)
+        self.monthlyQuotaBytes = container.decodeFlexibleUInt64IfPresent(forKey: .monthlyQuotaBytes)
+        self.monthlyTraffic = try container.decodeIfPresent(YGNodeTrafficSummary.self, forKey: .monthlyTraffic)
     }
 }
 
@@ -277,6 +310,9 @@ struct VPNNode: Codable, Identifiable, Equatable, Sendable {
     var cloudStatus: String? = nil
     var cloudProtocols: [String]? = nil
     var isBundledDefault: Bool? = nil
+    var groupName: String? = nil
+    var monthlyQuotaBytes: UInt64? = nil
+    var monthlyTraffic: YGNodeTrafficSummary? = nil
 
     var isMaintenance: Bool {
         cloudStatus?.lowercased() == "maintenance"
@@ -384,11 +420,26 @@ struct VPNNodeCatalog: Codable, Sendable {
         if selected?.profile == nil { selectedID = id }
     }
 
-    mutating func saveYAMLNode(_ input: YGYAMLNodeInput, for id: String) throws {
+    static func normalizedImportedGroupName(from fileName: String) -> String? {
+        let last = URL(fileURLWithPath: fileName).lastPathComponent
+        let stem = URL(fileURLWithPath: last).deletingPathExtension().lastPathComponent
+        let cleaned = stem
+            .unicodeScalars
+            .filter { $0.value >= 0x20 && $0.value != 0x7F }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    mutating func saveYAMLNode(_ input: YGYAMLNodeInput, for id: String, groupName: String? = nil) throws {
         guard let index = nodes.firstIndex(where: { $0.id == id }) else { throw VPNNodeError.unknownNode }
         let built = try Self.buildYAMLNodeEntry(from: input)
         nodes[index].profile = built.profile
         nodes[index].isBundledDefault = false
+        if let cleanGroup = Self.nonEmptyText(groupName) {
+            nodes[index].groupName = cleanGroup
+        }
         if YGRegion.normalizedCode(nodes[index].regionCode) == nil,
            let inferred = YGRegion.infer(alias: built.alias, serverLabel: built.serverLabel, id: id) {
             nodes[index].regionCode = inferred
@@ -399,12 +450,14 @@ struct VPNNodeCatalog: Codable, Sendable {
     @discardableResult
     mutating func importYAMLNodes(
         _ inputs: [YGYAMLNodeInput],
+        groupName: String? = nil,
         replaceMatchingNames: Bool = true
     ) throws -> YGYAMLBatchImportSummary {
         guard !inputs.isEmpty else {
             return YGYAMLBatchImportSummary(addedCount: 0, updatedCount: 0, firstImportedNodeID: nil)
         }
 
+        let resolvedGroup = Self.nonEmptyText(groupName)
         var updatedNodes = nodes
         var addedCount = 0
         var updatedCount = 0
@@ -412,11 +465,28 @@ struct VPNNodeCatalog: Codable, Sendable {
 
         for input in inputs {
             let built = try Self.buildYAMLNodeEntry(from: input)
-            if replaceMatchingNames,
-               let index = updatedNodes.firstIndex(where: { $0.alias.caseInsensitiveCompare(built.alias) == .orderedSame }) {
+            let matchIndex: Int? = {
+                guard replaceMatchingNames else { return nil }
+                if let resolvedGroup {
+                    return updatedNodes.firstIndex(where: {
+                        $0.isCloudManaged != true
+                            && $0.groupName == resolvedGroup
+                            && $0.alias.caseInsensitiveCompare(built.alias) == .orderedSame
+                    })
+                }
+                return updatedNodes.firstIndex(where: {
+                    $0.isCloudManaged != true
+                        && $0.groupName == nil
+                        && $0.alias.caseInsensitiveCompare(built.alias) == .orderedSame
+                })
+            }()
+            if let index = matchIndex {
                 updatedNodes[index].profile = built.profile
                 updatedNodes[index].serverLabel = built.serverLabel
                 updatedNodes[index].isBundledDefault = false
+                if let resolvedGroup {
+                    updatedNodes[index].groupName = resolvedGroup
+                }
                 if YGRegion.normalizedCode(updatedNodes[index].regionCode) == nil {
                     updatedNodes[index].regionCode = YGRegion.infer(
                         alias: built.alias,
@@ -452,7 +522,8 @@ struct VPNNodeCatalog: Codable, Sendable {
                     serverLabel: built.serverLabel,
                     profile: finalProfile,
                     regionCode: inferredRegion,
-                    isBundledDefault: false
+                    isBundledDefault: false,
+                    groupName: resolvedGroup
                 )
                 updatedNodes.append(node)
                 addedCount += 1
@@ -472,6 +543,27 @@ struct VPNNodeCatalog: Codable, Sendable {
             updatedCount: updatedCount,
             firstImportedNodeID: firstImportedNodeID
         )
+    }
+
+    /// Removes all non-company nodes belonging to an imported group.
+    @discardableResult
+    mutating func removeImportedGroup(named groupName: String) -> (removedCount: Int, removedSelected: Bool) {
+        guard let target = Self.nonEmptyText(groupName) else { return (0, false) }
+        let removedIDs = Set(
+            nodes
+                .filter { $0.isCloudManaged != true && $0.groupName == target }
+                .map(\.id)
+        )
+        guard !removedIDs.isEmpty else { return (0, false) }
+        let removedSelected = removedIDs.contains(selectedID)
+        nodes.removeAll { removedIDs.contains($0.id) }
+        if removedSelected || !nodes.contains(where: { $0.id == selectedID }) {
+            selectedID = nodes.first(where: { $0.profile != nil && !$0.isMaintenance })?.id
+                ?? nodes.first(where: { $0.profile != nil })?.id
+                ?? nodes.first?.id
+                ?? ""
+        }
+        return (removedIDs.count, removedSelected)
     }
 
     mutating func importPackage(_ package: YGNodePackage, profile: VPNProfile, for id: String) throws {
@@ -590,6 +682,34 @@ struct VPNNodeCatalog: Codable, Sendable {
         return false
     }
 
+    /// Extracts the `[Peer]` `PublicKey` from a WireGuard config or public template without requiring a `PrivateKey`.
+    static func extractWireGuardPeerPublicKey(from config: String) -> String? {
+        let text = config.hasPrefix("\u{FEFF}") ? String(config.dropFirst()) : config
+        var inPeerSection = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                continue
+            }
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                let section = trimmed.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                inPeerSection = (section == "peer")
+                continue
+            }
+            guard inPeerSection, let eqIdx = trimmed.firstIndex(of: "=") else { continue }
+            let key = trimmed[..<eqIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard key == "publickey" else { continue }
+            var value = String(trimmed[trimmed.index(after: eqIdx)...])
+            if let hashIdx = value.firstIndex(of: "#") {
+                value = String(value[..<hashIdx])
+            }
+            let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (40...48).contains(clean.count), !clean.contains(where: \.isWhitespace) else { continue }
+            return clean
+        }
+        return nil
+    }
+
     /// Reconciles server-assigned cloud nodes with local catalog without touching manually imported local nodes.
     @discardableResult
     mutating func reconcileCloudNodes(
@@ -600,9 +720,17 @@ struct VPNNodeCatalog: Codable, Sendable {
         let previousSelectedNode = selected
         let hadValidSelection = previousSelectedNode?.profile != nil && previousSelectedNode?.isMaintenance != true
         let existingByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        var existingConfiguredByPeerKey: [String: VPNNode] = [:]
+        for existing in nodes {
+            guard let profile = existing.profile,
+                  let peerKey = Self.extractWireGuardPeerPublicKey(from: profile.configuration),
+                  existingConfiguredByPeerKey[peerKey] == nil else { continue }
+            existingConfiguredByPeerKey[peerKey] = existing
+        }
 
         var seenCloudIDs = Set<String>()
         var validEntries: [(node: VPNNode, isDefault: Bool)] = []
+        var cloudPeerPublicKeys: [String: String] = [:]
         validEntries.reserveCapacity(payloads.count)
 
         for payload in payloads {
@@ -624,6 +752,7 @@ struct VPNNodeCatalog: Codable, Sendable {
             let cleanExtra = Self.nonEmptyText(payload.extraProxiesYAML)
             let cleanProtoType = Self.nonEmptyText(payload.protocolType)
             let cleanHost = Self.nonEmptyText(payload.endpointHost)
+            let payloadPeerKey = Self.extractWireGuardPeerPublicKey(from: cleanWG)
 
             let candidateProfile = VPNProfile(
                 name: alias,
@@ -637,6 +766,21 @@ struct VPNNodeCatalog: Codable, Sendable {
             let validatedProfile: VPNProfile?
             if (try? candidateProfile.validate()) != nil {
                 validatedProfile = candidateProfile
+            } else if let peerKey = payloadPeerKey,
+                      let localMatch = existingByID[cleanID]?.profile ?? existingConfiguredByPeerKey[peerKey]?.profile {
+                // Server sent a public WireGuard template (missing device PrivateKey/Address),
+                // while this Mac already holds a locally-issued WireGuard profile for the same server peer.
+                let mergedProfile = VPNProfile(
+                    name: alias,
+                    configuration: localMatch.configuration,
+                    extraProxiesYAML: cleanExtra ?? localMatch.extraProxiesYAML,
+                    relay: payload.relay ?? localMatch.relay,
+                    protocolType: cleanProtoType ?? localMatch.protocolType,
+                    endpointHost: cleanHost ?? localMatch.endpointHost,
+                    endpointPort: payload.endpointPort ?? localMatch.endpointPort
+                )
+                guard (try? mergedProfile.validate()) != nil else { continue }
+                validatedProfile = mergedProfile
             } else if resolvedStatus == "maintenance"
                 && cleanWG.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && cleanExtra == nil
@@ -669,9 +813,14 @@ struct VPNNodeCatalog: Codable, Sendable {
                 isCloudManaged: true,
                 cloudStatus: resolvedStatus,
                 cloudProtocols: resolvedProtocols,
-                isBundledDefault: nil
+                isBundledDefault: nil,
+                monthlyQuotaBytes: payload.monthlyQuotaBytes ?? payload.monthlyTraffic?.monthlyQuotaBytes,
+                monthlyTraffic: payload.monthlyTraffic
             )
             validEntries.append((node: node, isDefault: payload.isDefault == true))
+            if let peerKey = payloadPeerKey ?? validatedProfile.flatMap({ Self.extractWireGuardPeerPublicKey(from: $0.configuration) }) {
+                cloudPeerPublicKeys[peerKey] = cleanID
+            }
         }
 
         // Preserve server order while placing default cloud node(s) first.
@@ -699,35 +848,52 @@ struct VPNNodeCatalog: Codable, Sendable {
         )
         let removedCount = removedCloudIDs.count
         let activeNodeRevoked = !previousSelectedID.isEmpty && removedCloudIDs.contains(previousSelectedID)
-        let activeNodeInMaintenance = !previousSelectedID.isEmpty
-            && orderedCloud.contains(where: { $0.node.id == previousSelectedID && $0.node.isMaintenance })
 
         // Keep only truly user-imported local nodes intact after cloud nodes.
+        // Deduplicate manually imported local copies that share the exact same WireGuard server PublicKey as a synced cloud node.
+        var absorbedLocalToCloudID: [String: String] = [:]
         let preservedLocalNodes = nodes.filter { node in
-            !Self.isCloudOrBundledManaged(node) && !cloudIDSet.contains(node.id)
+            if Self.isCloudOrBundledManaged(node) || cloudIDSet.contains(node.id) {
+                return false
+            }
+            if node.groupName == nil,
+               let profile = node.profile,
+               let peerKey = Self.extractWireGuardPeerPublicKey(from: profile.configuration),
+               let matchedCloudID = cloudPeerPublicKeys[peerKey] {
+                absorbedLocalToCloudID[node.id] = matchedCloudID
+                return false
+            }
+            return true
         }
         nodes = orderedCloud.map(\.node) + preservedLocalNodes
+
+        if let migratedCloudID = absorbedLocalToCloudID[previousSelectedID] {
+            selectedID = migratedCloudID
+        }
+        let effectiveSelectedID = selectedID
+        let activeNodeInMaintenance = !effectiveSelectedID.isEmpty
+            && orderedCloud.contains(where: { $0.node.id == effectiveSelectedID && $0.node.isMaintenance })
 
         let firstOnlineConfiguredID = nodes.first(where: { $0.profile != nil && !$0.isMaintenance })?.id
         let defaultOnlineCloudID = orderedCloud.first(where: { $0.isDefault && !$0.node.isMaintenance })?.node.id
         let firstOnlineCloudID = orderedCloud.first(where: { !$0.node.isMaintenance })?.node.id
 
+        let fallbackSelectionID = defaultOnlineCloudID
+            ?? firstOnlineCloudID
+            ?? firstOnlineConfiguredID
+            ?? nodes.first?.id
+            ?? ""
+
         if nodes.isEmpty {
             selectedID = ""
         } else if activeNodeRevoked {
-            selectedID = firstOnlineConfiguredID ?? nodes.first?.id ?? ""
+            selectedID = fallbackSelectionID
         } else if activeNodeInMaintenance && !keepCurrentSelection {
-            selectedID = firstOnlineConfiguredID ?? nodes.first?.id ?? ""
+            selectedID = fallbackSelectionID
         } else if !hadValidSelection {
-            selectedID = defaultOnlineCloudID
-                ?? firstOnlineCloudID
-                ?? firstOnlineConfiguredID
-                ?? nodes.first?.id
-                ?? ""
-        } else if !keepCurrentSelection, let defaultOnlineCloudID {
-            selectedID = defaultOnlineCloudID
+            selectedID = fallbackSelectionID
         } else if !nodes.contains(where: { $0.id == selectedID }) {
-            selectedID = firstOnlineConfiguredID ?? nodes.first?.id ?? ""
+            selectedID = fallbackSelectionID
         }
 
         return YGCloudSyncSummary(
@@ -740,6 +906,17 @@ struct VPNNodeCatalog: Codable, Sendable {
             maintenanceCount: maintenanceCount,
             onlineCount: onlineCount
         )
+    }
+
+    /// Updates the in-memory monthly traffic summary for a cloud-managed node after a traffic report.
+    mutating func updateNodeTraffic(nodeID: String, monthlyTraffic: YGNodeTrafficSummary) {
+        guard let index = nodes.firstIndex(where: { $0.id == nodeID && $0.isCloudManaged == true }) else {
+            return
+        }
+        nodes[index].monthlyTraffic = monthlyTraffic
+        if monthlyTraffic.monthlyQuotaBytes > 0 {
+            nodes[index].monthlyQuotaBytes = monthlyTraffic.monthlyQuotaBytes
+        }
     }
 
     /// Removes all cloud-managed nodes while keeping manually imported local nodes intact.

@@ -249,7 +249,7 @@ enum YGDiagnosticsReport {
         switch mode.lowercased() {
         case "rule":
             return "规则分流 (rule)"
-        case "global":
+        case "all", "global":
             return "全局代理 (global)"
         case "direct":
             return "全局直连 (direct)"

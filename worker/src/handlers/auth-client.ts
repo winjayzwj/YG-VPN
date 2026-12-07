@@ -10,6 +10,7 @@ import {
   dummyVerifyPassword,
   extractBearerToken,
   generateAdminSessionToken,
+  hashPassword,
   hashSessionToken,
   verifyPassword,
   type TokenClaims,
@@ -20,20 +21,34 @@ import {
   CACHE_NS_CLIENT_SYNC,
   CACHE_TTL_CLIENT_SYNC_SEC,
   DEVICE_SELECT_COLS,
+  MAX_TRAFFIC_DELTA_BYTES,
   USER_SELECT_COLS,
   adminToCurrentUser,
   allocateTunnelIP,
   clientSyncCacheKey,
+  currentPeriodMonth,
   deviceToView,
+  getActiveAppRelease,
   getAdminById,
   getAdminByIdentifier,
+  getNodeMonthlyTraffic,
+  getNodesMonthlyTrafficMap,
   getUserById,
   getUserByIdentifier,
+  getUserDeviceMonthlyTrafficMap,
+  getUserMonthlyTraffic,
+  isUniqueViolation,
+  isValidAvatarId,
   listUserActiveDevices,
+  makeNodeTrafficSummary,
+  makeTrafficTotals,
   nodeToClientView,
   pgCacheGet,
   pgCacheInvalidateNamespaces,
   pgCacheSet,
+  recordMonthlyTrafficDelta,
+  resolveNodeQuotaBytes,
+  subscriptionToClientView,
   userToSummary,
   writeAuditLog,
   type DbPool,
@@ -48,17 +63,27 @@ import {
   scheduleBackground,
 } from "../http.js";
 import type { NodeAgentClient } from "../node-agent.js";
+import type { TcpProbeFn } from "../node-probe.js";
 import type {
   AdminCurrentUserView,
   AdminRow,
   AdminSessionRow,
   ClientNodeView,
+  ClientSubscriptionView,
   DeviceRow,
+  DeviceView,
   NodeRow,
+  SubscriptionRow,
   UserRow,
   WorkerEnv,
 } from "../types.js";
-import { formatRFC3339, isValidUUID, toDate } from "../validation.js";
+import {
+  formatRFC3339,
+  isValidUUID,
+  isValidUsername,
+  toDate,
+  validateNodeId,
+} from "../validation.js";
 
 export const API_VERSION = "1.0.0";
 export const ADMIN_SESSION_COOKIE = "yg_vpn_admin_session";
@@ -144,6 +169,8 @@ export interface RuntimeServices {
   getDb(): DbPool;
   getTokens(): TokenManager;
   getAgent(): NodeAgentClient;
+  fetchSubscription: typeof fetch;
+  probeTcp: TcpProbeFn;
   now(): Date;
 }
 
@@ -1270,6 +1297,42 @@ export async function handleLogout(
   return jsonOk(c, { ok: true }, 200);
 }
 
+const CLIENT_SYNC_MAX_CACHED_YAML_BYTES = 512 * 1024; // 512 KiB
+
+type ClientSyncSubscriptionRow = Pick<
+  SubscriptionRow,
+  | "id"
+  | "name"
+  | "raw_yaml"
+  | "content_hash"
+  | "proxy_count"
+  | "group_count"
+  | "rule_count"
+  | "upload_bytes"
+  | "download_bytes"
+  | "total_bytes"
+  | "expire_at"
+  | "updated_at"
+>;
+
+async function listClientActiveSubscriptions(
+  db: DbPool,
+  userId: string
+): Promise<ClientSubscriptionView[]> {
+  const subRes = await db.query<ClientSyncSubscriptionRow>(
+    `SELECT s.id, s.name, s.raw_yaml, s.content_hash,
+            s.proxy_count, s.group_count, s.rule_count,
+            s.upload_bytes, s.download_bytes, s.total_bytes,
+            s.expire_at, s.updated_at
+     FROM user_subscriptions us
+     JOIN subscriptions s ON s.id = us.subscription_id
+     WHERE us.user_id = $1 AND s.status = 'active'
+     ORDER BY s.created_at ASC, s.name ASC`,
+    [userId]
+  );
+  return subRes.rows.map((row) => subscriptionToClientView(row));
+}
+
 export async function handleClientSync(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
@@ -1294,60 +1357,549 @@ export async function handleClientSync(
 
     const syncVersion = Number(user.sync_version);
     const cacheKey = clientSyncCacheKey(user.id, syncVersion);
-    const cachedNodes = await pgCacheGet<ClientNodeView[]>(db, cacheKey);
+    interface CachedClientSyncPayload {
+      nodes: ClientNodeView[];
+      subscriptions?: ClientSubscriptionView[];
+      subscriptionsOmitted?: boolean;
+    }
+    const cachedSync = await pgCacheGet<CachedClientSyncPayload>(db, cacheKey);
+    const periodMonth = currentPeriodMonth(services.now());
 
-    let nodes: ClientNodeView[];
+    let baseNodes: ClientNodeView[];
+    let subscriptions: ClientSubscriptionView[];
     let cacheHeader: "HIT" | "MISS";
 
-    if (cachedNodes.hit && Array.isArray(cachedNodes.value)) {
-      nodes = cachedNodes.value;
+    if (
+      cachedSync.hit &&
+      cachedSync.value &&
+      !Array.isArray(cachedSync.value) &&
+      Array.isArray(cachedSync.value.nodes) &&
+      (Array.isArray(cachedSync.value.subscriptions) ||
+        cachedSync.value.subscriptionsOmitted === true)
+    ) {
+      baseNodes = cachedSync.value.nodes;
+      subscriptions = cachedSync.value.subscriptionsOmitted
+        ? await listClientActiveSubscriptions(db, user.id)
+        : cachedSync.value.subscriptions!;
       cacheHeader = "HIT";
     } else {
-      const nodeRes = await db.query<NodeRow & { is_default: boolean }>(
-        `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
-                n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
-                n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.created_at, n.updated_at,
-                un.is_default
-         FROM user_nodes un
-         JOIN nodes n ON n.id = un.node_id
-         WHERE un.user_id = $1 AND n.status <> 'offline'
-         ORDER BY un.is_default DESC, n.sort_order ASC, n.name ASC`,
-        [user.id]
-      );
+      const [nodeRes, fetchedSubscriptions] = await Promise.all([
+        db.query<NodeRow & { is_default: boolean }>(
+          `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
+                  n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+                  n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
+                  n.created_at, n.updated_at,
+                  un.is_default
+           FROM user_nodes un
+           JOIN nodes n ON n.id = un.node_id
+           WHERE un.user_id = $1 AND n.status <> 'offline'
+           ORDER BY un.is_default DESC, n.sort_order ASC, n.name ASC`,
+          [user.id]
+        ),
+        listClientActiveSubscriptions(db, user.id),
+      ]);
 
-      nodes = nodeRes.rows.map((row) =>
-        nodeToClientView(row, Boolean(row.is_default))
+      baseNodes = nodeRes.rows.map((row) =>
+        nodeToClientView(row, Boolean(row.is_default), undefined, periodMonth)
       );
+      subscriptions = fetchedSubscriptions;
+
+      const encoder = new TextEncoder();
+      let totalYamlBytes = 0;
+      for (const sub of subscriptions) {
+        totalYamlBytes += encoder.encode(sub.rawYaml).byteLength;
+      }
+
+      const cachePayload: CachedClientSyncPayload =
+        totalYamlBytes > CLIENT_SYNC_MAX_CACHED_YAML_BYTES
+          ? { nodes: baseNodes, subscriptionsOmitted: true }
+          : { nodes: baseNodes, subscriptions };
+
       await pgCacheSet(
         db,
         cacheKey,
         CACHE_NS_CLIENT_SYNC,
-        nodes,
+        cachePayload,
         CACHE_TTL_CLIENT_SYNC_SEC
       );
       cacheHeader = "MISS";
     }
 
-    const activeDevices = await listUserActiveDevices(db, user.id);
+    const [
+      activeDevices,
+      userMonthly,
+      deviceTrafficMap,
+      nodeTrafficMap,
+      releaseRes,
+    ] = await Promise.all([
+      listUserActiveDevices(db, user.id),
+      getUserMonthlyTraffic(db, user.id, periodMonth),
+      getUserDeviceMonthlyTrafficMap(db, user.id, periodMonth),
+      getNodesMonthlyTrafficMap(
+        db,
+        periodMonth,
+        baseNodes.map((n) => n.id)
+      ),
+      getActiveAppRelease(db, "macos"),
+    ]);
+
+    const nodes: ClientNodeView[] = baseNodes.map((n) => {
+      const quota = resolveNodeQuotaBytes(n.monthlyQuotaBytes);
+      const t = nodeTrafficMap.get(n.id);
+      return {
+        ...n,
+        monthlyQuotaBytes: quota,
+        monthlyTraffic: makeNodeTrafficSummary(
+          periodMonth,
+          t?.rxBytes ?? 0,
+          t?.txBytes ?? 0,
+          quota
+        ),
+      };
+    });
+
+    const zeroTraffic = makeTrafficTotals(periodMonth, 0, 0);
     const deviceViews = activeDevices.map((d) =>
-      deviceToView(d, claims.did ?? "")
+      deviceToView(d, claims.did ?? "", deviceTrafficMap.get(d.id) ?? zeroTraffic)
     );
 
     c.header("X-YG-Cache", cacheHeader);
     return jsonOk(
       c,
       {
-        user: userToSummary(user),
-        device: deviceToView(device, device.id),
+        user: userToSummary(user, userMonthly),
+        device: deviceToView(
+          device,
+          device.id,
+          deviceTrafficMap.get(device.id) ?? zeroTraffic
+        ),
+        periodMonth,
+        monthlyTraffic: userMonthly,
         syncVersion,
         syncedAt: formatRFC3339(services.now()),
         nodes,
+        subscriptions,
         devices: deviceViews,
+        latestRelease: releaseRes.release,
       },
       200
     );
   } catch {
     return jsonError(c, 500, "internal_error", "同步节点列表失败");
+  }
+}
+
+export async function handleClientUpdateProfile(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateClient(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readJsonObject(c, false);
+  if (!parsed.ok) {
+    return jsonError(c, 400, "bad_request", parsed.error);
+  }
+  const req = parsed.data;
+
+  const hasUsername =
+    Object.prototype.hasOwnProperty.call(req, "username") &&
+    req["username"] !== undefined;
+  const hasAvatarId =
+    Object.prototype.hasOwnProperty.call(req, "avatarId") &&
+    req["avatarId"] !== undefined;
+
+  if (!hasUsername && !hasAvatarId) {
+    return jsonError(c, 400, "bad_request", "请至少提供用户名或头像中的一项");
+  }
+
+  let nextUsername: string | undefined;
+  if (hasUsername) {
+    if (typeof req["username"] !== "string") {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符"
+      );
+    }
+    const trimmed = req["username"].trim();
+    if (!isValidUsername(trimmed)) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符"
+      );
+    }
+    nextUsername = trimmed;
+  }
+
+  let nextAvatarId: string | undefined;
+  if (hasAvatarId) {
+    if (typeof req["avatarId"] !== "string") {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+      );
+    }
+    const trimmed = req["avatarId"].trim();
+    if (!isValidAvatarId(trimmed)) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+      );
+    }
+    nextAvatarId = trimmed;
+  }
+
+  const db = services.getDb();
+  const userId = auth.user.id;
+
+  type UpdateProfileOutcome =
+    | { kind: "error"; status: 404 | 409; code: string; message: string }
+    | { kind: "ok"; user: UserRow };
+
+  let outcome: UpdateProfileOutcome;
+  try {
+    outcome = await db.withTransaction<UpdateProfileOutcome>(async (tx) => {
+      const curRes = await tx.query<UserRow>(
+        `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
+        [userId]
+      );
+      const cur = curRes.rows[0];
+      if (!cur) {
+        return {
+          kind: "error",
+          status: 404,
+          code: "not_found",
+          message: "账号不存在",
+        };
+      }
+
+      const finalUsername = nextUsername !== undefined ? nextUsername : cur.username;
+      const finalAvatarId =
+        nextAvatarId !== undefined ? nextAvatarId : (cur.avatar_id ?? "");
+      const changedFields: string[] = [];
+      if (finalUsername !== cur.username) {
+        changedFields.push("username");
+      }
+      if (finalAvatarId !== (cur.avatar_id ?? "")) {
+        changedFields.push("avatarId");
+      }
+
+      let updated: UserRow;
+      try {
+        const updRes = await tx.query<UserRow>(
+          `UPDATE users
+           SET username = $2, avatar_id = $3, updated_at = NOW()
+           WHERE id = $1
+           RETURNING ${USER_SELECT_COLS}`,
+          [userId, finalUsername, finalAvatarId]
+        );
+        updated = updRes.rows[0]!;
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          return {
+            kind: "error",
+            status: 409,
+            code: "conflict",
+            message: "用户名已被其他账号占用",
+          };
+        }
+        throw err;
+      }
+
+      await writeAuditLog(tx, {
+        actorUserId: updated.id,
+        actorType: "user",
+        actorName: updated.username,
+        action: "client.profile_updated",
+        targetType: "user",
+        targetId: updated.id,
+        detail: {
+          changedFields,
+          username: updated.username,
+          avatarId: updated.avatar_id ?? "",
+        },
+      });
+
+      return { kind: "ok", user: updated };
+    });
+  } catch {
+    return jsonError(c, 500, "internal_error", "更新个人资料失败");
+  }
+
+  if (outcome.kind === "error") {
+    return jsonError(c, outcome.status, outcome.code, outcome.message);
+  }
+
+  await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
+
+  try {
+    const periodMonth = currentPeriodMonth(services.now());
+    const monthlyTraffic = await getUserMonthlyTraffic(
+      db,
+      outcome.user.id,
+      periodMonth
+    );
+    return jsonOk(c, { user: userToSummary(outcome.user, monthlyTraffic) }, 200);
+  } catch {
+    return jsonOk(c, { user: userToSummary(outcome.user) }, 200);
+  }
+}
+
+export async function handleClientChangePassword(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateClient(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readJsonObject(c, false);
+  if (!parsed.ok) {
+    return jsonError(c, 400, "bad_request", parsed.error);
+  }
+  const req = parsed.data;
+
+  const currentPassword = getStringField(req, "currentPassword") ?? "";
+  const newPassword = getStringField(req, "newPassword") ?? "";
+  if (!currentPassword) {
+    return jsonError(c, 400, "bad_request", "请输入当前密码");
+  }
+  if (newPassword.length < 6) {
+    return jsonError(c, 400, "bad_request", "新密码长度至少需要 6 位");
+  }
+
+  const passwordValid = await verifyPassword(
+    currentPassword,
+    auth.user.password_hash
+  );
+  if (!passwordValid) {
+    return jsonError(c, 401, "invalid_credentials", "当前密码不正确");
+  }
+
+  let newHash: string;
+  try {
+    newHash = await hashPassword(newPassword);
+  } catch {
+    return jsonError(c, 500, "internal_error", "密码加密失败");
+  }
+
+  const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
+
+  type ChangePwOutcome =
+    | { kind: "error"; status: 401; code: string; message: string }
+    | {
+        kind: "ok";
+        revokedOtherDevices: number;
+        revokedPubKeys: string[];
+        devices: DeviceView[];
+      };
+
+  let outcome: ChangePwOutcome;
+  try {
+    outcome = await db.withTransaction<ChangePwOutcome>(async (tx) => {
+      const curRes = await tx.query<UserRow>(
+        `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
+        [auth.user.id]
+      );
+      const cur = curRes.rows[0];
+      if (!cur || cur.password_hash !== auth.user.password_hash) {
+        return {
+          kind: "error",
+          status: 401,
+          code: "invalid_credentials",
+          message: "当前密码已变更，请重试",
+        };
+      }
+
+      await tx.query(
+        `UPDATE users
+         SET password_hash = $2, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
+         WHERE id = $1`,
+        [auth.user.id, newHash]
+      );
+
+      const revRes = await tx.query<{ wg_public_key: string }>(
+        `UPDATE devices
+         SET revoked_at = NOW(), refresh_token_hash = ''
+         WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL
+         RETURNING wg_public_key`,
+        [auth.user.id, auth.device.id]
+      );
+      const revokedOtherDevices = revRes.rowCount;
+      const revokedPubKeys = revRes.rows
+        .map((r) => r.wg_public_key)
+        .filter((pk): pk is string => Boolean(pk));
+
+      await writeAuditLog(tx, {
+        actorUserId: auth.user.id,
+        actorType: "user",
+        actorName: cur.username,
+        action: "client.password_changed",
+        targetType: "user",
+        targetId: auth.user.id,
+        detail: {
+          currentDeviceId: auth.device.id,
+          revokedOtherDevices,
+        },
+      });
+
+      const [activeDevices, devTrafficMap] = await Promise.all([
+        listUserActiveDevices(tx, auth.user.id),
+        getUserDeviceMonthlyTrafficMap(tx, auth.user.id, periodMonth),
+      ]);
+      const zeroTraffic = makeTrafficTotals(periodMonth, 0, 0);
+      const devices = activeDevices.map((d) =>
+        deviceToView(d, auth.device.id, devTrafficMap.get(d.id) ?? zeroTraffic)
+      );
+
+      return {
+        kind: "ok",
+        revokedOtherDevices,
+        revokedPubKeys,
+        devices,
+      };
+    });
+  } catch {
+    return jsonError(c, 500, "internal_error", "修改密码失败");
+  }
+
+  if (outcome.kind === "error") {
+    return jsonError(c, outcome.status, outcome.code, outcome.message);
+  }
+
+  await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
+
+  const agent = services.getAgent();
+  if (agent.enabled && outcome.revokedPubKeys.length > 0) {
+    for (const pk of outcome.revokedPubKeys) {
+      scheduleBackground(c, agent.deletePeer(pk));
+    }
+  }
+
+  return jsonOk(
+    c,
+    {
+      ok: true,
+      revokedOtherDevices: outcome.revokedOtherDevices,
+      devices: outcome.devices,
+    },
+    200
+  );
+}
+
+function parseTrafficDelta(raw: unknown): number | null {
+  if (
+    typeof raw !== "number" ||
+    !Number.isSafeInteger(raw) ||
+    raw < 0 ||
+    raw > MAX_TRAFFIC_DELTA_BYTES
+  ) {
+    return null;
+  }
+  return raw;
+}
+
+export async function handleClientReportTraffic(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateClient(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readJsonObject(c, false);
+  if (!parsed.ok) {
+    return jsonError(c, 400, "bad_request", parsed.error);
+  }
+  const req = parsed.data;
+
+  const nodeId = (getStringField(req, "nodeId") ?? "").trim();
+  const nodeIdErr = validateNodeId(nodeId);
+  if (nodeIdErr) {
+    return jsonError(c, 400, "bad_request", nodeIdErr);
+  }
+
+  const rxDelta = parseTrafficDelta(req["rxDelta"]);
+  const txDelta = parseTrafficDelta(req["txDelta"]);
+  if (rxDelta === null || txDelta === null) {
+    return jsonError(
+      c,
+      400,
+      "bad_request",
+      "流量增量（rxDelta / txDelta）须为 0 至 500 GB 之间的非负整数"
+    );
+  }
+
+  const db = services.getDb();
+  const periodMonth = currentPeriodMonth(services.now());
+
+  try {
+    const authNodeRes = await db.query<{
+      id: string;
+      monthly_quota_bytes: number | string;
+    }>(
+      `SELECT n.id, n.monthly_quota_bytes
+       FROM user_nodes un
+       JOIN nodes n ON n.id = un.node_id
+       WHERE un.user_id = $1 AND un.node_id = $2`,
+      [auth.user.id, nodeId]
+    );
+    const authNode = authNodeRes.rows[0];
+    if (!authNode) {
+      return jsonError(c, 403, "forbidden", "当前账号未授权使用该节点");
+    }
+
+    const monthlyQuotaBytes = resolveNodeQuotaBytes(
+      authNode.monthly_quota_bytes
+    );
+
+    if (rxDelta > 0 || txDelta > 0) {
+      await db.withTransaction(async (tx) => {
+        await recordMonthlyTrafficDelta(tx, {
+          periodMonth,
+          nodeId,
+          userId: auth.user.id,
+          deviceId: auth.device.id,
+          rxDelta,
+          txDelta,
+        });
+        await tx.query(`UPDATE devices SET last_seen_at = NOW() WHERE id = $1`, [
+          auth.device.id,
+        ]);
+      });
+      await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
+    }
+
+    const [userMonthly, nodeMonthly] = await Promise.all([
+      getUserMonthlyTraffic(db, auth.user.id, periodMonth),
+      getNodeMonthlyTraffic(db, nodeId, periodMonth, monthlyQuotaBytes),
+    ]);
+
+    return jsonOk(
+      c,
+      {
+        ok: true,
+        periodMonth,
+        userMonthly,
+        nodeMonthly,
+      },
+      200
+    );
+  } catch {
+    return jsonError(c, 500, "internal_error", "上报流量数据失败");
   }
 }
 

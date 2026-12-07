@@ -113,6 +113,7 @@ struct YGClashRuleBrowser: View {
     let snapshot: YGRuleSnapshot?
     var reloadToken: Int = 0
     var emptyHint: String? = nil
+    var fallbackToOfflineClashSnapshot: Bool = true
     @Binding var externalQuery: String
     var customRuleCount: Int = 0
     var canEditCustomRules: Bool = false
@@ -125,6 +126,7 @@ struct YGClashRuleBrowser: View {
     init(snapshot: YGRuleSnapshot?,
          reloadToken: Int = 0,
          emptyHint: String? = nil,
+         fallbackToOfflineClashSnapshot: Bool = true,
          externalQuery: Binding<String> = .constant(""),
          customRuleCount: Int = 0,
          canEditCustomRules: Bool = false,
@@ -136,6 +138,7 @@ struct YGClashRuleBrowser: View {
         self.snapshot = snapshot
         self.reloadToken = reloadToken
         self.emptyHint = emptyHint
+        self.fallbackToOfflineClashSnapshot = fallbackToOfflineClashSnapshot
         _externalQuery = externalQuery
         self.customRuleCount = customRuleCount
         self.canEditCustomRules = canEditCustomRules
@@ -151,6 +154,7 @@ struct YGClashRuleBrowser: View {
             snapshot: snapshot,
             reloadToken: reloadToken,
             emptyHint: emptyHint,
+            fallbackToOfflineClashSnapshot: fallbackToOfflineClashSnapshot,
             externalQuery: $externalQuery,
             customRuleCount: customRuleCount,
             canEditCustomRules: canEditCustomRules,
@@ -171,6 +175,7 @@ private struct RuleSource: View {
     let snapshot: YGRuleSnapshot?
     let reloadToken: Int
     let emptyHint: String?
+    let fallbackToOfflineClashSnapshot: Bool
     @Binding var externalQuery: String
     let customRuleCount: Int
     let canEditCustomRules: Bool
@@ -195,6 +200,7 @@ private struct RuleSource: View {
                     rows: rows,
                     aiRuleOffset: loaded.aiEnabled == true ? 2 : 0,
                     hiddenCount: hiddenCount,
+                    isSubscriptionSnapshot: loaded.source.hasPrefix("subscription:"),
                     query: $externalQuery,
                     customRuleCount: customRuleCount,
                     canEditCustomRules: canEditCustomRules,
@@ -233,7 +239,7 @@ private struct RuleSource: View {
             do {
                 let current: YGRuleSnapshot
                 if let snapshot { current = snapshot }
-                else if let offline = YGRuleEngine.loadClashSnapshotRules() { current = offline }
+                else if fallbackToOfflineClashSnapshot, let offline = YGRuleEngine.loadClashSnapshotRules() { current = offline }
                 else { failed = true; return }
                 let rules = try await current.rules.value
                 guard !Task.isCancelled else { return }
@@ -273,7 +279,9 @@ private extension YGRuleSnapshot.Rule {
     }
 
     var displayCondition: String {
-        if kind == "MATCH" { return "其他请求" }
+        if kind == "MATCH" {
+            return condition.contains("→") ? condition : "其他请求"
+        }
         if kind == "PROCESS-PATH-REGEX", condition.contains("Gemini"), condition.contains("Antigravity") {
             return "AI 应用清单"
         }
@@ -287,6 +295,7 @@ private struct RuleList: View {
     let rows: [YGRuleSnapshot.Rule]
     let aiRuleOffset: Int
     let hiddenCount: Int
+    let isSubscriptionSnapshot: Bool
     @Binding var query: String
     let customRuleCount: Int
     let canEditCustomRules: Bool
@@ -313,7 +322,7 @@ private struct RuleList: View {
     private func sourceLabel(for row: YGRuleSnapshot.Rule) -> String {
         if row.id <= aiRuleOffset { return "AI 优先" }
         if customIndex(for: row) != nil { return "自定义" }
-        return "内置"
+        return isSubscriptionSnapshot ? "订阅" : "内置"
     }
 
     private func actionTag(_ action: Action) -> some View {
@@ -371,7 +380,7 @@ private struct RuleList: View {
 
                             HStack(spacing: 8) {
                                 Text(verbatim: String(rule.id))
-                                    .font(.yg(11))
+                                    .font(.ygMono(11))
                                     .monospacedDigit()
                                     .foregroundStyle(.tertiary)
                                     .frame(width: 36, alignment: .leading)

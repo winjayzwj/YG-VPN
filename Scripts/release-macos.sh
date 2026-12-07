@@ -10,6 +10,8 @@ REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 DEFAULT_SIGN_IDENTITY="Apple Development: 2726200261@qq.com (JL37YMMN97)"
 SIGN_IDENTITY="${DEFAULT_SIGN_IDENTITY}"
+APP_VERSION=""
+APP_BUILD=""
 DO_INSTALL=false
 NOTARIZE_PROFILE=""
 SKIP_GO_TEST=false
@@ -40,6 +42,8 @@ YG VPN macOS 本地发布脚本（构建 -> 签名 -> DMG 打包验签 -> 可选
   --sign-identity <ID>          指定 codesign 证书身份
                                 默认: "${DEFAULT_SIGN_IDENTITY}"
                                 分发示例: "Developer ID Application: Your Name (TEAMID)"
+  --version <x.y.z>             覆写本次构建的 MARKETING_VERSION（例如 1.0.3）
+  --build <N>                   覆写本次构建的 CURRENT_PROJECT_VERSION（例如 3）
   --install                     优雅退出 YG VPN 后覆盖安装至 /Applications/YG VPN.app 并验签
                                 （绝不触碰 Clash Party 或其代理设置）
   --notarize-profile <profile>  启用 Apple 公证（xcrun notarytool submit --wait + stapler staple）
@@ -123,6 +127,27 @@ parse_args() {
         DO_INSTALL=true
         shift
         ;;
+      --version)
+        [[ $# -ge 2 ]] || die "--version 需要一个语义化版本号（如 1.0.3）"
+        APP_VERSION="${2#v}"
+        APP_VERSION="${APP_VERSION#V}"
+        shift 2
+        ;;
+      --version=*)
+        APP_VERSION="${1#*=}"
+        APP_VERSION="${APP_VERSION#v}"
+        APP_VERSION="${APP_VERSION#V}"
+        shift
+        ;;
+      --build)
+        [[ $# -ge 2 ]] || die "--build 需要一个正整数 Build 号"
+        APP_BUILD="$2"
+        shift 2
+        ;;
+      --build=*)
+        APP_BUILD="${1#*=}"
+        shift
+        ;;
       --notarize-profile)
         [[ $# -ge 2 ]] || die "--notarize-profile 需要一个 keychain profile 名称"
         NOTARIZE_PROFILE="$2"
@@ -151,6 +176,12 @@ parse_args() {
   done
 
   [[ -n "${SIGN_IDENTITY}" ]] || die "--sign-identity 不能为空"
+  if [[ -n "${APP_VERSION}" && ! "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    die "--version 格式无效: ${APP_VERSION}（应为三段语义化版本，如 1.0.3）"
+  fi
+  if [[ -n "${APP_BUILD}" && ! "${APP_BUILD}" =~ ^[1-9][0-9]*$ ]]; then
+    die "--build 必须为正整数: ${APP_BUILD}"
+  fi
 }
 
 validate_workspace() {
@@ -216,9 +247,17 @@ main() {
 
   # Step 3: 串行 Release xcodebuild
   step "3/7" "串行构建 Release (macOS arm64)"
+  local -a version_overrides=()
+  if [[ -n "${APP_VERSION}" ]]; then
+    version_overrides+=("MARKETING_VERSION=${APP_VERSION}")
+  fi
+  if [[ -n "${APP_BUILD}" ]]; then
+    version_overrides+=("CURRENT_PROJECT_VERSION=${APP_BUILD}")
+  fi
+
   if [[ "${DRY_RUN}" == true ]]; then
-    printf '[dry-run] (cd %q && xcodebuild -project PersonalVPN.xcodeproj -scheme PersonalVPN -configuration Release -destination %q -derivedDataPath ./Build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -jobs 2 build)\n' \
-      "${REPO_ROOT}" "platform=macOS,arch=arm64"
+    printf '[dry-run] (cd %q && xcodebuild -project PersonalVPN.xcodeproj -scheme PersonalVPN -configuration Release -destination %q -derivedDataPath ./Build ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -jobs 2 %sbuild)\n' \
+      "${REPO_ROOT}" "platform=macOS,arch=arm64" "${version_overrides[*]:+${version_overrides[*]} }"
   else
     (
       cd "${REPO_ROOT}"
@@ -232,6 +271,7 @@ main() {
         ONLY_ACTIVE_ARCH=YES \
         CODE_SIGNING_ALLOWED=NO \
         -jobs 2 \
+        ${version_overrides[@]+"${version_overrides[@]}"} \
         build
     )
     [[ -d "${BUILT_APP}" ]] || die "xcodebuild 未产出预期的 App 包: ${BUILT_APP}"
@@ -299,14 +339,18 @@ main() {
     rmdir "${MOUNT_DIR}" 2>/dev/null || true
     MOUNT_DIR=""
 
-    local dmg_human dmg_bytes dmg_sha256
+    local dmg_human dmg_bytes dmg_sha256 built_ver built_num
     dmg_human="$(/usr/bin/du -sh "${OUTPUT_DMG}" | awk '{print $1}')"
     dmg_bytes="$(/usr/bin/stat -f '%z' "${OUTPUT_DMG}")"
     dmg_sha256="$(/usr/bin/shasum -a 256 "${OUTPUT_DMG}" | awk '{print $1}')"
+    built_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${OUTPUT_APP}/Contents/Info.plist" 2>/dev/null || echo "${APP_VERSION:-unknown}")"
+    built_num="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${OUTPUT_APP}/Contents/Info.plist" 2>/dev/null || echo "${APP_BUILD:-1}")"
     printf 'DMG 校验完成:\n'
+    printf '  版本:    v%s (Build %s)\n' "${built_ver}" "${built_num}"
     printf '  文件:    %s\n' "${OUTPUT_DMG}"
     printf '  体积:    %s (%s bytes)\n' "${dmg_human}" "${dmg_bytes}"
     printf '  SHA-256: %s\n' "${dmg_sha256}"
+    printf '  推送提示: 上传 DMG 后，在管理后台「版本推送」填写版本 %s / Build %s / 下载链接与上述 SHA-256 即可向客户端推送。\n' "${built_ver}" "${built_num}"
   fi
 
   # Step 6: 可选公证与装订

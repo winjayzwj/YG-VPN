@@ -25,15 +25,38 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private let appID = Bundle.main.bundleIdentifier ?? "com.winjay.personalvpn"
     private lazy var store = ProfileStore(service: appID)
     private lazy var authClient = YGAuthClient(service: appID)
+    private let subscriptionStore = YGSubscriptionStore()
     private var providerID: String { "\(appID).tunnel" }
 
+    private enum ConnectionTarget {
+        case companyNode(nodeID: String, profile: VPNProfile)
+        case subscription(id: String, parsed: YGYAMLSubscriptionParseResult)
+    }
+
     private var catalog = VPNNodeCatalog.initial
+    private var activeSubscriptionParsed: YGYAMLSubscriptionParseResult?
+    private var liveProxyGroups: [String: YGLiveProxyGroupState] = [:]
+    private var proxyDelays: [String: YGProxyDelay] = [:]
+    private var measuringProxyGroups = Set<String>()
+    private var measuringProxies = Set<String>()
+    private var switchingSubscriptionID: String?
+    private var pendingSubscriptionID: String?
+    private var refreshingSubscriptionIDs = Set<String>()
+    private var subscriptionError: String?
+    private var connectionGeneration: UInt64 = 0
+    private var navPersistCancellables = Set<AnyCancellable>()
+    private var liveGroupsRefreshTask: Task<Void, Never>?
+    private var delayedProviderReplayTask: Task<Void, Never>?
     private var authSession: YGAuthSession?
     private var isSyncingAccount = false
     private var accountErrorMessage: String?
     private var lastAutoSyncAt: Date?
     private var periodicSyncTask: Task<Void, Never>?
     private var activeSyncTask: Task<YGCloudSyncSummary, Error>?
+    private var trafficSessionNodeID: String?
+    private var reportedRxBytes: UInt64 = 0
+    private var reportedTxBytes: UInt64 = 0
+    private var isReportingTraffic = false
     private var profileReadError: String?
     private var manager: NETunnelProviderManager? {
         didSet { observeTunnelStatus() }
@@ -105,12 +128,13 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             onQuit: { NSApplication.shared.terminate(nil) },
             onSettings: { [weak self] in self?.showSettings() },
             onDelete: { [weak self] in self?.deleteConfiguration($0) },
-            onQuickToggleSystemProxy: { [weak self] in self?.quickToggleSystemProxy() },
-            onQuickToggleTun: { [weak self] in self?.quickToggleTun() },
             onSetRouteMode: { [weak self] in self?.setRouteMode($0) },
             onOpenLogin: { [weak self] in self?.openLoginWindow() },
-            onImportLocal: { [weak self] in self?.importYAMLConfiguration() },
-            onSyncAccount: { [weak self] in self?.refreshAccountFromPopover() }
+            onImportLocal: { [weak self] in self?.importLocalConfigOrSubscription() },
+            onSyncAccount: { [weak self] in self?.refreshAccountFromPopover() },
+            onSelectSubscription: { [weak self] in self?.selectSubscription($0) },
+            onSelectProxyInGroup: { [weak self] group, proxy in self?.selectProxyInGroup(group: group, proxy: proxy) },
+            onOpenPage: { [weak self] page in self?.openSettingsPage(page) }
         ))
         menuPanel.onVisibilityChange = { [weak self] _ in self?.syncUIVisibility() }
         NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged), name: UserDefaults.didChangeNotification, object: nil)
@@ -119,6 +143,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem.button?.setAccessibilityLabel("YG VPN")
         loadStoredSettings()
+        restorePersistedUIState()
+        bindNavigationPersistence()
         message = "正在载入…"
         render()
         Task {
@@ -128,11 +154,15 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             if hasSystemTunnelPermission { manager = try? await loadManager() }
             tunHelperReady = await YGTunHelper.isHelperReachable()
             clashSnapshotMeta = YGRuleEngine.loadClashSnapshotMeta()
+            await loadActiveSubscriptionIfNeeded()
             refreshPreviewSnapshotCache()
             message = nil
             startupComplete = true
-            let shouldStart = incomingFiles.isEmpty && UserDefaults.standard.bool(forKey: "ygConnectOnLaunch")
-            let willAutoStart = shouldStart && !tunnelActive && catalog.selected?.profile != nil && catalog.selected?.isMaintenance != true
+            let shouldStart = incomingFiles.isEmpty && (
+                subscriptionStore.state.wasConnected
+                    || UserDefaults.standard.bool(forKey: "ygConnectOnLaunch")
+            )
+            let willAutoStart = shouldStart && !tunnelActive && activeConnectionTarget() != nil
             let willReuseSystemProxy: Bool = {
                 guard willAutoStart,
                       panelModel.settings.systemProxyEnabled,
@@ -159,6 +189,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     }
                 }
             }
+            YGAppUpdater.shared.onRequestTerminate = {
+                NSApp.terminate(nil)
+            }
+            YGAppUpdater.shared.startPeriodicChecks { [weak self = self] in
+                self?.authSession?.serverURL ?? YGAuthClient.savedServerURL
+            }
         }
     }
 
@@ -178,12 +214,21 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // NOTE: Do NOT flip subscriptionStore.state.wasConnected to false on app quit so the next
+        // launch restores the exact connection state that was active before quitting.
+        bumpConnectionGeneration()
+        flushCloudTrafficOnTerminate()
+        resetTrafficTracking(for: nil)
         wantsConnection = false
         pendingNodeID = nil
+        pendingSubscriptionID = nil
+        switchingSubscriptionID = nil
         fallbackNodeID = nil
         retryTask?.cancel()
         statusTask?.cancel()
+        liveGroupsRefreshTask?.cancel()
         stopPeriodicSync()
+        YGAppUpdater.shared.stopPeriodicChecks()
         activeSyncTask?.cancel()
         activeSyncTask = nil
         try? clearAppliedSystemProxySync(timeout: 1.5)
@@ -246,8 +291,28 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         refreshPreviewSnapshotCache()
     }
 
+    @discardableResult
+    private func bumpConnectionGeneration() -> UInt64 {
+        connectionGeneration &+= 1
+        delayedProviderReplayTask?.cancel()
+        delayedProviderReplayTask = nil
+        return connectionGeneration
+    }
+
     private func refreshPreviewSnapshotCache() {
-        if panelModel.settings.ruleSource == .clashSnapshot {
+        let activeSubID = subscriptionStore.state.activeSubscriptionID
+        if activeSubID != YGSubscriptionID.companyAssigned,
+           let parsed = activeSubscriptionParsed {
+            let customLines = YGSettingsView.formatSubscriptionCustomRulesPreview(
+                panelModel.settings.rules,
+                proxyAction: parsed.primaryGroupName
+            )
+            cachedPreviewSnapshot = YGMihomoEngine.makeSubscriptionRuleSnapshot(
+                subscriptionID: activeSubID,
+                parsed: parsed,
+                customRules: customLines
+            )
+        } else if panelModel.settings.ruleSource == .clashSnapshot {
             cachedPreviewSnapshot = YGRuleEngine.loadClashSnapshotRules()
         } else {
             cachedPreviewSnapshot = YGRuleEngine.previewSnapshot(settings: panelModel.settings)
@@ -259,13 +324,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         localTunnel?.setUIVisible(visible)
     }
 
-    private func formatSnapshotSummary(_ meta: YGClashSnapshotMeta?) -> String? {
-        guard let meta else { return nil }
+    private static let snapshotSummaryDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "MM-dd HH:mm"
-        return "已离线固化 \(meta.ruleCount.formatted()) 条规则（直连 \(meta.directCount.formatted()) · 代理 \(meta.proxyCount.formatted())）· \(formatter.string(from: meta.syncedAt))"
+        return formatter
+    }()
+
+    private func formatSnapshotSummary(_ meta: YGClashSnapshotMeta?) -> String? {
+        guard let meta else { return nil }
+        return "已离线固化 \(meta.ruleCount.formatted()) 条规则（直连 \(meta.directCount.formatted()) · 代理 \(meta.proxyCount.formatted())）· \(Self.snapshotSummaryDateFormatter.string(from: meta.syncedAt))"
     }
 
     private func option(_ node: VPNNode) -> VPNNodeOption {
@@ -279,7 +348,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             regionCode: node.regionCode,
             protocolSummary: node.profile?.tunnelAddressSummary,
             isCloudManaged: node.isCloudManaged == true,
-            cloudStatus: node.cloudStatus
+            cloudStatus: node.cloudStatus,
+            groupName: node.groupName,
+            monthlyQuotaBytes: node.monthlyQuotaBytes,
+            monthlyTraffic: node.monthlyTraffic
         )
     }
 
@@ -287,7 +359,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         let fresh = latest.hasFreshHandshake(at: Date())
         let phase: VPNConnectionPhase
         let description: String
-        if pendingNodeID != nil {
+        if pendingSubscriptionID != nil || switchingSubscriptionID != nil {
+            phase = .connecting
+            description = "正在切换订阅…"
+        } else if pendingNodeID != nil {
             phase = .connecting
             description = "正在切换节点…"
         } else if restartRequested || retryTask != nil {
@@ -326,7 +401,22 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         let verified = phase == .connected
         let title = message ?? lastProblem ?? description
         let node = catalog.selected
-        let selectedCanConnect = node?.profile != nil && node?.isMaintenance != true
+        let activeSubID = subscriptionStore.state.activeSubscriptionID
+        let isCompanyActive = activeSubID == YGSubscriptionID.companyAssigned
+        let selectedCanConnect: Bool = {
+            if isCompanyActive {
+                return node?.profile != nil && node?.isMaintenance != true
+            }
+            return activeSubscriptionParsed != nil || subscriptionStore.subscription(id: activeSubID) != nil
+        }()
+        let orderedSubs = subscriptionStore.orderedSubscriptions(
+            companyNodeCount: catalog.nodes.count,
+            companyUsage: buildCompanySubscriptionUsage()
+        )
+        let savedSelections = subscriptionStore.savedGroupSelections(for: activeSubID)
+        let collapsedSet = Set(subscriptionStore.state.collapsedGroups[activeSubID] ?? [])
+        let categoryFilter = YGProxyGroupCategory(rawValue: subscriptionStore.state.proxyCategoryFilter) ?? .all
+        let sortMode = subscriptionStore.state.proxySortMode
         panelModel.state = VPNPanelState(
             status: title,
             nodes: catalog.nodes.map(option),
@@ -335,7 +425,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             profileError: profileReadError,
             phase: phase,
             shouldDisconnect: tunnelActive || status == .disconnecting || retryTask != nil,
-            canToggle: !applyingSettings && message == nil && status != .disconnecting && (tunnelActive || selectedCanConnect),
+            canToggle: !applyingSettings && message == nil && status != .disconnecting && switchingSubscriptionID == nil && (tunnelActive || selectedCanConnect),
             canManageNodes: canManageNodes,
             exitIP: verified ? latest.exitIP : nil,
             latencyMS: fresh ? latest.latencyMS.flatMap { $0 > 0 ? $0 : nil } : nil,
@@ -354,8 +444,22 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             tunActive: localTunnel?.isTunActive ?? false,
             tunHelperInstalled: tunHelperReady,
             clashSnapshotSummary: formatSnapshotSummary(clashSnapshotMeta),
-            tunnelAddressSummary: node?.profile?.tunnelAddressSummary,
-            account: buildAccountUIState()
+            tunnelAddressSummary: isCompanyActive ? node?.profile?.tunnelAddressSummary : nil,
+            account: buildAccountUIState(),
+            subscriptions: orderedSubs,
+            activeSubscriptionID: activeSubID,
+            activeSubscriptionParsed: isCompanyActive ? nil : activeSubscriptionParsed,
+            liveProxyGroups: liveProxyGroups,
+            savedGroupSelections: savedSelections,
+            proxyDelays: proxyDelays,
+            measuringProxyGroups: measuringProxyGroups,
+            measuringProxies: measuringProxies,
+            switchingSubscriptionID: switchingSubscriptionID,
+            refreshingSubscriptionIDs: refreshingSubscriptionIDs,
+            subscriptionError: subscriptionError,
+            collapsedProxyGroups: collapsedSet,
+            proxyCategoryFilter: categoryFilter,
+            proxySortMode: sortMode
         )
         if statusItem.button?.image == nil, let url = Bundle.main.url(forResource: "YGMenu", withExtension: "png"), let image = NSImage(contentsOf: url) {
             image.size = NSSize(width: 16, height: 16)
@@ -378,7 +482,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         guard button.title != text else { return }
         button.attributedTitle = NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            .font: NSFont.yg(12, weight: .medium, monospaced: true)
         ])
         statusItem.length = text.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
     }
@@ -400,6 +504,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     @objc private func togglePanel() {
         if NSApp.currentEvent?.type == .rightMouseUp, let button = statusItem.button {
             let menu = NSMenu()
+            menu.font = .yg(NSFont.menuFont(ofSize: 0).pointSize)
             let settings = menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "")
             settings.target = self
             if hasSystemTunnelPermission, !tunnelActive {
@@ -421,7 +526,13 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         guard let button = statusItem.button else { return }
         menuPanel.present(from: button)
         syncUIVisibility()
+        refreshLiveProxyGroupsIfSubscriptionConnected()
         triggerAutoSyncIfNeeded(minInterval: 10)
+    }
+
+    private func openSettingsPage(_ page: YGSettingsView.Page) {
+        panelModel.settingsPage = page
+        showSettings()
     }
 
     @objc private func showSettings() {
@@ -436,6 +547,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                                       onExportNode: exportNodePackage,
                                       onUpdateGeoData: updateGeoData,
                                       onImportYAML: importYAMLConfiguration,
+                                      onImportLocalConfig: { [weak self] in self?.importLocalConfigOrSubscription() },
                                       onImportYAMLRules: importYAMLRulesOnly,
                                       onLogin: performLogin,
                                       onSyncAccount: { [weak self] in
@@ -443,10 +555,62 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                                           return try await self.syncAccountNow(userInitiated: true)
                                       },
                                       onRevokeDevice: revokeAccountDevice,
+                                      onUpdateProfile: updateAccountProfile,
+                                      onChangePassword: changeAccountPassword,
                                       onLogoutAccount: signOutAccount,
                                       onToggleAutoSync: setAutoSyncOnLaunch,
                                       onRefreshNodes: { [weak self] in self?.refreshNodesFromUI() },
-                                      onAutoSyncRequested: { [weak self] in self?.triggerAutoSyncIfNeeded(minInterval: 10) })
+                                      onAutoSyncRequested: { [weak self] in self?.triggerAutoSyncIfNeeded(minInterval: 10) },
+                                      onDeleteGroup: deleteNodeGroup,
+                                      onSelectSubscription: { [weak self] in self?.selectSubscription($0) },
+                                      onImportRemoteSubscription: { [weak self] url, viaProxy in
+                                          guard let self else { throw YGSubscriptionError.storageFailure("窗口已关闭。") }
+                                          return try await self.importRemoteSubscription(urlString: url, viaProxy: viaProxy)
+                                      },
+                                      onImportLocalSubscription: { [weak self] in
+                                          guard let self else { return nil }
+                                          return try await self.importLocalSubscriptionFile()
+                                      },
+                                      onRefreshSubscription: { [weak self] id in
+                                          guard let self else { return }
+                                          try await self.refreshSubscription(id: id)
+                                      },
+                                      onRenameSubscription: { [weak self] id, name in
+                                          try self?.renameSubscription(id: id, name: name)
+                                      },
+                                      onDeleteSubscription: { [weak self] id in
+                                          try self?.deleteSubscription(id: id)
+                                      },
+                                      onToggleFetchViaProxy: { [weak self] id in
+                                          self?.toggleSubscriptionFetchViaProxy(id: id)
+                                      },
+                                      onRetryLoadSubscription: { [weak self] in
+                                          self?.retryLoadActiveSubscription()
+                                      },
+                                      onSelectProxyInGroup: { [weak self] group, proxy in
+                                          self?.selectProxyInGroup(group: group, proxy: proxy)
+                                      },
+                                      onMeasureProxyGroup: { [weak self] group, candidates in
+                                          self?.measureProxyGroup(group: group, candidates: candidates)
+                                      },
+                                      onMeasureSingleProxy: { [weak self] name in
+                                          self?.measureSingleProxy(name: name)
+                                      },
+                                      onToggleGroupCollapsed: { [weak self] groupName in
+                                          self?.toggleGroupCollapsed(groupName)
+                                      },
+                                      onSetProxyCategoryFilter: { [weak self] category in
+                                          self?.setProxyCategoryFilter(category)
+                                      },
+                                      onSetProxySortMode: { [weak self] mode in
+                                          self?.setProxySortMode(mode)
+                                      },
+                                      onSettingsSectionChanged: { [weak self] section in
+                                          self?.subscriptionStore.setLastNavigation(settingsTab: section.title)
+                                      },
+                                      onProxiesPageAppeared: { [weak self] in
+                                          self?.refreshLiveProxyGroupsIfSubscriptionConnected()
+                                      })
             let window = NSWindow(contentViewController: NSHostingController(rootView: view))
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
             window.titleVisibility = .hidden
@@ -457,18 +621,26 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             window.isOpaque = false
             window.backgroundColor = .clear
             window.isMovableByWindowBackground = true
-            window.contentMinSize = NSSize(width: 620, height: 356)
-            let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
-            window.setContentSize(NSSize(width: min(650, visible.width - 48), height: min(364, visible.height - 56)))
-            window.center()
+            window.contentMinSize = NSSize(width: 640, height: 420)
+            if !window.setFrameUsingName("YGMainWindowV5") {
+                let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
+                window.setContentSize(NSSize(width: min(740, visible.width - 48), height: min(500, visible.height - 56)))
+                window.center()
+            }
             window.setFrameAutosaveName("YGMainWindowV5")
             window.isReleasedWhenClosed = false
             NotificationCenter.default.addObserver(self, selector: #selector(syncUIVisibility), name: NSWindow.willCloseNotification, object: window)
             settingsWindow = window
         }
         bringForward()
+        if settingsWindow?.isMiniaturized == true {
+            settingsWindow?.deminiaturize(nil)
+        }
         settingsWindow?.makeKeyAndOrderFront(nil)
         syncUIVisibility()
+        if panelModel.settingsPage == .proxies {
+            refreshLiveProxyGroupsIfSubscriptionConnected()
+        }
         triggerAutoSyncIfNeeded(minInterval: 10)
     }
 
@@ -517,9 +689,14 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     regionCode: node.regionCode ?? option(node).resolvedRegionCode,
                     status: node.cloudStatus ?? "online",
                     protocols: protocols,
-                    isSelected: node.id == catalog.selectedID
+                    isSelected: node.id == catalog.selectedID,
+                    monthlyQuotaBytes: node.monthlyQuotaBytes,
+                    monthlyTraffic: node.monthlyTraffic
                 )
             }
+
+        let resolvedAvatarID = session.avatarId.isEmpty ? (session.user.avatarId ?? "") : session.avatarId
+        let resolvedMonthlyTraffic = session.monthlyTraffic ?? session.user.monthlyTraffic
 
         return YGAccountUIState(
             state: session.sessionExpired ? .expired : .signedIn,
@@ -527,6 +704,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             email: session.user.email ?? "",
             role: session.user.roleDisplayName,
             isAdmin: session.user.isAdminUser,
+            avatarId: resolvedAvatarID,
+            monthlyTraffic: resolvedMonthlyTraffic,
             serverURL: session.serverURL,
             serverHost: YGAuthClient.displayHost(for: session.serverURL),
             syncVersion: session.syncVersion,
@@ -596,6 +775,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     self.stopPeriodicSync()
                     break
                 }
+                await self.flushCloudTrafficAsync(minimumTotalBytes: 65_536)
                 self.triggerAutoSyncIfNeeded(minInterval: 55)
             }
         }
@@ -619,10 +799,15 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func refreshAccountFromPopover() {
-        guard authSession != nil else { return }
+        let serverURL = authSession?.serverURL ?? YGAuthClient.savedServerURL
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = try? await self.syncAccountNow(userInitiated: true)
+            if let session = self.authSession, !session.sessionExpired {
+                _ = try? await self.syncAccountNow(userInitiated: true)
+            }
+            self.measureNodes(true)
+            self.refreshLiveProxyGroupsIfSubscriptionConnected()
+            await YGAppUpdater.shared.checkForUpdates(serverURL: serverURL, userInitiated: true)
         }
     }
 
@@ -670,6 +855,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 let (updatedSession, syncResponse) = try await self.authClient.sync(session: currentSession)
                 self.authSession = updatedSession
                 self.lastAutoSyncAt = Date()
+                YGAppUpdater.shared.applyServerRelease(syncResponse.latestRelease)
 
                 let previousNodes = self.catalog.nodes
                 let previousSelectedID = self.catalog.selectedID
@@ -680,8 +866,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     keepCurrentSelection: self.tunnelActive || self.retryTask != nil
                 )
 
-                try self.store.save(updatedCatalog)
-                self.catalog = updatedCatalog
+                if updatedCatalog.nodes != self.catalog.nodes || updatedCatalog.selectedID != self.catalog.selectedID {
+                    try self.store.save(updatedCatalog)
+                    self.catalog = updatedCatalog
+                }
 
                 let currentIDs = Set(updatedCatalog.nodes.map(\.id))
                 let affectedIDs = updatedCatalog.nodes.compactMap { node -> String? in
@@ -694,12 +882,47 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     self.lineReadings[staleID] = nil
                 }
 
+                let subReconcile = await self.subscriptionStore.reconcileCloudSubscriptions(syncResponse.subscriptions)
+                var activeSubReloadedForHotReconnect = false
+                if subReconcile.activeSubRevoked {
+                    self.bumpConnectionGeneration()
+                    self.activeSubscriptionParsed = nil
+                    self.liveProxyGroups = [:]
+                    self.proxyDelays = [:]
+                    self.refreshPreviewSnapshotCache()
+                } else if subReconcile.activeSubUpdated {
+                    let currentSubID = self.subscriptionStore.state.activeSubscriptionID
+                    let parseGen = self.connectionGeneration
+                    let reloadedParsed = try? await self.subscriptionStore.parsedSubscription(for: currentSubID)
+                    if parseGen == self.connectionGeneration,
+                       self.subscriptionStore.state.activeSubscriptionID == currentSubID,
+                       self.subscriptionStore.subscription(id: currentSubID) != nil {
+                        self.activeSubscriptionParsed = reloadedParsed
+                        self.refreshPreviewSnapshotCache()
+                        activeSubReloadedForHotReconnect = (reloadedParsed != nil)
+                    }
+                }
+
                 let activeConnection = self.tunnelActive || self.retryTask != nil
-                if summary.activeNodeRevoked && activeConnection {
+                let runningCompanyMode = self.subscriptionStore.state.activeSubscriptionID == YGSubscriptionID.companyAssigned
+                if subReconcile.activeSubRevoked {
+                    if activeConnection && (self.localTunnel?.isSubscriptionMode == true) {
+                        self.disconnectForCloudRevocation(reason: "当前公司订阅已被管理员收回，已断开并回退至「公司分配」。")
+                    } else {
+                        self.nodeNotice = "当前公司订阅已被管理员收回，已回退至「公司分配」。"
+                    }
+                } else if subReconcile.activeSubUpdated && activeSubReloadedForHotReconnect && activeConnection && (self.localTunnel?.isSubscriptionMode == true) {
+                    if self.switchingSubscriptionID == nil && !self.applyingSettings && self.message == nil && self.wantsConnection {
+                        self.reconnectActiveConnection(notice: "当前公司订阅已更新，正在无缝重连…")
+                    } else {
+                        self.nodeNotice = "当前公司订阅已更新，重新连接后生效。"
+                    }
+                } else if runningCompanyMode && summary.activeNodeRevoked && activeConnection {
                     self.disconnectForCloudRevocation(reason: "当前节点已被管理员停用或收回，已自动断开。")
-                } else if summary.activeNodeInMaintenance && activeConnection {
+                } else if runningCompanyMode && summary.activeNodeInMaintenance && activeConnection {
                     self.disconnectForCloudRevocation(reason: "当前节点已进入维护状态，已自动断开。")
-                } else if !summary.activeNodeRevoked
+                } else if runningCompanyMode
+                    && !summary.activeNodeRevoked
                     && !summary.activeNodeInMaintenance
                     && activeConnection
                     && affectedIDs.contains(previousSelectedID) {
@@ -714,11 +937,13 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                         self.nodeNotice = "当前节点的云端配置已更新，重新连接后生效。"
                     }
                 } else if userInitiated {
-                    if summary.totalCloudNodes == 0 {
-                        self.nodeNotice = "已同步（v\(syncResponse.syncVersion)）：管理员暂未分配可用节点"
+                    let cloudSubCount = syncResponse.subscriptions.count
+                    let subSuffix = cloudSubCount > 0 ? " · \(cloudSubCount) 个公司订阅" : ""
+                    if summary.totalCloudNodes == 0 && cloudSubCount == 0 {
+                        self.nodeNotice = "已同步（v\(syncResponse.syncVersion)）：管理员暂未分配可用节点或订阅"
                     } else {
                         let maintenanceText = summary.maintenanceCount > 0 ? "，\(summary.maintenanceCount) 个维护中" : ""
-                        self.nodeNotice = "已同步云端节点（v\(syncResponse.syncVersion) · \(summary.onlineCount) 个可用\(maintenanceText)）"
+                        self.nodeNotice = "已同步（v\(syncResponse.syncVersion) · \(summary.onlineCount) 个节点可用\(maintenanceText)\(subSuffix)）"
                     }
                 }
 
@@ -751,6 +976,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     } ?? false
                     var updatedCatalog = self.catalog
                     let activeCloudRemoved = updatedCatalog.clearCloudNodes()
+                    let activeCloudSubRemoved = self.subscriptionStore.clearCloudSubscriptions()
+                    if activeCloudSubRemoved {
+                        self.bumpConnectionGeneration()
+                        self.switchingSubscriptionID = nil
+                        self.pendingSubscriptionID = nil
+                        self.activeSubscriptionParsed = nil
+                        self.liveProxyGroups = [:]
+                        self.proxyDelays = [:]
+                        self.refreshPreviewSnapshotCache()
+                    }
                     if updatedCatalog.nodes != self.catalog.nodes || updatedCatalog.selectedID != self.catalog.selectedID {
                         try? self.store.save(updatedCatalog)
                         self.catalog = updatedCatalog
@@ -764,7 +999,9 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     }
                     self.accountErrorMessage = error.localizedDescription
                     let activeConnection = self.tunnelActive || self.retryTask != nil
-                    if (activeCloudRemoved || pendingCloudRemoved) && activeConnection {
+                    let shouldDisconnect = (activeCloudSubRemoved && self.localTunnel?.isSubscriptionMode == true)
+                        || ((activeCloudRemoved || pendingCloudRemoved) && self.localTunnel?.isSubscriptionMode != true)
+                    if shouldDisconnect && activeConnection {
                         self.disconnectForCloudRevocation(reason: Self.revocationReason(for: authError, disconnected: true))
                     } else {
                         self.nodeNotice = Self.revocationReason(for: authError, disconnected: false)
@@ -815,7 +1052,251 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
     }
 
+    private func updateAccountProfile(username: String?, avatarId: String?) async throws {
+        guard let currentSession = authSession else {
+            throw YGAuthError.sessionExpired
+        }
+        let previousUsername = currentSession.user.username
+        do {
+            let updatedSession = try await authClient.updateProfile(
+                username: username,
+                avatarId: avatarId,
+                session: currentSession
+            )
+            if YGAuthClient.rememberAccount,
+               YGAuthClient.rememberedIdentifier.caseInsensitiveCompare(previousUsername) == .orderedSame,
+               updatedSession.user.username != previousUsername {
+                YGAuthClient.rememberedIdentifier = updatedSession.user.username
+            }
+            authSession = updatedSession
+            accountErrorMessage = nil
+            render()
+        } catch {
+            if let reloaded = authClient.loadSession(), reloaded.sessionExpired {
+                authSession = reloaded
+                stopPeriodicSync()
+                accountErrorMessage = error.localizedDescription
+                render()
+            }
+            throw error
+        }
+    }
+
+    private func changeAccountPassword(currentPassword: String, newPassword: String) async throws -> Int {
+        guard let currentSession = authSession else {
+            throw YGAuthError.sessionExpired
+        }
+        do {
+            let (updatedSession, revokedOtherDevices) = try await authClient.changePassword(
+                currentPassword: currentPassword,
+                newPassword: newPassword,
+                session: currentSession
+            )
+            authSession = updatedSession
+            accountErrorMessage = nil
+            render()
+            return revokedOtherDevices
+        } catch {
+            if let authError = error as? YGAuthError, authError.isTerminalRevocation {
+                if let reloaded = authClient.loadSession() {
+                    authSession = reloaded
+                }
+                stopPeriodicSync()
+                accountErrorMessage = error.localizedDescription
+                render()
+            }
+            throw error
+        }
+    }
+
+    // MARK: - Cloud Traffic Incremental Reporting
+
+    private struct PendingTrafficSnapshot {
+        let nodeID: String
+        let rxDelta: UInt64
+        let txDelta: UInt64
+        let previousReportedRx: UInt64
+        let previousReportedTx: UInt64
+        let nextReportedRx: UInt64
+        let nextReportedTx: UInt64
+        let session: YGAuthSession
+    }
+
+    private func currentTunnelTrafficTotals() -> (rx: UInt64, tx: UInt64) {
+        if let tunnel = localTunnel {
+            let totals = tunnel.currentTrafficTotals
+            return (max(totals.rxBytes, latest.rxBytes ?? 0), max(totals.txBytes, latest.txBytes ?? 0))
+        }
+        return (latest.rxBytes ?? 0, latest.txBytes ?? 0)
+    }
+
+    private func resetTrafficTracking(for node: VPNNode?) {
+        trafficSessionNodeID = (node?.isCloudManaged == true) ? node?.id : nil
+        reportedRxBytes = 0
+        reportedTxBytes = 0
+    }
+
+    private func capturePendingCloudTraffic(
+        minimumTotalBytes: UInt64,
+        allowWhileReporting: Bool = false
+    ) -> PendingTrafficSnapshot? {
+        guard (allowWhileReporting || !isReportingTraffic),
+              let session = authSession,
+              !session.sessionExpired,
+              let nodeID = trafficSessionNodeID,
+              catalog.nodes.first(where: { $0.id == nodeID })?.isCloudManaged == true else {
+            return nil
+        }
+        let current = currentTunnelTrafficTotals()
+        let rxDelta = current.rx >= reportedRxBytes ? (current.rx - reportedRxBytes) : current.rx
+        let txDelta = current.tx >= reportedTxBytes ? (current.tx - reportedTxBytes) : current.tx
+        let (totalDelta, overflow) = rxDelta.addingReportingOverflow(txDelta)
+        let safeTotal = overflow ? UInt64.max : totalDelta
+        guard safeTotal > 0, safeTotal >= minimumTotalBytes else {
+            return nil
+        }
+        let snapshot = PendingTrafficSnapshot(
+            nodeID: nodeID,
+            rxDelta: rxDelta,
+            txDelta: txDelta,
+            previousReportedRx: reportedRxBytes,
+            previousReportedTx: reportedTxBytes,
+            nextReportedRx: current.rx,
+            nextReportedTx: current.tx,
+            session: session
+        )
+        reportedRxBytes = current.rx
+        reportedTxBytes = current.tx
+        return snapshot
+    }
+
+    private func applyTrafficReportSuccess(
+        nodeID: String,
+        updatedSession: YGAuthSession,
+        userMonthly: YGTrafficTotals?,
+        nodeMonthly: YGNodeTrafficSummary?
+    ) {
+        if var current = authSession, current.user.id == updatedSession.user.id {
+            current.accessToken = updatedSession.accessToken
+            current.refreshToken = updatedSession.refreshToken
+            if let userMonthly {
+                current.monthlyTraffic = userMonthly
+                current.user = current.user.withMonthlyTraffic(userMonthly)
+            }
+            authSession = current
+        }
+        if let nodeMonthly {
+            catalog.updateNodeTraffic(nodeID: nodeID, monthlyTraffic: nodeMonthly)
+        }
+        render()
+    }
+
+    private func rollbackTrafficWatermarkIfUnchanged(_ snapshot: PendingTrafficSnapshot) {
+        if trafficSessionNodeID == snapshot.nodeID,
+           reportedRxBytes == snapshot.nextReportedRx,
+           reportedTxBytes == snapshot.nextReportedTx {
+            reportedRxBytes = snapshot.previousReportedRx
+            reportedTxBytes = snapshot.previousReportedTx
+        }
+    }
+
+    private func flushCloudTrafficAsync(minimumTotalBytes: UInt64, allowWhileReporting: Bool = false) async {
+        guard let snapshot = capturePendingCloudTraffic(
+            minimumTotalBytes: minimumTotalBytes,
+            allowWhileReporting: allowWhileReporting
+        ) else {
+            return
+        }
+        let ownedReportingFlag = !isReportingTraffic
+        if ownedReportingFlag {
+            isReportingTraffic = true
+        }
+        defer {
+            if ownedReportingFlag {
+                isReportingTraffic = false
+            }
+        }
+        do {
+            let (updatedSession, userMonthly, nodeMonthly) = try await authClient.reportTraffic(
+                nodeId: snapshot.nodeID,
+                rxDelta: snapshot.rxDelta,
+                txDelta: snapshot.txDelta,
+                session: snapshot.session
+            )
+            applyTrafficReportSuccess(
+                nodeID: snapshot.nodeID,
+                updatedSession: updatedSession,
+                userMonthly: userMonthly,
+                nodeMonthly: nodeMonthly
+            )
+        } catch {
+            rollbackTrafficWatermarkIfUnchanged(snapshot)
+            if let reloaded = authClient.loadSession(), reloaded.sessionExpired {
+                authSession = reloaded
+                stopPeriodicSync()
+                render()
+            }
+        }
+    }
+
+    private func flushCloudTrafficInBackground(minimumTotalBytes: UInt64 = 1) {
+        guard let snapshot = capturePendingCloudTraffic(
+            minimumTotalBytes: minimumTotalBytes,
+            allowWhileReporting: true
+        ) else {
+            return
+        }
+        let ownedReportingFlag = !isReportingTraffic
+        if ownedReportingFlag {
+            isReportingTraffic = true
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if ownedReportingFlag {
+                    self.isReportingTraffic = false
+                }
+            }
+            do {
+                let (updatedSession, userMonthly, nodeMonthly) = try await self.authClient.reportTraffic(
+                    nodeId: snapshot.nodeID,
+                    rxDelta: snapshot.rxDelta,
+                    txDelta: snapshot.txDelta,
+                    session: snapshot.session
+                )
+                self.applyTrafficReportSuccess(
+                    nodeID: snapshot.nodeID,
+                    updatedSession: updatedSession,
+                    userMonthly: userMonthly,
+                    nodeMonthly: nodeMonthly
+                )
+            } catch {
+                self.rollbackTrafficWatermarkIfUnchanged(snapshot)
+                if let reloaded = self.authClient.loadSession(), reloaded.sessionExpired {
+                    self.authSession = reloaded
+                    self.stopPeriodicSync()
+                    self.render()
+                }
+            }
+        }
+    }
+
+    private func flushCloudTrafficOnTerminate() {
+        guard let snapshot = capturePendingCloudTraffic(minimumTotalBytes: 1, allowWhileReporting: true) else {
+            return
+        }
+        authClient.reportTrafficSynchronouslyOnTerminate(
+            nodeId: snapshot.nodeID,
+            rxDelta: snapshot.rxDelta,
+            txDelta: snapshot.txDelta,
+            session: snapshot.session,
+            timeout: 1.2
+        )
+    }
+
     private func signOutAccount() async {
+        await flushCloudTrafficAsync(minimumTotalBytes: 1, allowWhileReporting: true)
+        resetTrafficTracking(for: nil)
         stopPeriodicSync()
         activeSyncTask?.cancel()
         activeSyncTask = nil
@@ -828,8 +1309,21 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
 
         var updatedCatalog = catalog
         let activeCloudRemoved = updatedCatalog.clearCloudNodes()
-        if activeCloudRemoved && (tunnelActive || retryTask != nil) {
-            disconnectActiveTunnel(notice: "已退出账号并断开云端节点连接。")
+        let activeCloudSubRemoved = subscriptionStore.clearCloudSubscriptions()
+        bumpConnectionGeneration()
+        switchingSubscriptionID = nil
+        pendingSubscriptionID = nil
+        if activeCloudSubRemoved {
+            activeSubscriptionParsed = nil
+            liveProxyGroups = [:]
+            proxyDelays = [:]
+            refreshPreviewSnapshotCache()
+        }
+        let runningSubMode = localTunnel?.isSubscriptionMode == true
+        if activeCloudSubRemoved && runningSubMode && (tunnelActive || retryTask != nil) {
+            disconnectActiveTunnel(notice: "已退出账号并断开公司订阅连接。")
+        } else if activeCloudRemoved && !runningSubMode && (tunnelActive || retryTask != nil) {
+            disconnectActiveTunnel(notice: "已退出账号并断开公司分配节点连接。")
         }
         try? store.save(updatedCatalog)
         catalog = updatedCatalog
@@ -841,7 +1335,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func disconnectActiveTunnel(notice: String?) {
+        bumpConnectionGeneration()
+        subscriptionStore.setWasConnected(false)
+        flushCloudTrafficInBackground(minimumTotalBytes: 1)
         pendingNodeID = nil
+        pendingSubscriptionID = nil
+        switchingSubscriptionID = nil
         fallbackNodeID = nil
         restartRequested = false
         wantsConnection = false
@@ -872,7 +1371,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         clashSnapshotMeta = meta
         refreshPreviewSnapshotCache()
         render()
-        if let tunnel = localTunnel, panelModel.settings.mode == "rule", panelModel.settings.ruleSource == .clashSnapshot {
+        if let tunnel = localTunnel,
+           !tunnel.isSubscriptionMode,
+           panelModel.settings.mode == "rule",
+           panelModel.settings.ruleSource == .clashSnapshot {
             try await tunnel.apply(panelModel.settings)
             render()
         }
@@ -1010,27 +1512,6 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
     }
 
-    private func quickToggleTun() {
-        guard !applyingSettings, switchingID == nil else { return }
-        var updated = panelModel.settings
-        updated.tunEnabled.toggle()
-        Task {
-            do {
-                if updated.tunEnabled && !tunHelperReady {
-                    let reachable = await YGTunHelper.isHelperReachable()
-                    tunHelperReady = reachable
-                    if !reachable {
-                        guard confirmTunHelperInstall() else { return }
-                        try await installTunHelper()
-                    }
-                }
-                try await applySettings(updated)
-            } catch {
-                showError("切换 TUN 模式失败", error)
-            }
-        }
-    }
-
     private func confirmTunHelperInstall() -> Bool {
         bringForward()
         let alert = NSAlert()
@@ -1043,7 +1524,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func applySettings(_ settings: YGSettings) async throws {
-        guard switchingID == nil, !applyingSettings else { throw YGTunnelError("请等节点切换完成后再应用设置。") }
+        guard switchingID == nil, switchingSubscriptionID == nil, !applyingSettings else { throw YGTunnelError("请等切换完成后再应用设置。") }
         applyingSettings = true
         render()
         defer { applyingSettings = false; render() }
@@ -1061,7 +1542,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 throw YGTunHelperError.helperNotInstalled
             }
         }
-        if let tunnel = localTunnel { try await tunnel.apply(settings) }
+        if let tunnel = localTunnel {
+            try await tunnel.apply(settings)
+            if tunnel.isSubscriptionMode {
+                scheduleRefreshLiveProxyGroups(for: tunnel)
+            }
+        }
         do {
             if localTunnel != nil {
                 if settings.systemProxyEnabled,
@@ -1091,6 +1577,15 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             && connection.status == .disconnected
         lastStatus = connection.status
         if connection.status != .invalid { waitingForStart = false }
+        if connection.status == .connected {
+            subscriptionStore.setWasConnected(true)
+        } else if failedToStart {
+            subscriptionStore.setWasConnected(false)
+        }
+        if status == .disconnected, pendingSubscriptionID != nil, localTunnel == nil {
+            continueSwitch()
+            return
+        }
         if status == .disconnected, let id = pendingNodeID, localTunnel == nil {
             pendingNodeID = nil
             selectStoredNode(id)
@@ -1189,6 +1684,42 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         importSingleConfigFile(from: url, revealMenuPanel: false)
     }
 
+    /// Used by signed-out empty state and login sheet: routes `.yaml/.yml` through the full subscription importer
+    /// so Clash/Mihomo profiles keep their proxy groups & rules intact instead of being flattened into single nodes.
+    private func importLocalConfigOrSubscription() {
+        guard canManageNodes else { return }
+        let panel = NSOpenPanel()
+        panel.title = "导入本地配置"
+        panel.message = "支持完整 Clash / Mihomo 订阅（.yaml / .yml）以及单节点配置（.conf / .ygnode）。"
+        panel.prompt = "导入"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = Self.allowedConfigTypes(includeYAML: true)
+        let shouldReopenMenuPanel = menuPanel.isVisible
+        menuPanel.dismiss()
+        bringForward()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if Self.isYAMLFile(url) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let record = try await self.subscriptionStore.importLocalFile(at: url)
+                    self.subscriptionError = nil
+                    self.selectSubscription(record.id)
+                    self.nodeNotice = "已导入订阅「\(record.name)」（\(record.proxyCount) 个节点 · \(record.groupCount) 个代理组）"
+                    self.render()
+                    if shouldReopenMenuPanel {
+                        self.showPanel()
+                    }
+                } catch {
+                    self.showError("导入本地订阅失败", error)
+                }
+            }
+            return
+        }
+        importSingleConfigFile(from: url, revealMenuPanel: shouldReopenMenuPanel)
+    }
+
     private func importYAMLRulesOnly() async throws {
         guard canManageNodes else { throw YGTunnelError("节点或设置正在更新，请稍后再试。") }
         let panel = NSOpenPanel()
@@ -1198,6 +1729,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = Self.allowedYAMLTypes()
+        menuPanel.dismiss()
         bringForward()
         guard panel.runModal() == .OK, let url = panel.url else {
             throw CancellationError()
@@ -1366,6 +1898,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 action: nil
             )
             checkbox.state = .on
+            checkbox.font = .yg(checkbox.font?.pointSize ?? NSFont.systemFontSize)
             checkbox.frame = NSRect(x: 0, y: 0, width: 380, height: 22)
             checkbox.sizeToFit()
             checkbox.frame.size.width = max(360, checkbox.frame.width)
@@ -1420,6 +1953,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             )
         }
 
+        let importGroup = VPNNodeCatalog.normalizedImportedGroupName(from: result.fileName)
         var updated = catalog
         let previousProfiles = Dictionary(uniqueKeysWithValues: catalog.nodes.map { ($0.id, $0.profile) })
         let changedID: String?
@@ -1444,17 +1978,26 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 profileURL: nil,
                 regionCode: region
             ))
-            try updated.saveYAMLNode(first, for: newID)
+            try updated.saveYAMLNode(first, for: newID, groupName: importGroup)
             changedID = newID
-            noticeSummary = "已导入节点「\(alias)」"
+            if let importGroup {
+                noticeSummary = "已导入节点「\(alias)」至分组「\(importGroup)」"
+            } else {
+                noticeSummary = "已导入节点「\(alias)」"
+            }
 
         case .batchAll:
-            let batch = try updated.importYAMLNodes(inputs, replaceMatchingNames: true)
+            let batch = try updated.importYAMLNodes(inputs, groupName: importGroup, replaceMatchingNames: true)
             changedID = batch.firstImportedNodeID
             var parts: [String] = []
             if batch.addedCount > 0 { parts.append("新增 \(batch.addedCount) 个节点") }
             if batch.updatedCount > 0 { parts.append("更新 \(batch.updatedCount) 个节点") }
-            noticeSummary = parts.isEmpty ? "已导入 \(inputs.count) 个节点" : "已" + parts.joined(separator: "、")
+            let actionText = parts.isEmpty ? "导入 \(inputs.count) 个节点" : parts.joined(separator: "、")
+            if let importGroup {
+                noticeSummary = "分组「\(importGroup)」已\(actionText)"
+            } else {
+                noticeSummary = "已" + actionText
+            }
         }
 
         let affectedIDs = updated.nodes.compactMap { node -> String? in
@@ -1502,9 +2045,50 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         panelModel.settings = nextSettings
         refreshPreviewSnapshotCache()
         render()
-        if let tunnel = localTunnel, nextSettings.mode == "rule" {
+        if let tunnel = localTunnel, !tunnel.isSubscriptionMode, nextSettings.mode == "rule" {
             try await tunnel.apply(nextSettings)
             render()
+        }
+    }
+
+    private func deleteNodeGroup(_ groupName: String) {
+        guard canManageNodes, switchingID == nil else { return }
+        let targetNodes = catalog.nodes.filter { $0.isCloudManaged != true && $0.groupName == groupName }
+        guard !targetNodes.isEmpty else { return }
+        let targetIDs = Set(targetNodes.map(\.id))
+        let disconnect = targetIDs.contains(catalog.selectedID) && (tunnelActive || retryTask != nil)
+        let reopen = menuPanel.isVisible
+        menuPanel.dismiss()
+        defer { if reopen { showPanel() } }
+        bringForward()
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "删除导入分组「\(groupName)」？"
+        alert.informativeText = disconnect
+            ? "将移除该分组内的 \(targetNodes.count) 个本地节点，并断开当前连接。不影响公司分配节点。"
+            : "将移除该分组内的 \(targetNodes.count) 个本地节点。不影响公司分配节点。"
+        alert.addButton(withTitle: "删除分组")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        var updated = catalog
+        let result = updated.removeImportedGroup(named: groupName)
+        guard result.removedCount > 0 else { return }
+        do {
+            try store.save(updated)
+            catalog = updated
+            for id in targetIDs {
+                lineReadings[id] = nil
+            }
+            if disconnect {
+                disconnectActiveTunnel(notice: "已删除分组「\(groupName)」并断开当前连接。")
+            } else {
+                nodeNotice = "已删除分组「\(groupName)」（\(result.removedCount) 个节点）。"
+                render()
+            }
+        } catch {
+            showError("无法删除分组", error)
         }
     }
 
@@ -1721,7 +2305,21 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         guard node.profile != nil else { return }
-        guard id != (pendingNodeID ?? catalog.selectedID) || (!tunnelActive && retryTask == nil) else { return }
+        let switchingFromSubscription = subscriptionStore.state.activeSubscriptionID != YGSubscriptionID.companyAssigned
+        let hadSwitchingSub = switchingSubscriptionID != nil || pendingSubscriptionID != nil
+        if switchingFromSubscription || hadSwitchingSub {
+            bumpConnectionGeneration()
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
+            subscriptionStore.setActiveSubscription(YGSubscriptionID.companyAssigned)
+            activeSubscriptionParsed = nil
+            liveProxyGroups = [:]
+            proxyDelays = [:]
+            subscriptionError = nil
+            refreshPreviewSnapshotCache()
+        }
+        guard switchingFromSubscription || hadSwitchingSub || id != (pendingNodeID ?? catalog.selectedID) || (!tunnelActive && retryTask == nil) else { return }
+        bumpConnectionGeneration()
         nodeNotice = nil
         if localTunnel == nil && tunnelActive {
             pendingNodeID = id
@@ -1730,13 +2328,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         if localTunnel != nil || retryTask != nil {
-            if fallbackNodeID == nil { fallbackNodeID = catalog.selectedID }
+            if !switchingFromSubscription && fallbackNodeID == nil { fallbackNodeID = catalog.selectedID }
             retryTask?.cancel()
             retryTask = nil
             restartRequested = false
             wantsConnection = true
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
             pendingNodeID = id
             if let tunnel = localTunnel {
+                flushCloudTrafficInBackground(minimumTotalBytes: 1)
                 render()
                 tunnel.stop(.nodeSwitch)
             } else {
@@ -1749,6 +2350,49 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func continueSwitch() {
+        if let targetSubID = pendingSubscriptionID {
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
+            retryCount = 0
+            confirmedThisSession = false
+            if targetSubID == YGSubscriptionID.companyAssigned {
+                guard let selected = catalog.selected, !selected.isMaintenance, let profile = selected.profile else {
+                    wantsConnection = false
+                    subscriptionStore.setWasConnected(false)
+                    nodeNotice = "已切换至「公司分配」，但当前没有可用节点。"
+                    render()
+                    return
+                }
+                startLocalTarget(.companyNode(nodeID: selected.id, profile: profile))
+            } else if let parsed = activeSubscriptionParsed {
+                startLocalTarget(.subscription(id: targetSubID, parsed: parsed))
+            } else {
+                let gen = bumpConnectionGeneration()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    do {
+                        let parsed = try await self.subscriptionStore.parsedSubscription(for: targetSubID)
+                        guard gen == self.connectionGeneration,
+                              self.wantsConnection,
+                              self.localTunnel == nil,
+                              self.subscriptionStore.state.activeSubscriptionID == targetSubID,
+                              self.subscriptionStore.subscription(id: targetSubID) != nil else {
+                            return
+                        }
+                        self.activeSubscriptionParsed = parsed
+                        self.refreshPreviewSnapshotCache()
+                        self.startLocalTarget(.subscription(id: targetSubID, parsed: parsed))
+                    } catch {
+                        guard gen == self.connectionGeneration else { return }
+                        self.wantsConnection = false
+                        self.subscriptionStore.setWasConnected(false)
+                        self.subscriptionError = error.localizedDescription
+                        self.render()
+                    }
+                }
+            }
+            return
+        }
         guard let id = pendingNodeID ?? fallbackNodeID,
               let profile = catalog.nodes.first(where: { $0.id == id })?.profile else { return }
         if pendingNodeID == nil {
@@ -1760,7 +2404,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         retryCount = 0
         confirmedThisSession = false
         selectStoredNode(id)
-        startLocal(profile)
+        startLocalTarget(.companyNode(nodeID: id, profile: profile))
     }
 
     private func saveNode(_ draft: VPNNodeDraft) throws {
@@ -1896,65 +2540,83 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func reconnectActiveConnection(notice: String?) {
-        guard message == nil, switchingID == nil, !applyingSettings, let selected = catalog.selected else { return }
-        if selected.isMaintenance {
-            let name = option(selected).displayName
-            nodeNotice = "「\(name)」正在维护中，暂不可连接。"
-            render()
-            return
+        guard message == nil, switchingID == nil, switchingSubscriptionID == nil, !applyingSettings else { return }
+        let activeSubID = subscriptionStore.state.activeSubscriptionID
+        if activeSubID == YGSubscriptionID.companyAssigned {
+            guard let selected = catalog.selected else { return }
+            if selected.isMaintenance {
+                let name = option(selected).displayName
+                nodeNotice = "「\(name)」正在维护中，暂不可连接。"
+                render()
+                return
+            }
+            guard selected.profile != nil else { return }
+        } else {
+            guard activeSubscriptionParsed != nil else { return }
         }
-        guard let profile = selected.profile else { return }
+        guard let target = activeConnectionTarget() else { return }
+        bumpConnectionGeneration()
         nodeNotice = notice
         retryTask?.cancel()
         retryTask = nil
         wantsConnection = true
         retryCount = 0
         if let tunnel = localTunnel {
+            flushCloudTrafficInBackground(minimumTotalBytes: 1)
             restartRequested = true
             message = "正在重连…"
             render()
             tunnel.stop(.reconnectButton)
         } else if tunnelActive {
-            if profile.hasWireGuardConfig {
-                pendingNodeID = selected.id
+            if case let .companyNode(nodeID, profile) = target, profile.hasWireGuardConfig {
+                pendingNodeID = nodeID
                 manager?.connection.stopVPNTunnel()
                 render()
             }
         } else {
-            startLocal(profile)
+            startLocalTarget(target)
         }
     }
 
     private func scheduleRecovery() {
-        guard wantsConnection, let selected = catalog.selected, selected.profile != nil, !selected.isMaintenance else { return }
+        guard wantsConnection else { return }
+        guard activeConnectionTarget() != nil else {
+            wantsConnection = false
+            subscriptionStore.setWasConnected(false)
+            return
+        }
         let manual = restartRequested
         restartRequested = false
         guard manual || (reconnectEnabled && (confirmedThisSession || retryCount < 3)) else {
             wantsConnection = false
+            subscriptionStore.setWasConnected(false)
             return
         }
         let delay = manual ? 0 : min(60, 2 << min(retryCount, 5))
         retryCount += 1
         lastProblem = delay == 0 ? "正在重连…" : "\(delay) 秒后重连"
+        let gen = connectionGeneration
         retryTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            guard let self, wantsConnection else { return }
+            guard let self, gen == self.connectionGeneration, wantsConnection else { return }
             retryTask = nil
+            guard localTunnel == nil else { return }
             guard manual || reconnectEnabled,
-                  let current = catalog.selected,
-                  !current.isMaintenance,
-                  let profile = current.profile else {
+                  let target = activeConnectionTarget() else {
                 wantsConnection = false
+                subscriptionStore.setWasConnected(false)
                 lastProblem = nil
                 render()
                 return
             }
-            startLocal(profile)
+            startLocalTarget(target)
         }
     }
 
     private func toggleConnection() {
-        if !tunnelActive && retryTask == nil, let selected = catalog.selected, selected.isMaintenance {
+        let activeSubID = subscriptionStore.state.activeSubscriptionID
+        let isCompanyActive = activeSubID == YGSubscriptionID.companyAssigned
+        if isCompanyActive, !tunnelActive && retryTask == nil, let selected = catalog.selected, selected.isMaintenance {
             let name = option(selected).displayName
             nodeNotice = "「\(name)」正在维护中，暂不可连接。"
             render()
@@ -1962,12 +2624,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         guard panelModel.state.canToggle else { return }
         nodeNotice = nil
-        if switchingID != nil { store.rememberSelection(catalog.selectedID) }
-        pendingNodeID = nil
-        fallbackNodeID = nil
-        restartRequested = false
-        wantsConnection = false
+        subscriptionError = nil
         if let retryTask {
+            bumpConnectionGeneration()
+            if switchingID != nil { store.rememberSelection(catalog.selectedID) }
+            pendingNodeID = nil
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
+            fallbackNodeID = nil
+            restartRequested = false
+            wantsConnection = false
+            subscriptionStore.setWasConnected(false)
             retryTask.cancel()
             self.retryTask = nil
             lastProblem = nil
@@ -1981,6 +2648,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 showError("恢复系统代理失败", error)
                 return
             }
+            bumpConnectionGeneration()
+            if switchingID != nil { store.rememberSelection(catalog.selectedID) }
+            pendingNodeID = nil
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
+            fallbackNodeID = nil
+            restartRequested = false
+            wantsConnection = false
+            subscriptionStore.setWasConnected(false)
+            flushCloudTrafficInBackground(minimumTotalBytes: 1)
             message = "正在断开…"
             render()
             let eventType = NSApp.currentEvent.map { String(describing: $0.type) } ?? "no-event"
@@ -1989,54 +2666,126 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         if tunnelActive {
+            bumpConnectionGeneration()
+            if switchingID != nil { store.rememberSelection(catalog.selectedID) }
+            pendingNodeID = nil
+            pendingSubscriptionID = nil
+            switchingSubscriptionID = nil
+            fallbackNodeID = nil
+            restartRequested = false
+            wantsConnection = false
+            subscriptionStore.setWasConnected(false)
             waitingForStart = false
             lastStatus = .disconnecting
             manager?.connection.stopVPNTunnel()
             render()
             return
         }
-        guard let selected = catalog.selected, !selected.isMaintenance, let profile = selected.profile else {
-            if let selected = catalog.selected, selected.isMaintenance {
-                let name = option(selected).displayName
-                nodeNotice = "「\(name)」正在维护中，暂不可连接。"
-                render()
-            }
+        if switchingID != nil { store.rememberSelection(catalog.selectedID) }
+        pendingNodeID = nil
+        pendingSubscriptionID = nil
+        switchingSubscriptionID = nil
+        fallbackNodeID = nil
+        restartRequested = false
+        if let target = activeConnectionTarget() {
+            bumpConnectionGeneration()
+            wantsConnection = true
+            confirmedThisSession = false
+            retryCount = 0
+            startLocalTarget(target)
             return
         }
-        wantsConnection = true
-        confirmedThisSession = false
-        retryCount = 0
-        startLocal(profile)
+        if !isCompanyActive {
+            let gen = bumpConnectionGeneration()
+            wantsConnection = true
+            confirmedThisSession = false
+            retryCount = 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let parsed = try await self.subscriptionStore.parsedSubscription(for: activeSubID)
+                    guard gen == self.connectionGeneration,
+                          self.wantsConnection,
+                          self.localTunnel == nil,
+                          self.subscriptionStore.state.activeSubscriptionID == activeSubID,
+                          self.subscriptionStore.subscription(id: activeSubID) != nil else {
+                        return
+                    }
+                    self.activeSubscriptionParsed = parsed
+                    self.refreshPreviewSnapshotCache()
+                    self.startLocalTarget(.subscription(id: activeSubID, parsed: parsed))
+                } catch {
+                    guard gen == self.connectionGeneration else { return }
+                    self.wantsConnection = false
+                    self.subscriptionStore.setWasConnected(false)
+                    self.subscriptionError = error.localizedDescription
+                    self.render()
+                }
+            }
+        } else if let selected = catalog.selected, selected.isMaintenance {
+            let name = option(selected).displayName
+            nodeNotice = "「\(name)」正在维护中，暂不可连接。"
+            render()
+        }
     }
 
-    private func startLocal(_ profile: VPNProfile) {
+    private func startLocalTarget(_ target: ConnectionTarget) {
+        guard localTunnel == nil else { return }
+        let launchGen = connectionGeneration
         lastProblem = nil
+        subscriptionError = nil
         let tunnel = YGMihomoEngine()
         tunnel.setUIVisible(menuPanel.isVisible || (settingsWindow?.isVisible == true))
         localTunnel = tunnel
+        switch target {
+        case .companyNode:
+            resetTrafficTracking(for: catalog.selected)
+        case .subscription:
+            resetTrafficTracking(for: nil)
+        }
         latest = YGMeasurement()
         samples.removeAll()
         measuredAt = nil
         rxRate = 0
         txRate = 0
         connectedSince = nil
-        let selectedID = catalog.selectedID
+        liveProxyGroups = [:]
+        proxyDelays = [:]
+        let selectedNodeID: String? = {
+            if case let .companyNode(nodeID, _) = target { return nodeID }
+            return nil
+        }()
+        let targetSubID: String? = {
+            if case let .subscription(subID, _) = target { return subID }
+            return nil
+        }()
         tunnel.onStatus = { [weak self, weak tunnel] sample in
-            guard let self, let tunnel, self.localTunnel === tunnel, self.pendingNodeID == nil else { return }
+            guard let self, let tunnel, self.localTunnel === tunnel,
+                  self.pendingNodeID == nil, self.pendingSubscriptionID == nil else { return }
             self.updateMetrics(sample)
             self.latest = sample
             if sample.hasFreshHandshake(at: Date()) && sample.exitIP?.isEmpty == false && self.connectedSince == nil {
-                if self.fallbackNodeID != nil {
+                if let selectedNodeID, self.fallbackNodeID != nil {
                     self.fallbackNodeID = nil
-                    self.store.rememberSelection(selectedID)
+                    self.store.rememberSelection(selectedNodeID)
                 }
                 if self.nodeNotice == Self.cloudConfigReconnectNotice
+                    || self.nodeNotice == "当前公司订阅已更新，正在无缝重连…"
                     || self.nodeNotice?.hasPrefix("连接超时：检测到本机开启了其他代理的 TUN 模式") == true {
                     self.nodeNotice = nil
                 }
                 self.connectedSince = Date()
                 self.confirmedThisSession = true
                 self.retryCount = 0
+                self.subscriptionStore.setWasConnected(true)
+                if let targetSubID {
+                    self.scheduleRefreshLiveProxyGroups(for: tunnel)
+                    self.scheduleDelayedProviderRefresh(
+                        for: tunnel,
+                        subscriptionID: targetSubID,
+                        generation: launchGen
+                    )
+                }
                 if self.panelModel.settings.systemProxyEnabled {
                     let mixed = sample.mixedPort.flatMap { $0 > 0 ? $0 : nil }
                     let socks = mixed ?? sample.socksPort.flatMap { $0 > 0 ? $0 : nil }
@@ -2077,18 +2826,27 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         tunnel.onStop = { [weak self, weak tunnel] problem in
             guard let self, let tunnel, self.localTunnel === tunnel else { return }
+            self.flushCloudTrafficInBackground(minimumTotalBytes: 1)
+            self.resetTrafficTracking(for: nil)
             do {
                 try self.clearAppliedSystemProxySync(timeout: 2.0)
             } catch {
                 self.showError("恢复系统代理失败", error)
             }
-            let switching = self.wantsConnection && self.switchingID != nil
+            let switching = self.wantsConnection && (self.switchingID != nil || self.pendingSubscriptionID != nil)
             self.localTunnel = nil
             self.latest = YGMeasurement()
             self.rxRate = 0
             self.txRate = 0
             self.samples.removeAll()
             self.connectedSince = nil
+            self.liveProxyGroups = [:]
+            self.measuringProxyGroups.removeAll()
+            self.measuringProxies.removeAll()
+            self.liveGroupsRefreshTask?.cancel()
+            self.liveGroupsRefreshTask = nil
+            self.delayedProviderReplayTask?.cancel()
+            self.delayedProviderReplayTask = nil
             self.statusTask?.cancel()
             self.message = nil
             self.lastProblem = problem
@@ -2096,6 +2854,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 self.continueSwitch()
                 return
             }
+            self.switchingSubscriptionID = nil
             self.scheduleRecovery()
             self.render()
         }
@@ -2139,27 +2898,62 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         render()
         Task {
             do {
-                try await tunnel.start(profile: profile, settings: panelModel.settings, nodeID: selectedID)
+                let controlPlaneURL = authSession?.serverURL ?? YGAuthClient.savedServerURL
+                switch target {
+                case let .companyNode(nodeID, profile):
+                    try await tunnel.start(
+                        profile: profile,
+                        settings: panelModel.settings,
+                        nodeID: nodeID,
+                        controlPlaneURL: controlPlaneURL
+                    )
+                case let .subscription(subID, parsed):
+                    let saved = subscriptionStore.savedGroupSelections(for: subID)
+                    try await tunnel.startSubscription(
+                        subscriptionID: subID,
+                        parsed: parsed,
+                        settings: panelModel.settings,
+                        savedGroupSelections: saved,
+                        controlPlaneURL: controlPlaneURL
+                    )
+                    if localTunnel === tunnel {
+                        await refreshLiveProxyGroups(for: tunnel)
+                    }
+                }
                 render()
             } catch let portError as YGPortBusyError {
                 if localTunnel === tunnel {
                     wantsConnection = false
+                    subscriptionStore.setWasConnected(false)
                     tunnel.failStart(portError)
                     await handlePortBusy(portError, retry: { [weak self = self] in
-                        guard let self else { return }
+                        guard let self,
+                              self.connectionGeneration == launchGen,
+                              self.localTunnel == nil else { return }
+                        if let subID = targetSubID,
+                           self.subscriptionStore.subscription(id: subID) == nil {
+                            return
+                        }
                         self.wantsConnection = true
-                        self.startLocal(profile)
+                        self.startLocalTarget(target)
                     })
                 }
             } catch let tunError as YGTunHelperError where tunError == .helperNotInstalled {
                 if localTunnel === tunnel {
                     wantsConnection = false
+                    subscriptionStore.setWasConnected(false)
                     tunnel.failStart(tunError)
                     if confirmTunHelperInstall() {
                         do {
                             try await installTunHelper()
+                            guard self.connectionGeneration == launchGen,
+                                  self.localTunnel == nil else { return }
+                            if let subID = targetSubID,
+                               self.subscriptionStore.subscription(id: subID) == nil {
+                                return
+                            }
                             wantsConnection = true
-                            startLocal(profile)
+                            startLocalTarget(target)
                         } catch {
                             showError("安装后台服务失败", error)
                         }
@@ -2167,13 +2961,549 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 }
             } catch {
                 if localTunnel === tunnel {
-                    let report = wantsConnection && switchingID == nil && !confirmedThisSession && retryCount == 0
-                    if report { wantsConnection = false }
+                    let report = wantsConnection && switchingID == nil && pendingSubscriptionID == nil && !confirmedThisSession && retryCount == 0
+                    if report {
+                        wantsConnection = false
+                        subscriptionStore.setWasConnected(false)
+                    }
                     tunnel.failStart(error)
                     if report { showError("连接失败", error) }
                 }
             }
         }
+    }
+
+    // MARK: - Subscriptions, Proxy Groups & State Persistence
+
+    private static func settingsSection(fromPersisted raw: String) -> YGSettingsSection? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return YGSettingsSection.allCases.first { $0.title == trimmed || $0.rawValue == trimmed }
+    }
+
+    private func restorePersistedUIState() {
+        let persisted = subscriptionStore.loadState()
+        panelModel.settingsPage = YGSettingsView.Page.fromPersisted(persisted.lastPage)
+        if let restoredSection = Self.settingsSection(fromPersisted: persisted.lastSettingsTab) {
+            panelModel.settingsScrollTarget = restoredSection
+        }
+    }
+
+    private func bindNavigationPersistence() {
+        navPersistCancellables.removeAll()
+        panelModel.$settingsPage
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] page in
+                guard let self else { return }
+                self.subscriptionStore.setLastNavigation(page: page.rawValue)
+                if page == .proxies {
+                    self.refreshLiveProxyGroupsIfSubscriptionConnected()
+                }
+            }
+            .store(in: &navPersistCancellables)
+        panelModel.$settingsScrollTarget
+            .dropFirst()
+            .compactMap { $0 }
+            .sink { [weak self] section in
+                self?.subscriptionStore.setLastNavigation(settingsTab: section.title)
+            }
+            .store(in: &navPersistCancellables)
+    }
+
+    private func loadActiveSubscriptionIfNeeded() async {
+        let activeID = subscriptionStore.state.activeSubscriptionID
+        guard activeID != YGSubscriptionID.companyAssigned else {
+            activeSubscriptionParsed = nil
+            subscriptionError = nil
+            refreshPreviewSnapshotCache()
+            return
+        }
+        guard subscriptionStore.subscription(id: activeID) != nil else {
+            subscriptionStore.setActiveSubscription(YGSubscriptionID.companyAssigned)
+            activeSubscriptionParsed = nil
+            subscriptionError = nil
+            refreshPreviewSnapshotCache()
+            return
+        }
+        let gen = connectionGeneration
+        do {
+            let parsed = try await subscriptionStore.parsedSubscription(for: activeID)
+            guard gen == connectionGeneration,
+                  subscriptionStore.state.activeSubscriptionID == activeID,
+                  subscriptionStore.subscription(id: activeID) != nil else {
+                return
+            }
+            activeSubscriptionParsed = parsed
+            subscriptionError = nil
+            refreshPreviewSnapshotCache()
+        } catch {
+            guard gen == connectionGeneration,
+                  subscriptionStore.state.activeSubscriptionID == activeID else {
+                return
+            }
+            activeSubscriptionParsed = nil
+            subscriptionError = error.localizedDescription
+            refreshPreviewSnapshotCache()
+        }
+    }
+
+    private func retryLoadActiveSubscription() {
+        let activeID = subscriptionStore.state.activeSubscriptionID
+        guard activeID != YGSubscriptionID.companyAssigned else { return }
+        subscriptionStore.invalidateCache(for: activeID)
+        subscriptionError = nil
+        render()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadActiveSubscriptionIfNeeded()
+            self.render()
+        }
+    }
+
+    private func activeConnectionTarget() -> ConnectionTarget? {
+        let activeID = subscriptionStore.state.activeSubscriptionID
+        if activeID == YGSubscriptionID.companyAssigned {
+            guard let selected = catalog.selected, !selected.isMaintenance, let profile = selected.profile else {
+                return nil
+            }
+            return .companyNode(nodeID: selected.id, profile: profile)
+        }
+        guard let parsed = activeSubscriptionParsed else { return nil }
+        return .subscription(id: activeID, parsed: parsed)
+    }
+
+    private func buildCompanySubscriptionUsage() -> YGSubscriptionUsage? {
+        let cloudNodes = catalog.nodes.filter { $0.isCloudManaged == true }
+        var totalUpload: UInt64 = 0
+        var totalDownload: UInt64 = 0
+        var totalQuota: UInt64 = 0
+        var hasAnyNodeTraffic = false
+        for node in cloudNodes {
+            if let mt = node.monthlyTraffic {
+                hasAnyNodeTraffic = true
+                totalUpload = totalUpload.addingReportingOverflow(mt.txBytes).partialValue
+                totalDownload = totalDownload.addingReportingOverflow(mt.rxBytes).partialValue
+                totalQuota = totalQuota.addingReportingOverflow(mt.monthlyQuotaBytes).partialValue
+            } else if let q = node.monthlyQuotaBytes, q > 0 {
+                totalQuota = totalQuota.addingReportingOverflow(q).partialValue
+            }
+        }
+        if !hasAnyNodeTraffic, let userTraffic = authSession?.monthlyTraffic ?? authSession?.user.monthlyTraffic {
+            totalUpload = userTraffic.txBytes
+            totalDownload = userTraffic.rxBytes
+        }
+        let expireAt = YGAuthClient.parseISO8601(authSession?.user.expiresAt)
+        if totalUpload == 0 && totalDownload == 0 && totalQuota == 0 && expireAt == nil {
+            return nil
+        }
+        return YGSubscriptionUsage(
+            uploadBytes: totalUpload,
+            downloadBytes: totalDownload,
+            totalBytes: totalQuota,
+            expireAt: expireAt
+        )
+    }
+
+    private func selectSubscription(_ id: String) {
+        guard startupComplete, !applyingSettings, switchingSubscriptionID == nil else { return }
+        guard id != subscriptionStore.state.activeSubscriptionID else { return }
+        guard id == YGSubscriptionID.companyAssigned || subscriptionStore.subscription(id: id) != nil else { return }
+
+        subscriptionError = nil
+        nodeNotice = nil
+
+        if id == YGSubscriptionID.companyAssigned {
+            applySubscriptionSelection(id: id, parsed: nil)
+            return
+        }
+
+        if let cached = subscriptionStore.cachedParsedSubscription(for: id) {
+            applySubscriptionSelection(id: id, parsed: cached)
+            return
+        }
+
+        let gen = bumpConnectionGeneration()
+        switchingSubscriptionID = id
+        render()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let parsed = try await self.subscriptionStore.parsedSubscription(for: id)
+                guard gen == self.connectionGeneration,
+                      self.switchingSubscriptionID == id,
+                      self.subscriptionStore.subscription(id: id) != nil else {
+                    return
+                }
+                self.switchingSubscriptionID = nil
+                self.applySubscriptionSelection(id: id, parsed: parsed)
+            } catch {
+                guard gen == self.connectionGeneration else { return }
+                self.switchingSubscriptionID = nil
+                self.subscriptionError = error.localizedDescription
+                self.render()
+            }
+        }
+    }
+
+    private func applySubscriptionSelection(id: String, parsed: YGYAMLSubscriptionParseResult?) {
+        bumpConnectionGeneration()
+        subscriptionStore.setActiveSubscription(id)
+        activeSubscriptionParsed = parsed
+        liveProxyGroups = [:]
+        proxyDelays = [:]
+        measuringProxyGroups.removeAll()
+        measuringProxies.removeAll()
+        subscriptionError = nil
+        refreshPreviewSnapshotCache()
+
+        let wasActive = localTunnel != nil || retryTask != nil || (tunnelActive && status != .disconnecting)
+        if wasActive {
+            retryTask?.cancel()
+            retryTask = nil
+            restartRequested = false
+            pendingNodeID = nil
+            fallbackNodeID = nil
+            wantsConnection = true
+            pendingSubscriptionID = id
+            switchingSubscriptionID = id
+            if let tunnel = localTunnel {
+                flushCloudTrafficInBackground(minimumTotalBytes: 1)
+                render()
+                tunnel.stop(.nodeSwitch)
+            } else if tunnelActive {
+                manager?.connection.stopVPNTunnel()
+                render()
+            } else {
+                continueSwitch()
+            }
+        } else {
+            render()
+        }
+    }
+
+    private func importRemoteSubscription(urlString: String, viaProxy: Bool) async throws -> YGSubscriptionRecord {
+        let localPort: Int? = {
+            guard viaProxy, localTunnel != nil else { return nil }
+            return latest.mixedPort ?? latest.httpPort ?? panelModel.settings.effectiveHTTPPort
+        }()
+        var record = try await subscriptionStore.importRemoteURL(urlString, viaProxyPort: localPort)
+        // Preserve user's "fetch via proxy" preference even when imported via direct fallback while disconnected.
+        if viaProxy && !record.fetchViaProxy {
+            subscriptionStore.updateState { state in
+                if let idx = state.subscriptions.firstIndex(where: { $0.id == record.id }) {
+                    state.subscriptions[idx].fetchViaProxy = true
+                }
+            }
+            record.fetchViaProxy = true
+        }
+        subscriptionError = nil
+        render()
+        return record
+    }
+
+    private func toggleSubscriptionFetchViaProxy(id: String) {
+        subscriptionStore.updateState { state in
+            guard let idx = state.subscriptions.firstIndex(where: { $0.id == id && $0.source == .localURL }) else { return }
+            state.subscriptions[idx].fetchViaProxy.toggle()
+        }
+        render()
+    }
+
+    private func importLocalSubscriptionFile() async throws -> YGSubscriptionRecord? {
+        let panel = NSOpenPanel()
+        panel.title = "导入本地 Clash / Mihomo 订阅"
+        panel.message = "选择完整的 .yaml 或 .yml 订阅配置文件（保留全部分流规则与代理组）。"
+        panel.prompt = "导入订阅"
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = Self.allowedYAMLTypes()
+        menuPanel.dismiss()
+        bringForward()
+        guard panel.runModal() == .OK, let url = panel.url else {
+            throw CancellationError()
+        }
+        let record = try await subscriptionStore.importLocalFile(at: url)
+        subscriptionError = nil
+        render()
+        return record
+    }
+
+    private func refreshSubscription(id: String) async throws {
+        if id == YGSubscriptionID.companyAssigned || subscriptionStore.subscription(id: id)?.source == .companyImported {
+            _ = try await syncAccountNow(userInitiated: true)
+            return
+        }
+        guard !refreshingSubscriptionIDs.contains(id) else { return }
+        guard let existing = subscriptionStore.subscription(id: id) else {
+            throw YGSubscriptionError.subscriptionNotFound
+        }
+        let previousHash = existing.contentHash
+        refreshingSubscriptionIDs.insert(id)
+        subscriptionError = nil
+        render()
+        defer {
+            refreshingSubscriptionIDs.remove(id)
+            render()
+        }
+        let proxyPort: Int? = {
+            guard existing.fetchViaProxy, localTunnel != nil else { return nil }
+            return latest.mixedPort ?? latest.httpPort ?? panelModel.settings.effectiveHTTPPort
+        }()
+        let updated = try await subscriptionStore.refreshRemoteSubscription(id: id, viaProxyPort: proxyPort)
+        if subscriptionStore.state.activeSubscriptionID == id,
+           subscriptionStore.subscription(id: id) != nil {
+            let parseGen = connectionGeneration
+            let refreshedParsed = try? await subscriptionStore.parsedSubscription(for: id)
+            guard parseGen == connectionGeneration,
+                  subscriptionStore.state.activeSubscriptionID == id,
+                  subscriptionStore.subscription(id: id) != nil else {
+                return
+            }
+            activeSubscriptionParsed = refreshedParsed
+            refreshPreviewSnapshotCache()
+            if updated.contentHash != previousHash && localTunnel?.isSubscriptionMode == true && wantsConnection {
+                reconnectActiveConnection(notice: "订阅「\(updated.name)」已更新，正在无缝重连…")
+            }
+        }
+        render()
+    }
+
+    private func renameSubscription(id: String, name: String) throws {
+        try subscriptionStore.renameSubscription(id: id, name: name)
+        render()
+    }
+
+    private func deleteSubscription(id: String) throws {
+        guard switchingSubscriptionID == nil, pendingSubscriptionID == nil else {
+            throw YGTunnelError("正在切换订阅，请等切换完成后再删除。")
+        }
+        let removedActive = try subscriptionStore.deleteLocalSubscription(id: id)
+        bumpConnectionGeneration()
+        if removedActive {
+            activeSubscriptionParsed = nil
+            liveProxyGroups = [:]
+            proxyDelays = [:]
+            refreshPreviewSnapshotCache()
+            if tunnelActive || retryTask != nil {
+                disconnectActiveTunnel(notice: "已删除当前订阅并断开连接，已回退至「公司分配」。")
+            } else {
+                nodeNotice = "已删除当前订阅并回退至「公司分配」。"
+            }
+        }
+        render()
+    }
+
+    private func selectProxyInGroup(group: String, proxy: String) {
+        let subID = subscriptionStore.state.activeSubscriptionID
+        guard subID != YGSubscriptionID.companyAssigned else { return }
+        let previousSaved = subscriptionStore.savedGroupSelections(for: subID)[group]
+        subscriptionStore.setGroupSelection(subscriptionID: subID, group: group, proxy: proxy)
+
+        if let existing = liveProxyGroups[group] {
+            liveProxyGroups[group] = YGLiveProxyGroupState(
+                name: existing.name,
+                type: existing.type,
+                now: proxy,
+                all: existing.all,
+                delays: existing.delays
+            )
+        }
+        render()
+
+        guard let tunnel = localTunnel, tunnel.isSubscriptionMode else { return }
+        let gen = connectionGeneration
+        Task { @MainActor [weak self, weak tunnel] in
+            guard let self, let tunnel, self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
+            do {
+                try await tunnel.selectProxy(group: group, proxy: proxy)
+                guard self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
+                await self.refreshLiveProxyGroups(for: tunnel)
+            } catch {
+                guard self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
+                await self.refreshLiveProxyGroups(for: tunnel)
+                guard self.localTunnel === tunnel, self.connectionGeneration == gen,
+                      self.subscriptionStore.state.activeSubscriptionID == subID else { return }
+                if let liveNow = self.liveProxyGroups[group]?.now, !liveNow.isEmpty {
+                    self.subscriptionStore.setGroupSelection(subscriptionID: subID, group: group, proxy: liveNow)
+                } else if let previousSaved, !previousSaved.isEmpty {
+                    self.subscriptionStore.setGroupSelection(subscriptionID: subID, group: group, proxy: previousSaved)
+                } else {
+                    self.subscriptionStore.updateState { state in
+                        state.groupSelections[subID]?.removeValue(forKey: group)
+                    }
+                }
+                self.nodeNotice = "切换「\(group)」至「\(proxy)」失败，已恢复原选区：\(error.localizedDescription)"
+                self.render()
+            }
+        }
+    }
+
+    private func measureProxyGroup(group: String, candidates: [String]) {
+        guard let tunnel = localTunnel, tunnel.isSubscriptionMode else {
+            nodeNotice = "请先连接当前订阅后再进行测速。"
+            render()
+            return
+        }
+        let testableCandidates = candidates.filter { !VPNPanelState.isBuiltinAction($0) }
+        guard !testableCandidates.isEmpty else { return }
+        guard !measuringProxyGroups.contains(group) else { return }
+        measuringProxyGroups.insert(group)
+        render()
+        let skipNames = activeSubscriptionParsed?.proxyGroupNames ?? []
+        Task { @MainActor [weak self, weak tunnel] in
+            guard let self, let tunnel else { return }
+            let results = await tunnel.measureGroupDelays(
+                group: group,
+                candidates: testableCandidates,
+                skipTimeoutNames: skipNames
+            )
+            guard self.localTunnel === tunnel else { return }
+            await self.refreshLiveProxyGroups(for: tunnel)
+            guard self.localTunnel === tunnel else { return }
+            for (name, delay) in results {
+                guard !VPNPanelState.isBuiltinAction(name) else { continue }
+                self.proxyDelays[name] = delay
+            }
+            self.measuringProxyGroups.remove(group)
+            self.render()
+        }
+    }
+
+    private func measureSingleProxy(name: String) {
+        guard !VPNPanelState.isBuiltinAction(name) else { return }
+        guard let tunnel = localTunnel, tunnel.isSubscriptionMode else {
+            nodeNotice = "请先连接当前订阅后再进行测速。"
+            render()
+            return
+        }
+        guard !measuringProxies.contains(name) else { return }
+        measuringProxies.insert(name)
+        render()
+        Task { @MainActor [weak self, weak tunnel] in
+            guard let self, let tunnel else { return }
+            let result = await tunnel.measureProxyDelay(name: name)
+            guard self.localTunnel === tunnel else { return }
+            if let result {
+                self.proxyDelays[name] = result
+            }
+            self.measuringProxies.remove(name)
+            self.render()
+        }
+    }
+
+    private func refreshLiveProxyGroupsIfSubscriptionConnected() {
+        guard let tunnel = localTunnel, tunnel.isSubscriptionMode else { return }
+        scheduleRefreshLiveProxyGroups(for: tunnel)
+    }
+
+    private func scheduleRefreshLiveProxyGroups(for tunnel: YGMihomoEngine) {
+        liveGroupsRefreshTask?.cancel()
+        liveGroupsRefreshTask = Task { @MainActor [weak self, weak tunnel] in
+            guard let self, let tunnel else { return }
+            await self.refreshLiveProxyGroups(for: tunnel)
+        }
+    }
+
+    private func scheduleDelayedProviderRefresh(
+        for tunnel: YGMihomoEngine,
+        subscriptionID: String,
+        generation: UInt64
+    ) {
+        delayedProviderReplayTask?.cancel()
+        delayedProviderReplayTask = Task { @MainActor [weak self, weak tunnel] in
+            // Refresh at +3s and +10s after connect so async proxy-providers load & saved select choices replay.
+            for intervalSeconds in [3, 7] {
+                do {
+                    try await Task.sleep(for: .seconds(intervalSeconds))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      let self, let tunnel,
+                      self.localTunnel === tunnel,
+                      self.connectionGeneration == generation,
+                      self.subscriptionStore.state.activeSubscriptionID == subscriptionID else {
+                    return
+                }
+                await self.refreshLiveProxyGroups(for: tunnel)
+                guard !Task.isCancelled,
+                      self.localTunnel === tunnel,
+                      self.connectionGeneration == generation,
+                      self.subscriptionStore.state.activeSubscriptionID == subscriptionID else {
+                    return
+                }
+                let saved = self.subscriptionStore.savedGroupSelections(for: subscriptionID)
+                guard !saved.isEmpty else { continue }
+                let parsedGroupsByName = Dictionary(
+                    uniqueKeysWithValues: (self.activeSubscriptionParsed?.proxyGroups ?? []).map { ($0.name, $0) }
+                )
+                var toReplay: [String: String] = [:]
+                for (groupName, targetProxy) in saved where !targetProxy.isEmpty {
+                    if let parsedGroup = parsedGroupsByName[groupName],
+                       parsedGroup.type.lowercased() != "select" {
+                        continue
+                    }
+                    guard let live = self.liveProxyGroups[groupName],
+                          live.all.contains(targetProxy),
+                          live.now != targetProxy else {
+                        continue
+                    }
+                    toReplay[groupName] = targetProxy
+                }
+                if !toReplay.isEmpty {
+                    await tunnel.replaySavedSelections(toReplay)
+                    guard !Task.isCancelled,
+                          self.localTunnel === tunnel,
+                          self.connectionGeneration == generation else {
+                        return
+                    }
+                    await self.refreshLiveProxyGroups(for: tunnel)
+                }
+            }
+        }
+    }
+
+    private func refreshLiveProxyGroups(for tunnel: YGMihomoEngine) async {
+        let fetched = await tunnel.fetchLiveProxyGroups()
+        guard localTunnel === tunnel else { return }
+        liveProxyGroups = fetched
+        var uniquePositiveDelays: [String: Int] = [:]
+        for group in fetched.values {
+            for (proxyName, ms) in group.delays where ms > 0 {
+                if uniquePositiveDelays[proxyName] == nil {
+                    uniquePositiveDelays[proxyName] = ms
+                }
+            }
+        }
+        for (proxyName, ms) in uniquePositiveDelays {
+            guard !VPNPanelState.isBuiltinAction(proxyName) else { continue }
+            proxyDelays[proxyName] = .ms(ms)
+        }
+        render()
+    }
+
+    private func toggleGroupCollapsed(_ groupName: String) {
+        let subID = subscriptionStore.state.activeSubscriptionID
+        var set = Set(subscriptionStore.state.collapsedGroups[subID] ?? [])
+        if set.contains(groupName) {
+            set.remove(groupName)
+        } else {
+            set.insert(groupName)
+        }
+        subscriptionStore.setCollapsedGroups(Array(set), for: subID)
+        render()
+    }
+
+    private func setProxyCategoryFilter(_ category: YGProxyGroupCategory) {
+        subscriptionStore.setProxyViewOptions(categoryFilter: category.rawValue)
+        render()
+    }
+
+    private func setProxySortMode(_ mode: String) {
+        let resolved = (mode == "latency") ? "latency" : "default"
+        subscriptionStore.setProxyViewOptions(sortMode: resolved)
+        render()
     }
 
     @objc private func startSystemTunnel() {
@@ -2221,6 +3551,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         guard let session = target.connection as? NETunnelProviderSession else { throw VPNError.noSession }
         manager = target
+        if target.connection.status == .connected {
+            subscriptionStore.setWasConnected(true)
+            return
+        }
         guard target.connection.status == .disconnected || target.connection.status == .invalid else { return }
 
         // Network Extension carries this option only for this start request.
@@ -2305,7 +3639,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             }
         case .alertSecondButtonReturn:
             let suggested = ClashControl.nextAvailablePort(startingFrom: occupant.port + 1)
-            panelModel.openSettings(tab: .proxy, portPrefill: suggested)
+            panelModel.openSettings(section: .proxy, portPrefill: suggested)
             showSettings()
         default:
             break

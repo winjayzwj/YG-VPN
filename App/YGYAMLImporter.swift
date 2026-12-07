@@ -26,6 +26,330 @@ struct YGYAMLImportResult: Equatable, Sendable {
     let skippedProxyCount: Int
 }
 
+struct YGYAMLProxyGroup: Codable, Equatable, Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    let type: String
+    let proxies: [String]
+    let icon: String?
+    let url: String?
+    let interval: Int?
+    let hasIncludeAll: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, type, proxies, icon, url, interval, hasIncludeAll
+    }
+
+    init(
+        name: String,
+        type: String,
+        proxies: [String],
+        icon: String? = nil,
+        url: String? = nil,
+        interval: Int? = nil,
+        hasIncludeAll: Bool = false
+    ) {
+        self.name = name
+        self.type = type
+        self.proxies = proxies
+        self.icon = icon
+        self.url = url
+        self.interval = interval
+        self.hasIncludeAll = hasIncludeAll
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.type = try container.decode(String.self, forKey: .type)
+        self.proxies = try container.decodeIfPresent([String].self, forKey: .proxies) ?? []
+        self.icon = try container.decodeIfPresent(String.self, forKey: .icon)
+        self.url = try container.decodeIfPresent(String.self, forKey: .url)
+        self.interval = try container.decodeIfPresent(Int.self, forKey: .interval)
+        self.hasIncludeAll = try container.decodeIfPresent(Bool.self, forKey: .hasIncludeAll) ?? false
+    }
+}
+
+enum YGProxyGroupCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+    case all = "全部"
+    case core = "主代理"
+    case ai = "AI"
+    case streaming = "流媒体"
+    case social = "通讯与常用"
+    case other = "其他"
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+
+    private static let aiSubstrings: [String] = [
+        "openai", "chatgpt", "gemini", "claude", "codex", "antigravity",
+        "copilot", "perplexity", "anthropic", "bing", "deepseek", "grok",
+        "aigc", "人工智能", "cursor", "midjourney", "bard", "poe"
+    ]
+
+    private static let streamingSubstrings: [String] = [
+        "netflix", "hbo", "disney", "youtube", "bilibili", "bahamut",
+        "mytvsuper", "spotify", "tiktok", "appletv", "apple tv", "twitch",
+        "prime", "hulu", "media", "媒体", "流媒体", "国外媒体", "国内媒体",
+        "港台番剧", "港澳台", "番剧", "哔哩哔哩", "巴哈姆特", "奈飞", "油管",
+        "emby", "abema", "dazn", "niconico", "viu", "iqiyi", "youku", "music"
+    ]
+
+    private static let socialSubstrings: [String] = [
+        "telegram", "discord", "twitter", "google", "microsoft", "apple",
+        "github", "paypal", "steam", "whatsapp", "line", "meta", "facebook",
+        "instagram", "电报", "谷歌", "微软", "苹果", "推特", "社交", "通讯",
+        "slack", "reddit", "linkedin", "notion", "dropbox", "onedrive"
+    ]
+
+    private static let coreSubstrings: [String] = [
+        "proxies", "proxy", "节点选择", "自动选择", "故障转移", "手动切换",
+        "手动选择", "负载均衡", "global", "漏网之鱼", "兜底", "主力", "默认代理",
+        "fallback", "url-test", "select", "final"
+    ]
+
+    private static let standaloneAIRegex = try? NSRegularExpression(pattern: #"(?:^|[^a-z0-9])ai(?:$|[^a-z0-9])"#)
+    private static let standaloneAutoRegex = try? NSRegularExpression(pattern: #"(?:^|[^a-z0-9])auto(?:$|[^a-z0-9])"#)
+
+    static func classify(groupName: String, index: Int = 0) -> YGProxyGroupCategory {
+        let trimmed = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return index == 0 ? .core : .other }
+        let lower = trimmed.lowercased()
+
+        // Match AI first (use word boundary for short "ai" token to avoid matching "taiwan", "mail", "daily").
+        if aiSubstrings.contains(where: { lower.contains($0) }) || matchesRegex(standaloneAIRegex, in: lower) {
+            return .ai
+        }
+
+        // Match streaming before social so AppleTV / YouTube map to streaming rather than Apple / Google.
+        if streamingSubstrings.contains(where: { lower.contains($0) }) {
+            return .streaming
+        }
+
+        if socialSubstrings.contains(where: { lower.contains($0) }) {
+            return .social
+        }
+
+        if coreSubstrings.contains(where: { lower.contains($0) }) || matchesRegex(standaloneAutoRegex, in: lower) {
+            return .core
+        }
+
+        if index == 0 {
+            return .core
+        }
+        return .other
+    }
+
+    private static func matchesRegex(_ regex: NSRegularExpression?, in text: String) -> Bool {
+        guard let regex else { return false }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, options: [], range: nsRange) != nil
+    }
+}
+
+struct YGYAMLSubscriptionParseResult: Codable, Equatable, Sendable {
+    let fileName: String
+    let proxies: [YGYAMLImportedProxy]
+    let proxiesYAML: String
+    let proxyGroups: [YGYAMLProxyGroup]
+    let proxyGroupsYAML: String
+    let proxyProvidersYAML: String?
+    let ruleProvidersYAML: String?
+    let rawRules: [String]
+    let skippedProxyCount: Int
+    let skippedRuleCount: Int
+
+    /// Precomputed primary proxy group name used for exit-IP probing, fallback routing, DNS bridging, and GLOBAL selection.
+    let primaryGroupName: String
+    /// Precomputed category classification per proxy group name.
+    let groupCategories: [String: YGProxyGroupCategory]
+    /// Precomputed protocol type lookup keyed by proxyName (with display name fallback).
+    let proxyTypeByName: [String: String]
+    /// Precomputed set of proxy group names for O(1) sub-group membership checks.
+    let proxyGroupNames: Set<String>
+
+    enum CodingKeys: String, CodingKey {
+        case fileName, proxies, proxiesYAML, proxyGroups, proxyGroupsYAML
+        case proxyProvidersYAML, ruleProvidersYAML, rawRules
+        case skippedProxyCount, skippedRuleCount
+    }
+
+    init(
+        fileName: String,
+        proxies: [YGYAMLImportedProxy],
+        proxiesYAML: String,
+        proxyGroups: [YGYAMLProxyGroup],
+        proxyGroupsYAML: String,
+        proxyProvidersYAML: String?,
+        ruleProvidersYAML: String?,
+        rawRules: [String],
+        skippedProxyCount: Int,
+        skippedRuleCount: Int
+    ) {
+        self.fileName = fileName
+        self.proxies = proxies
+        self.proxiesYAML = proxiesYAML
+        self.proxyGroups = proxyGroups
+        self.proxyGroupsYAML = proxyGroupsYAML
+        self.proxyProvidersYAML = proxyProvidersYAML
+        self.ruleProvidersYAML = ruleProvidersYAML
+        self.rawRules = rawRules
+        self.skippedProxyCount = skippedProxyCount
+        self.skippedRuleCount = skippedRuleCount
+        self.primaryGroupName = Self.electPrimaryGroupName(proxyGroups: proxyGroups, rawRules: rawRules)
+        self.groupCategories = Self.buildGroupCategories(proxyGroups: proxyGroups)
+        self.proxyTypeByName = Self.buildProxyTypeByName(proxies: proxies)
+        self.proxyGroupNames = Set(proxyGroups.map(\.name))
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let fileName = try container.decode(String.self, forKey: .fileName)
+        let proxies = try container.decodeIfPresent([YGYAMLImportedProxy].self, forKey: .proxies) ?? []
+        let proxiesYAML = try container.decodeIfPresent(String.self, forKey: .proxiesYAML) ?? ""
+        let proxyGroups = try container.decodeIfPresent([YGYAMLProxyGroup].self, forKey: .proxyGroups) ?? []
+        let proxyGroupsYAML = try container.decodeIfPresent(String.self, forKey: .proxyGroupsYAML) ?? ""
+        let proxyProvidersYAML = try container.decodeIfPresent(String.self, forKey: .proxyProvidersYAML)
+        let ruleProvidersYAML = try container.decodeIfPresent(String.self, forKey: .ruleProvidersYAML)
+        let rawRules = try container.decodeIfPresent([String].self, forKey: .rawRules) ?? []
+        let skippedProxyCount = try container.decodeIfPresent(Int.self, forKey: .skippedProxyCount) ?? 0
+        let skippedRuleCount = try container.decodeIfPresent(Int.self, forKey: .skippedRuleCount) ?? 0
+        self.init(
+            fileName: fileName,
+            proxies: proxies,
+            proxiesYAML: proxiesYAML,
+            proxyGroups: proxyGroups,
+            proxyGroupsYAML: proxyGroupsYAML,
+            proxyProvidersYAML: proxyProvidersYAML,
+            ruleProvidersYAML: ruleProvidersYAML,
+            rawRules: rawRules,
+            skippedProxyCount: skippedProxyCount,
+            skippedRuleCount: skippedRuleCount
+        )
+    }
+
+    private static let builtinActionNames: Set<String> = [
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"
+    ]
+
+    private static let routableGroupTypes: Set<String> = [
+        "select", "selector", "url-test", "urltest", "fallback", "smart"
+    ]
+
+    private static let coreGroupKeywords: [String] = [
+        "proxies", "proxy", "节点", "选择", "自动", "手动", "代理", "兜底", "漏网",
+        "主力", "默认", "fallback", "url-test", "select", "final"
+    ]
+
+    private static let standaloneAutoRegex = try? NSRegularExpression(pattern: #"(?:^|[^a-z0-9])auto(?:$|[^a-z0-9])"#)
+
+    private static func hasNonBuiltinMember(_ group: YGYAMLProxyGroup) -> Bool {
+        if group.hasIncludeAll { return true }
+        return group.proxies.contains { member in
+            let upper = member.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return !upper.isEmpty && !builtinActionNames.contains(upper)
+        }
+    }
+
+    private static func isCoreGroupName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        // Exclude explicit adblock/reject or direct-only groups from core election.
+        if lower.contains("广告") || lower.contains("拦截") || lower.contains("adblock") || lower.contains("reject") {
+            return false
+        }
+        if (lower.contains("直连") || lower.contains("direct"))
+            && !lower.contains("代理") && !lower.contains("proxy") && !lower.contains("节点") {
+            return false
+        }
+        if coreGroupKeywords.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if let regex = standaloneAutoRegex {
+            let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+            return regex.firstMatch(in: lower, options: [], range: range) != nil
+        }
+        return false
+    }
+
+    /// Elects the primary proxy group in priority order:
+    /// 1) Target of the last MATCH/FINAL rule if it exists in `proxyGroups` and isn't purely built-in actions.
+    /// 2) First core-named routable (`select`/`url-test`/`fallback`/`smart`) group with non-builtin members.
+    /// 3) First routable (`select`/`url-test`/`fallback`/`smart`) group with non-builtin members or `hasIncludeAll`.
+    /// 4) Fallback to `proxyGroups.first?.name ?? "GLOBAL"`.
+    private static func electPrimaryGroupName(
+        proxyGroups: [YGYAMLProxyGroup],
+        rawRules: [String]
+    ) -> String {
+        guard !proxyGroups.isEmpty else { return "GLOBAL" }
+
+        // Priority 1: Last MATCH / FINAL rule pointing to a non-builtin-only proxy group.
+        for line in rawRules.reversed() {
+            let parts = line.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard let kind = parts.first?.uppercased(), kind == "MATCH" || kind == "FINAL" else {
+                continue
+            }
+            let target: String?
+            if parts.count == 2, !parts[1].isEmpty {
+                target = parts[1]
+            } else if parts.count == 3, parts[1].isEmpty, !parts[2].isEmpty {
+                target = parts[2]
+            } else {
+                target = nil
+            }
+            if let target,
+               let matchedGroup = proxyGroups.first(where: { $0.name == target }),
+               hasNonBuiltinMember(matchedGroup) {
+                return matchedGroup.name
+            }
+            break
+        }
+
+        // Priority 2: First core-named routable group with non-builtin members.
+        if let coreGroup = proxyGroups.first(where: { group in
+            routableGroupTypes.contains(group.type.lowercased())
+                && hasNonBuiltinMember(group)
+                && isCoreGroupName(group.name)
+        }) {
+            return coreGroup.name
+        }
+
+        // Priority 3: First routable group with non-builtin members or include-all.
+        if let routable = proxyGroups.first(where: { group in
+            routableGroupTypes.contains(group.type.lowercased())
+                && hasNonBuiltinMember(group)
+        }) {
+            return routable.name
+        }
+
+        // Priority 4: Ultimate fallback.
+        return proxyGroups.first?.name ?? "GLOBAL"
+    }
+
+    private static func buildGroupCategories(proxyGroups: [YGYAMLProxyGroup]) -> [String: YGProxyGroupCategory] {
+        var result: [String: YGProxyGroupCategory] = [:]
+        result.reserveCapacity(proxyGroups.count)
+        for (index, group) in proxyGroups.enumerated() {
+            result[group.name] = YGProxyGroupCategory.classify(groupName: group.name, index: index)
+        }
+        return result
+    }
+
+    private static func buildProxyTypeByName(proxies: [YGYAMLImportedProxy]) -> [String: String] {
+        var result: [String: String] = [:]
+        result.reserveCapacity(proxies.count)
+        for proxy in proxies {
+            result[proxy.proxyName] = proxy.type
+            if proxy.name != proxy.proxyName, result[proxy.name] == nil {
+                result[proxy.name] = proxy.type
+            }
+        }
+        return result
+    }
+}
+
 enum YGYAMLImportError: LocalizedError, Equatable, Sendable {
     case missingParserScript
     case fileTooLarge
@@ -73,6 +397,21 @@ enum YGYAMLImporter {
         let proxies: [YGYAMLImportedProxy]?
         let skippedProxyCount: Int?
         let rules: RulesPayload?
+    }
+
+    private struct SubscriptionParserOutput: Decodable {
+        let ok: Bool
+        let code: String?
+        let proxies: [YGYAMLImportedProxy]?
+        let proxiesYAML: String?
+        let skippedProxyCount: Int?
+        let proxyGroups: [YGYAMLProxyGroup]?
+        let proxyGroupsYAML: String?
+        let proxyProvidersYAML: String?
+        let ruleProvidersYAML: String?
+        let rawRules: [String]?
+        let ruleCount: Int?
+        let skippedRuleCount: Int?
     }
 
     static func parseFile(at url: URL, scriptURL: URL? = nil) async throws -> YGYAMLImportResult {
@@ -156,6 +495,130 @@ enum YGYAMLImporter {
     }
 
     static func parseData(_ data: Data, fileName: String, scriptURL: URL? = nil) async throws -> YGYAMLImportResult {
+        try await withTempYAMLFile(data: data) { tempURL in
+            let parsed = try await parseFile(at: tempURL, scriptURL: scriptURL)
+            return YGYAMLImportResult(
+                fileName: sanitizeFileName(fileName),
+                proxies: parsed.proxies,
+                rules: parsed.rules,
+                skippedProxyCount: parsed.skippedProxyCount
+            )
+        }
+    }
+
+    static func parseSubscription(at url: URL, scriptURL: URL? = nil) async throws -> YGYAMLSubscriptionParseResult {
+        guard let resolvedScriptURL = scriptURL ?? Bundle.main.url(forResource: "yaml_import", withExtension: "rb"),
+              FileManager.default.fileExists(atPath: resolvedScriptURL.path) else {
+            throw YGYAMLImportError.missingParserScript
+        }
+
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            throw YGYAMLImportError.executionFailed("无法读取所选 YAML 文件。")
+        }
+
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+           fileSize > Int64(maxInputBytes) {
+            throw YGYAMLImportError.fileTooLarge
+        }
+
+        let (stdoutData, _) = try await runParserProcess(
+            scriptURL: resolvedScriptURL,
+            command: "parse_subscription",
+            inputURL: url
+        )
+
+        let decoded: SubscriptionParserOutput
+        do {
+            decoded = try JSONDecoder().decode(SubscriptionParserOutput.self, from: stdoutData)
+        } catch {
+            // Never expose raw stdout/stderr or parser diagnostics, which might contain secrets.
+            throw YGYAMLImportError.executionFailed("解析订阅 YAML 失败，请确认内容为有效的 Clash/Mihomo 订阅配置。")
+        }
+
+        guard decoded.ok else {
+            throw mapParserError(code: decoded.code)
+        }
+
+        let rawProxies = decoded.proxies ?? []
+        var validatedProxies: [YGYAMLImportedProxy] = []
+        validatedProxies.reserveCapacity(rawProxies.count)
+
+        for proxy in rawProxies {
+            guard (1...65535).contains(proxy.port),
+                  !proxy.server.isEmpty,
+                  !proxy.name.isEmpty,
+                  !proxy.proxyName.isEmpty else {
+                throw YGYAMLImportError.invalidYAML
+            }
+            let validated: (lines: [String], names: [String])
+            do {
+                validated = try YGNodePackage.validateExtraProxiesYAML(proxy.proxyYAML)
+            } catch {
+                throw YGYAMLImportError.invalidYAML
+            }
+            guard validated.names.count == 1, validated.names.first == proxy.proxyName else {
+                throw YGYAMLImportError.invalidYAML
+            }
+            validatedProxies.append(proxy)
+        }
+
+        let proxyGroups = decoded.proxyGroups ?? []
+        let proxyGroupsYAML = decoded.proxyGroupsYAML ?? ""
+        let proxyProvidersYAML = decoded.proxyProvidersYAML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? decoded.proxyProvidersYAML
+            : nil
+        let ruleProvidersYAML = decoded.ruleProvidersYAML?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? decoded.ruleProvidersYAML
+            : nil
+
+        guard !validatedProxies.isEmpty || (proxyProvidersYAML != nil && !proxyGroups.isEmpty) else {
+            throw YGYAMLImportError.emptyContent
+        }
+
+        let proxiesYAML = validatedProxies.map(\.proxyYAML).joined(separator: "\n")
+        return YGYAMLSubscriptionParseResult(
+            fileName: sanitizeFileName(url.lastPathComponent),
+            proxies: validatedProxies,
+            proxiesYAML: proxiesYAML,
+            proxyGroups: proxyGroups,
+            proxyGroupsYAML: proxyGroupsYAML,
+            proxyProvidersYAML: proxyProvidersYAML,
+            ruleProvidersYAML: ruleProvidersYAML,
+            rawRules: decoded.rawRules ?? [],
+            skippedProxyCount: max(0, decoded.skippedProxyCount ?? 0),
+            skippedRuleCount: max(0, decoded.skippedRuleCount ?? 0)
+        )
+    }
+
+    static func parseSubscriptionData(
+        _ data: Data,
+        fileName: String,
+        scriptURL: URL? = nil
+    ) async throws -> YGYAMLSubscriptionParseResult {
+        try await withTempYAMLFile(data: data) { tempURL in
+            let parsed = try await parseSubscription(at: tempURL, scriptURL: scriptURL)
+            return YGYAMLSubscriptionParseResult(
+                fileName: sanitizeFileName(fileName),
+                proxies: parsed.proxies,
+                proxiesYAML: parsed.proxiesYAML,
+                proxyGroups: parsed.proxyGroups,
+                proxyGroupsYAML: parsed.proxyGroupsYAML,
+                proxyProvidersYAML: parsed.proxyProvidersYAML,
+                ruleProvidersYAML: parsed.ruleProvidersYAML,
+                rawRules: parsed.rawRules,
+                skippedProxyCount: parsed.skippedProxyCount,
+                skippedRuleCount: parsed.skippedRuleCount
+            )
+        }
+    }
+
+    private static func withTempYAMLFile<T>(
+        data: Data,
+        body: (URL) async throws -> T
+    ) async throws -> T {
         guard data.count <= maxInputBytes else {
             throw YGYAMLImportError.fileTooLarge
         }
@@ -180,13 +643,7 @@ enum YGYAMLImporter {
             throw YGYAMLImportError.executionFailed("写入临时 YAML 文件失败。")
         }
 
-        let parsed = try await parseFile(at: tempURL, scriptURL: scriptURL)
-        return YGYAMLImportResult(
-            fileName: sanitizeFileName(fileName),
-            proxies: parsed.proxies,
-            rules: parsed.rules,
-            skippedProxyCount: parsed.skippedProxyCount
-        )
+        return try await body(tempURL)
     }
 
     static func protocolDisplayName(_ type: String) -> String {
@@ -298,13 +755,17 @@ enum YGYAMLImporter {
         return cleaned.isEmpty ? "import.yaml" : cleaned
     }
 
-    private static func runParserProcess(scriptURL: URL, inputURL: URL) async throws -> (Data, Data) {
+    private static func runParserProcess(
+        scriptURL: URL,
+        command: String = "parse",
+        inputURL: URL
+    ) async throws -> (Data, Data) {
         let process = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
-        process.arguments = ["--disable-gems", scriptURL.path, "parse", inputURL.path]
+        process.arguments = ["--disable-gems", scriptURL.path, command, inputURL.path]
         process.environment = [
             "PATH": "/usr/bin:/bin",
             "LANG": "en_US.UTF-8",

@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { TokenManager } from "./crypto.js";
-import { NeonDatabase, type DbPool } from "./db.js";
+import { NeonDatabase, ensureExtendedSchema, type DbPool } from "./db.js";
 import {
   handleAdminAudit,
   handleAdminBootstrap,
@@ -17,6 +17,7 @@ import {
   handleAdminListAdmins,
   handleAdminListNodes,
   handleAdminListSessions,
+  handleAdminProbeNode,
   handleAdminPurgeCache,
   handleAdminRevokeAccountDevice,
   handleAdminRevokeAccountNode,
@@ -32,22 +33,45 @@ import {
   handleNodeRegisterByToken,
 } from "./handlers/node-deploy.js";
 import {
+  handleAdminCreateSubscription,
+  handleAdminDeleteSubscription,
+  handleAdminGetSubscription,
+  handleAdminGrantAccountSubscription,
+  handleAdminListSubscriptions,
+  handleAdminRefreshSubscription,
+  handleAdminRevokeAccountSubscription,
+  handleAdminUpdateSubscription,
+} from "./handlers/subscriptions.js";
+import {
+  handleClientChangePassword,
+  handleClientReportTraffic,
   handleClientRevokeDevice,
   handleClientSync,
+  handleClientUpdateProfile,
   handleHealth,
   handleLogin,
   handleLogout,
   handleRefresh,
   type RuntimeServices,
 } from "./handlers/auth-client.js";
+import {
+  handleAdminDeleteRelease,
+  handleAdminListReleases,
+  handleAdminPublishRelease,
+  handleAdminUpdateRelease,
+  handleClientGetRelease,
+} from "./handlers/releases.js";
 import { jsonError, scheduleBackground } from "./http.js";
 import { createNodeAgentClient, type NodeAgentClient } from "./node-agent.js";
+import { defaultTcpProbe, type TcpProbeFn } from "./node-probe.js";
 import type { WorkerEnv } from "./types.js";
 
 export interface AppOptions {
   createDb?: (env: WorkerEnv) => DbPool;
   closeDbPerRequest?: boolean;
   createAgent?: (env: WorkerEnv) => NodeAgentClient;
+  subscriptionFetch?: typeof fetch;
+  probeTcp?: TcpProbeFn;
   now?: () => Date;
   enableRequestLogs?: boolean;
 }
@@ -61,6 +85,10 @@ const KNOWN_API_METHODS: ReadonlyArray<{
   { pattern: /^\/api\/v1\/auth\/refresh$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/auth\/logout$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/client\/sync$/, methods: new Set(["GET"]) },
+  { pattern: /^\/api\/v1\/client\/release$/, methods: new Set(["GET"]) },
+  { pattern: /^\/api\/v1\/client\/profile$/, methods: new Set(["PATCH"]) },
+  { pattern: /^\/api\/v1\/client\/password$/, methods: new Set(["POST"]) },
+  { pattern: /^\/api\/v1\/client\/traffic$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/client\/devices\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/api\/v1\/admin\/bootstrap-init$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/admin\/bootstrap$/, methods: new Set(["GET"]) },
@@ -73,8 +101,21 @@ const KNOWN_API_METHODS: ReadonlyArray<{
     methods: new Set(["PUT", "DELETE"]),
   },
   {
+    pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/subscriptions\/[^/]+$/,
+    methods: new Set(["PUT", "DELETE"]),
+  },
+  {
     pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/devices\/[^/]+$/,
     methods: new Set(["DELETE"]),
+  },
+  { pattern: /^\/api\/v1\/admin\/subscriptions$/, methods: new Set(["GET", "POST"]) },
+  {
+    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+$/,
+    methods: new Set(["GET", "PATCH", "DELETE"]),
+  },
+  {
+    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/refresh$/,
+    methods: new Set(["POST"]),
   },
   { pattern: /^\/api\/v1\/nodes\/register$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/admin\/nodes$/, methods: new Set(["GET", "POST"]) },
@@ -94,11 +135,20 @@ const KNOWN_API_METHODS: ReadonlyArray<{
     pattern: /^\/api\/v1\/admin\/nodes\/[^/]+\/deploy-script$/,
     methods: new Set(["GET"]),
   },
+  {
+    pattern: /^\/api\/v1\/admin\/nodes\/[^/]+\/probe$/,
+    methods: new Set(["POST"]),
+  },
   { pattern: /^\/api\/v1\/admin\/audit$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/admin\/sessions$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/admin\/sessions\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/api\/v1\/admin\/cache\/stats$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/admin\/cache$/, methods: new Set(["DELETE"]) },
+  { pattern: /^\/api\/v1\/admin\/releases$/, methods: new Set(["GET", "POST"]) },
+  {
+    pattern: /^\/api\/v1\/admin\/releases\/[^/]+$/,
+    methods: new Set(["PATCH", "DELETE"]),
+  },
 ];
 
 const WEB_UNAVAILABLE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>YG VPN 控制面</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:40px;max-width:560px;margin:auto;color:#1f2937"><h2>管理后台静态文件未就绪</h2><p>控制面 API 已运行，但未检测到 Workers Static Assets 绑定（<code>./web/index.html</code>）。请确认已放置管理后台构建产物后刷新重试。</p></body></html>`;
@@ -153,6 +203,9 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
         }
         return agentInstance;
       },
+      fetchSubscription:
+        options.subscriptionFetch ?? ((input, init) => fetch(input, init)),
+      probeTcp: options.probeTcp ?? defaultTcpProbe,
       now: nowFn,
     };
 
@@ -226,11 +279,15 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
       handler: (
         c: Context<{ Bindings: WorkerEnv }>,
         services: RuntimeServices
-      ) => Promise<Response>
+      ) => Promise<Response>,
+      opts?: { skipSchemaInit?: boolean }
     ) =>
     async (c: Context<{ Bindings: WorkerEnv }>): Promise<Response> => {
       const { services, cleanup } = createRequestServices(c);
       try {
+        if (!opts?.skipSchemaInit) {
+          await ensureExtendedSchema(services.getDb());
+        }
         return await handler(c, services);
       } finally {
         cleanup();
@@ -238,11 +295,15 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
     };
 
   // Client & auth routes
-  app.get("/api/v1/health", withServices(handleHealth));
+  app.get("/api/v1/health", withServices(handleHealth, { skipSchemaInit: true }));
   app.post("/api/v1/auth/login", withServices(handleLogin));
   app.post("/api/v1/auth/refresh", withServices(handleRefresh));
   app.post("/api/v1/auth/logout", withServices(handleLogout));
   app.get("/api/v1/client/sync", withServices(handleClientSync));
+  app.get("/api/v1/client/release", withServices(handleClientGetRelease));
+  app.patch("/api/v1/client/profile", withServices(handleClientUpdateProfile));
+  app.post("/api/v1/client/password", withServices(handleClientChangePassword));
+  app.post("/api/v1/client/traffic", withServices(handleClientReportTraffic));
   app.delete("/api/v1/client/devices/:id", withServices(handleClientRevokeDevice));
 
   // Admin routes
@@ -262,6 +323,38 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
   app.delete(
     "/api/v1/admin/accounts/:id/nodes/:nodeId",
     withServices(handleAdminRevokeAccountNode)
+  );
+  app.put(
+    "/api/v1/admin/accounts/:id/subscriptions/:subId",
+    withServices(handleAdminGrantAccountSubscription)
+  );
+  app.delete(
+    "/api/v1/admin/accounts/:id/subscriptions/:subId",
+    withServices(handleAdminRevokeAccountSubscription)
+  );
+  app.get(
+    "/api/v1/admin/subscriptions",
+    withServices(handleAdminListSubscriptions)
+  );
+  app.post(
+    "/api/v1/admin/subscriptions",
+    withServices(handleAdminCreateSubscription)
+  );
+  app.get(
+    "/api/v1/admin/subscriptions/:id",
+    withServices(handleAdminGetSubscription)
+  );
+  app.patch(
+    "/api/v1/admin/subscriptions/:id",
+    withServices(handleAdminUpdateSubscription)
+  );
+  app.post(
+    "/api/v1/admin/subscriptions/:id/refresh",
+    withServices(handleAdminRefreshSubscription)
+  );
+  app.delete(
+    "/api/v1/admin/subscriptions/:id",
+    withServices(handleAdminDeleteSubscription)
   );
   app.delete(
     "/api/v1/admin/accounts/:id/devices/:deviceId",
@@ -283,6 +376,10 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
     "/api/v1/admin/nodes/:id/deploy-script",
     withServices(handleAdminGetNodeDeployScript)
   );
+  app.post(
+    "/api/v1/admin/nodes/:id/probe",
+    withServices(handleAdminProbeNode)
+  );
   app.patch("/api/v1/admin/nodes/:id", withServices(handleAdminUpdateNode));
   app.delete("/api/v1/admin/nodes/:id", withServices(handleAdminDeleteNode));
   app.get("/api/v1/admin/audit", withServices(handleAdminAudit));
@@ -290,6 +387,10 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
   app.delete("/api/v1/admin/sessions/:id", withServices(handleAdminRevokeSession));
   app.get("/api/v1/admin/cache/stats", withServices(handleAdminCacheStats));
   app.delete("/api/v1/admin/cache", withServices(handleAdminPurgeCache));
+  app.get("/api/v1/admin/releases", withServices(handleAdminListReleases));
+  app.post("/api/v1/admin/releases", withServices(handleAdminPublishRelease));
+  app.patch("/api/v1/admin/releases/:id", withServices(handleAdminUpdateRelease));
+  app.delete("/api/v1/admin/releases/:id", withServices(handleAdminDeleteRelease));
 
   // Method-not-allowed & 404 JSON guards for /api/*
   app.all("/api/*", (c) => {

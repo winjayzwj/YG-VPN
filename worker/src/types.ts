@@ -117,6 +117,49 @@ export interface NodeProbeCachePayload {
   updatedAt: string;
 }
 
+export interface NodeProbeResult {
+  nodeId: string;
+  ok: boolean;
+  latencyMs: number | null;
+  target: string | null;
+  protocol: string | null;
+  method: "tcp";
+  error: string | null;
+  probedAt: string;
+}
+
+export interface TrafficTotals {
+  periodMonth: string;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+}
+
+export type QuotaWarningLevel = "normal" | "warning" | "exceeded";
+
+export interface NodeTrafficSummary extends TrafficTotals {
+  monthlyQuotaBytes: number;
+  usagePercent: number;
+  warningLevel: QuotaWarningLevel;
+}
+
+export interface UserNodeTrafficBreakdown {
+  nodeId: string;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+}
+
+export interface TrafficUsageMonthlyRow {
+  period_month: string;
+  node_id: string;
+  user_id: string;
+  device_id: string;
+  rx_bytes: number | string;
+  tx_bytes: number | string;
+  updated_at: Date | string;
+}
+
 export interface UserRow {
   id: string;
   username: string;
@@ -130,6 +173,7 @@ export interface UserRow {
   sync_version: number;
   failed_login_attempts: number;
   locked_until: Date | string | null;
+  avatar_id: string;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -145,6 +189,8 @@ export interface UserSummary {
   maxDevices: number;
   expiresAt: string | null;
   syncVersion: number;
+  avatarId: string;
+  monthlyTraffic?: TrafficTotals;
 }
 
 export interface DeviceRow {
@@ -168,6 +214,7 @@ export interface DeviceView {
   tunnelIP: string;
   lastSeenAt: string;
   isCurrent: boolean;
+  monthlyTraffic?: TrafficTotals;
 }
 
 export interface NodeRow {
@@ -186,6 +233,7 @@ export interface NodeRow {
   endpoint_port: number | null;
   relay_json: unknown;
   sort_order: number;
+  monthly_quota_bytes: number | string;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -206,6 +254,8 @@ export interface ClientNodeView {
   endpointPort: number | null;
   relay: RelayConfig | null;
   isDefault: boolean;
+  monthlyQuotaBytes: number;
+  monthlyTraffic: NodeTrafficSummary;
 }
 
 export interface AdminNodeView {
@@ -225,6 +275,8 @@ export interface AdminNodeView {
   relay: RelayConfig | null;
   sortOrder: number;
   assignedCount: number;
+  monthlyQuotaBytes: number;
+  monthlyTraffic: NodeTrafficSummary;
   createdAt: string;
   updatedAt: string;
 }
@@ -242,11 +294,80 @@ export interface AdminAccountView {
   syncVersion: number;
   failedLoginAttempts: number;
   lockedUntil: string | null;
+  avatarId: string;
+  monthlyTraffic: TrafficTotals;
+  nodeTraffic: UserNodeTrafficBreakdown[];
   createdAt: string;
   updatedAt: string;
   nodeIds: string[];
   defaultNodeId: string | null;
+  subscriptionIds: string[];
   devices: DeviceView[];
+}
+
+export type SubscriptionSourceType = "upload" | "paste" | "url";
+export type SubscriptionStatus = "active" | "disabled";
+
+export interface SubscriptionRow {
+  id: string;
+  name: string;
+  source_type: SubscriptionSourceType;
+  source_url: string | null;
+  raw_yaml: string;
+  proxy_count: number;
+  group_count: number;
+  rule_count: number;
+  upload_bytes: number | string;
+  download_bytes: number | string;
+  total_bytes: number | string;
+  expire_at: Date | string | null;
+  status: SubscriptionStatus;
+  is_default: boolean;
+  last_fetched_at: Date | string | null;
+  content_hash: string;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+export interface AdminSubscriptionView {
+  id: string;
+  name: string;
+  sourceType: SubscriptionSourceType;
+  sourceUrl: string | null;
+  proxyCount: number;
+  groupCount: number;
+  ruleCount: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  totalBytes: number;
+  expireAt: string | null;
+  status: SubscriptionStatus;
+  isDefault: boolean;
+  lastFetchedAt: string | null;
+  contentHash: string;
+  assignedUserIds: string[];
+  assignedCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminSubscriptionDetailView extends AdminSubscriptionView {
+  rawYaml: string;
+}
+
+export interface ClientSubscriptionView {
+  id: string;
+  name: string;
+  rawYaml: string;
+  contentHash: string;
+  proxyCount: number;
+  groupCount: number;
+  ruleCount: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  totalBytes: number;
+  expireAt: string | null;
+  updatedAt: string;
 }
 
 export type AuditActorType = "admin" | "user";
@@ -272,6 +393,38 @@ export interface AuditLogView {
   targetId: string;
   detail: Record<string, unknown>;
   createdAt: string;
+}
+
+export type AppReleasePlatform = "macos";
+
+export interface AppReleaseRow {
+  id: string;
+  platform: AppReleasePlatform | string;
+  version: string;
+  build: number | string;
+  download_url: string;
+  sha256: string;
+  release_notes: string;
+  force_update: boolean;
+  is_active: boolean;
+  published_by: string;
+  published_at: Date | string;
+  updated_at: Date | string;
+}
+
+export interface AppReleaseView {
+  id: string;
+  platform: AppReleasePlatform;
+  version: string;
+  build: number;
+  downloadUrl: string;
+  sha256: string;
+  releaseNotes: string;
+  forceUpdate: boolean;
+  isActive: boolean;
+  publishedBy: string;
+  publishedAt: string;
+  updatedAt: string;
 }
 
 export interface ApiErrorBody {

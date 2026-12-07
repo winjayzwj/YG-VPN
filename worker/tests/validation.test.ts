@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
+  VALID_AVATAR_ID_RE,
+  currentPeriodMonth,
+  isValidAvatarId,
+  makeNodeTrafficSummary,
+} from "../src/db.js";
+import {
   extractWGAddressIPv4,
   extractWGEndpoint,
   inferProtocols,
@@ -94,5 +101,60 @@ AllowedIPs = 0.0.0.0/0`;
       expect(dateOnly.value?.toISOString()).toBe("2027-01-15T23:59:59.000Z");
     }
     expect(parseOptionalTime("not-a-date").ok).toBe(false);
+  });
+
+  it("validates avatar IDs, Asia/Shanghai period month boundaries, and node quota warning levels", () => {
+    expect(DEFAULT_NODE_MONTHLY_QUOTA_BYTES).toBe(1_000_000_000_000);
+    expect(VALID_AVATAR_ID_RE.test("")).toBe(true);
+    expect(isValidAvatarId("")).toBe(true);
+    expect(isValidAvatarId("A01")).toBe(true);
+    expect(isValidAvatarId("A09")).toBe(true);
+    expect(isValidAvatarId("A10")).toBe(true);
+    expect(isValidAvatarId("A29")).toBe(true);
+    expect(isValidAvatarId("A30")).toBe(true);
+
+    expect(isValidAvatarId("A00")).toBe(false);
+    expect(isValidAvatarId("A31")).toBe(false);
+    expect(isValidAvatarId("a01")).toBe(false);
+    expect(isValidAvatarId("A1")).toBe(false);
+    expect(isValidAvatarId("A01.jpg")).toBe(false);
+    expect(isValidAvatarId("../A01")).toBe(false);
+
+    // 2026-12-31T15:59:59Z is 2026-12-31 23:59:59 Asia/Shanghai
+    expect(currentPeriodMonth(new Date("2026-12-31T15:59:59Z"))).toBe("2026-12");
+    // 2026-12-31T16:00:00Z is 2027-01-01 00:00:00 Asia/Shanghai
+    expect(currentPeriodMonth(new Date("2026-12-31T16:00:00Z"))).toBe("2027-01");
+
+    const normal = makeNodeTrafficSummary(
+      "2026-12",
+      500_000_000_000,
+      299_000_000_000,
+      DEFAULT_NODE_MONTHLY_QUOTA_BYTES
+    );
+    expect(normal.totalBytes).toBe(799_000_000_000);
+    expect(normal.usagePercent).toBe(79.9);
+    expect(normal.warningLevel).toBe("normal");
+
+    const warning = makeNodeTrafficSummary(
+      "2026-12",
+      600_000_000_000,
+      200_000_000_000,
+      DEFAULT_NODE_MONTHLY_QUOTA_BYTES
+    );
+    expect(warning.usagePercent).toBe(80);
+    expect(warning.warningLevel).toBe("warning");
+
+    const exceeded = makeNodeTrafficSummary(
+      "2026-12",
+      700_000_000_000,
+      300_000_000_000,
+      DEFAULT_NODE_MONTHLY_QUOTA_BYTES
+    );
+    expect(exceeded.usagePercent).toBe(100);
+    expect(exceeded.warningLevel).toBe("exceeded");
+
+    const zeroQuota = makeNodeTrafficSummary("2026-12", 1000, 1000, 0);
+    expect(zeroQuota.usagePercent).toBe(0);
+    expect(zeroQuota.warningLevel).toBe("normal");
   });
 });

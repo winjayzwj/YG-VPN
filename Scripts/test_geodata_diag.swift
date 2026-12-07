@@ -522,6 +522,33 @@ private func testDiagnosticsSanitizeAndBuild() throws {
 
     // Idempotency of built report
     try expectEqual(YGDiagnosticsReport.sanitize(report), report, "built report must be completely sanitized and idempotent")
+
+    // Verify "all" and "global" modes both format as "全局代理 (global)"
+    for mode in ["all", "global"] {
+        let modeInput = YGDiagnosticsInput(
+            appVersion: "1.2.0",
+            osVersion: "macOS 15.4",
+            phaseDescription: "已连接",
+            nodeDisplayName: "Japan 01",
+            regionCode: "JP",
+            mode: mode,
+            ruleSource: "自动分流",
+            ruleCount: 10,
+            mixedPort: 7890,
+            httpPort: nil,
+            socksPort: nil,
+            systemProxyEnabled: true,
+            tunEnabled: false,
+            helperInstalled: false,
+            exitIP: nil,
+            latencyMS: nil,
+            handshakeTime: nil,
+            geoDataFiles: [],
+            lastError: nil
+        )
+        let modeReport = YGDiagnosticsReport.build(modeInput, now: now)
+        try expect(modeReport.contains("分流模式: 全局代理 (global)"), "mode=\(mode) should format as 全局代理 (global)")
+    }
 }
 
 // MARK: - Entry Point

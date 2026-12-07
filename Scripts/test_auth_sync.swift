@@ -150,6 +150,10 @@ struct TestAuthSyncRunner {
             ("testTerminalRevocationClassification", testTerminalRevocationClassification),
             ("testTerminalRevocationCloudCleanupAndDisconnectDecision", testTerminalRevocationCloudCleanupAndDisconnectDecision),
             ("testDetectForeignTunRoute", testDetectForeignTunRoute),
+            ("testImportedProxyGroupsIsolationAndDeletion", testImportedProxyGroupsIsolationAndDeletion),
+            ("testTrafficModelsAvatarDecodeAndReconcilePassthrough", testTrafficModelsAvatarDecodeAndReconcilePassthrough),
+            ("testControlPlaneDirectRuleAndFakeIPFilter", testControlPlaneDirectRuleAndFakeIPFilter),
+            ("testReconcileAbsorbsLocalDuplicatesAndPublicTemplateByPeerPublicKey", testReconcileAbsorbsLocalDuplicatesAndPublicTemplateByPeerPublicKey),
         ]
 
         var passed = 0
@@ -432,7 +436,9 @@ struct TestAuthSyncRunner {
             for: localID
         )
         _ = mixed.reconcileCloudNodes([tokyo])
-        try expectEqual(mixed.selectedID, "tokyo3-001", "default cloud node selected")
+        try expectEqual(mixed.selectedID, localID, "existing valid local selection preserved on cloud sync")
+        try mixed.select("tokyo3-001")
+        try expectEqual(mixed.selectedID, "tokyo3-001", "cloud node explicitly selected")
 
         let mixedZero = mixed.reconcileCloudNodes([])
         try expectEqual(mixedZero.totalCloudNodes, 0, "zero cloud nodes remain")
@@ -516,6 +522,8 @@ struct TestAuthSyncRunner {
         )
 
         _ = catalog.reconcileCloudNodes([tokyo, sg])
+        try expectEqual(catalog.selectedID, localID, "existing valid local selection preserved on cloud sync")
+        try catalog.select("tokyo3-001")
         try expectEqual(catalog.selectedID, "tokyo3-001", "cloud node currently selected")
 
         let activeRemoved = catalog.clearCloudNodes()
@@ -1087,5 +1095,304 @@ struct TestAuthSyncRunner {
             "连接超时：检测到本机开启了其他代理的 TUN 模式（utun1500，如 Clash Party），可能拦截了节点流量；请先关闭对方 TUN 后重试。",
             "foreignTunConflictMessage matches expected user-facing copy"
         )
+    }
+
+    static func testImportedProxyGroupsIsolationAndDeletion() throws {
+        try expectEqual(VPNNodeCatalog.normalizedImportedGroupName(from: "机场A.yaml"), "机场A", "strips .yaml extension")
+        try expectEqual(VPNNodeCatalog.normalizedImportedGroupName(from: "/tmp/My Sub.yml"), "My Sub", "strips path and .yml")
+        try expectEqual(VPNNodeCatalog.normalizedImportedGroupName(from: "   .yaml "), nil, "blank stem returns nil")
+
+        var catalog = VPNNodeCatalog.initial
+        let tokyo = YGCloudNodePayload(
+            id: "tokyo3-001",
+            name: "Japan 01",
+            regionCode: "JP",
+            wireGuardConfig: AuthSyncFixtures.sampleWGConfigTokyo,
+            isDefault: true
+        )
+        _ = catalog.reconcileCloudNodes([tokyo])
+
+        // Import group A containing a node with the same name as the company node ("Japan 01") plus "HK 01".
+        let groupAInputs = [
+            YGYAMLNodeInput(name: "Japan 01", protocolType: "vless", server: "jp-a.example.com", port: 443, proxyYAML: AuthSyncFixtures.sampleLocalYAML),
+            YGYAMLNodeInput(name: "HK 01", protocolType: "vless", server: "hk-a.example.com", port: 443, proxyYAML: AuthSyncFixtures.sampleLocalYAML),
+        ]
+        let sumA = try catalog.importYAMLNodes(groupAInputs, groupName: "机场A", replaceMatchingNames: true)
+        try expectEqual(sumA.addedCount, 2, "group A adds 2 nodes without overwriting company Japan 01")
+        try expectEqual(sumA.updatedCount, 0, "company node must not be updated by local YAML")
+        let companyTokyo = catalog.nodes.first(where: { $0.id == "tokyo3-001" })
+        try expectEqual(companyTokyo?.isCloudManaged, true, "company Japan 01 remains cloud-managed")
+        try expectEqual(companyTokyo?.groupName, nil, "company node keeps nil groupName")
+
+        // Import group B with same alias "HK 01" -> must NOT overwrite group A's HK 01.
+        let groupBInputs = [
+            YGYAMLNodeInput(name: "HK 01", protocolType: "vless", server: "hk-b.example.com", port: 443, proxyYAML: AuthSyncFixtures.sampleLocalYAML),
+        ]
+        let sumB = try catalog.importYAMLNodes(groupBInputs, groupName: "机场B", replaceMatchingNames: true)
+        try expectEqual(sumB.addedCount, 1, "group B creates distinct node in its own group")
+        try expectEqual(catalog.nodes.filter { $0.groupName == "机场A" }.count, 2, "group A still has 2 nodes")
+        try expectEqual(catalog.nodes.filter { $0.groupName == "机场B" }.count, 1, "group B has 1 node")
+
+        // Re-importing group A updates its existing node in-place.
+        let reimportA = try catalog.importYAMLNodes([groupAInputs[1]], groupName: "机场A", replaceMatchingNames: true)
+        try expectEqual(reimportA.addedCount, 0, "re-importing into same group does not duplicate")
+        try expectEqual(reimportA.updatedCount, 1, "re-importing into same group updates in-place")
+
+        // Keychain JSON round-trip preserves groupName.
+        let decoded = try VPNNodeCatalog.decode(try JSONEncoder().encode(catalog))
+        try expectEqual(decoded.nodes.filter { $0.groupName == "机场A" }.count, 2, "groupName survives JSON round-trip")
+        try expectEqual(decoded.nodes.filter { $0.groupName == "机场B" }.count, 1, "group B survives JSON round-trip")
+
+        // Deleting group A removes only group A and leaves company + group B intact.
+        let groupANodeID = catalog.nodes.first(where: { $0.groupName == "机场A" })!.id
+        try catalog.select(groupANodeID)
+        let deleted = catalog.removeImportedGroup(named: "机场A")
+        try expectEqual(deleted.removedCount, 2, "removed 2 nodes in group A")
+        try expectEqual(deleted.removedSelected, true, "detected active selection belonged to deleted group")
+        try expectEqual(catalog.nodes.filter { $0.groupName == "机场A" }.count, 0, "group A completely removed")
+        try expectEqual(catalog.nodes.filter { $0.isCloudManaged == true }.count, 1, "company node untouched")
+        try expectEqual(catalog.nodes.filter { $0.groupName == "机场B" }.count, 1, "group B untouched")
+    }
+
+    static func testTrafficModelsAvatarDecodeAndReconcilePassthrough() throws {
+        // 1. Flexible decoding of YGTrafficTotals (Double / String / omitted totalBytes)
+        let flexTotalsJSON = """
+        {
+          "periodMonth": "2026-12",
+          "rxBytes": 123456.0,
+          "txBytes": "654321"
+        }
+        """
+        let flexTotals = try JSONDecoder().decode(YGTrafficTotals.self, from: Data(flexTotalsJSON.utf8))
+        try expectEqual(flexTotals.periodMonth, "2026-12", "periodMonth decoded")
+        try expectEqual(flexTotals.rxBytes, 123_456, "Double rxBytes decoded")
+        try expectEqual(flexTotals.txBytes, 654_321, "String txBytes decoded")
+        try expectEqual(flexTotals.totalBytes, 777_777, "omitted totalBytes derived from rx+tx")
+
+        // 2. YGNodeTrafficSummary default quota & warning levels
+        try expectEqual(YGNodeTrafficSummary.defaultMonthlyQuotaBytes, 1_000_000_000_000, "default quota is 1 TB decimal")
+        let warningNodeJSON = """
+        {
+          "periodMonth": "2026-12",
+          "rxBytes": 700000000000,
+          "txBytes": 150000000000
+        }
+        """
+        let warningNode = try JSONDecoder().decode(YGNodeTrafficSummary.self, from: Data(warningNodeJSON.utf8))
+        try expectEqual(warningNode.monthlyQuotaBytes, 1_000_000_000_000, "missing quota falls back to 1 TB")
+        try expectEqual(warningNode.totalBytes, 850_000_000_000, "totalBytes derived")
+        try expectEqual(warningNode.usagePercent, 85.0, "usagePercent computed")
+        try expectEqual(warningNode.warningLevel, "warning", "85% maps to warning")
+        try expectEqual(warningNode.isWarning, true, "isWarning true")
+        try expectEqual(warningNode.isExceeded, false, "isExceeded false")
+
+        let exceededNodeJSON = """
+        {
+          "periodMonth": "2026-12",
+          "rxBytes": 900000000000,
+          "txBytes": 200000000000,
+          "totalBytes": 1100000000000,
+          "monthlyQuotaBytes": 1000000000000,
+          "usagePercent": 110.0,
+          "warningLevel": "exceeded"
+        }
+        """
+        let exceededNode = try JSONDecoder().decode(YGNodeTrafficSummary.self, from: Data(exceededNodeJSON.utf8))
+        try expectEqual(exceededNode.isExceeded, true, "110% maps to exceeded")
+
+        // 3. Full sync JSON with avatarId, periodMonth, monthlyTraffic on user/device/node
+        let syncJSON = """
+        {
+          "periodMonth": "2026-12",
+          "monthlyTraffic": {
+            "periodMonth": "2026-12",
+            "rxBytes": 400000000000,
+            "txBytes": 100000000000,
+            "totalBytes": 500000000000
+          },
+          "user": {
+            "id": "usr_09",
+            "username": "alice",
+            "email": "alice@example.com",
+            "role": "member",
+            "avatarId": "A03",
+            "monthlyTraffic": {
+              "periodMonth": "2026-12",
+              "rxBytes": 400000000000,
+              "txBytes": 100000000000,
+              "totalBytes": 500000000000
+            }
+          },
+          "syncVersion": 9,
+          "syncedAt": "2026-12-07T03:00:00Z",
+          "nodes": [
+            {
+              "id": "tokyo3-001",
+              "name": "Japan 01",
+              "regionCode": "JP",
+              "status": "online",
+              "wireGuardConfig": "[Interface]\\nPrivateKey = cGorX3lG8gQ2d7t6c9aF3J8wK2xM9pR4vT6yZ1nB5kE=\\nAddress = 10.66.66.2/32\\n\\n[Peer]\\nPublicKey = hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=\\nEndpoint = [2001:db8::1]:51820\\nAllowedIPs = 0.0.0.0/0\\n",
+              "isDefault": true,
+              "monthlyQuotaBytes": 2000000000000,
+              "monthlyTraffic": {
+                "periodMonth": "2026-12",
+                "rxBytes": 1500000000000,
+                "txBytes": 200000000000,
+                "totalBytes": 1700000000000,
+                "monthlyQuotaBytes": 2000000000000,
+                "usagePercent": 85.0,
+                "warningLevel": "warning"
+              }
+            }
+          ],
+          "devices": [
+            {
+              "id": "dev_09",
+              "deviceName": "Alice MacBook",
+              "isCurrent": true,
+              "monthlyTraffic": {
+                "periodMonth": "2026-12",
+                "rxBytes": 250000000000,
+                "txBytes": 50000000000,
+                "totalBytes": 300000000000
+              }
+            }
+          ]
+        }
+        """
+        let syncResp = try JSONDecoder().decode(YGClientSyncResponse.self, from: Data(syncJSON.utf8))
+        try expectEqual(syncResp.periodMonth, "2026-12", "sync periodMonth decoded")
+        try expectEqual(syncResp.user.avatarId, "A03", "user avatarId decoded")
+        try expectEqual(syncResp.monthlyTraffic?.totalBytes, 500_000_000_000, "top-level monthlyTraffic decoded")
+        try expectEqual(syncResp.devices[0].monthlyTraffic?.totalBytes, 300_000_000_000, "device monthlyTraffic decoded")
+        try expectEqual(syncResp.nodes[0].monthlyQuotaBytes, 2_000_000_000_000, "node monthlyQuotaBytes decoded")
+        try expectEqual(syncResp.nodes[0].monthlyTraffic?.warningLevel, "warning", "node monthlyTraffic decoded")
+
+        // 4. Legacy YGAuthSession JSON (without avatarId & monthlyTraffic) decodes safely
+        let legacySessionJSON = """
+        {
+          "serverURL": "https://yg-vpn.juvymark1.workers.dev",
+          "accessToken": "acc",
+          "refreshToken": "ref",
+          "user": { "id": "u1", "username": "legacy" },
+          "syncVersion": 2,
+          "devices": [],
+          "sessionExpired": false
+        }
+        """
+        let legacySession = try JSONDecoder().decode(YGAuthSession.self, from: Data(legacySessionJSON.utf8))
+        try expectEqual(legacySession.avatarId, "", "legacy session avatarId defaults to empty")
+        try expectEqual(legacySession.monthlyTraffic, nil, "legacy session monthlyTraffic defaults to nil")
+
+        // 5. reconcileCloudNodes passes monthlyQuotaBytes/monthlyTraffic through for cloud nodes only
+        var catalog = VPNNodeCatalog.initial
+        let localID = try catalog.saveNode(VPNNodeDraft(alias: "Local HK", serverLabel: "HK", regionCode: "HK"))
+        try catalog.saveYAMLNode(
+            YGYAMLNodeInput(name: "Local HK", protocolType: "vless", server: "hk.example.com", port: 443, proxyYAML: AuthSyncFixtures.sampleLocalYAML),
+            for: localID
+        )
+        _ = catalog.reconcileCloudNodes(syncResp.nodes)
+        let cloudNode = catalog.nodes.first(where: { $0.id == "tokyo3-001" })
+        let localNode = catalog.nodes.first(where: { $0.id == localID })
+        try expectEqual(cloudNode?.monthlyQuotaBytes, 2_000_000_000_000, "cloud node preserves monthlyQuotaBytes")
+        try expectEqual(cloudNode?.monthlyTraffic?.totalBytes, 1_700_000_000_000, "cloud node preserves monthlyTraffic")
+        try expectEqual(localNode?.monthlyQuotaBytes, nil, "local node monthlyQuotaBytes stays nil")
+        try expectEqual(localNode?.monthlyTraffic, nil, "local node monthlyTraffic stays nil")
+
+        // updateNodeTraffic updates cloud node only
+        let refreshedNodeTraffic = YGNodeTrafficSummary(
+            periodMonth: "2026-12",
+            rxBytes: 1_800_000_000_000,
+            txBytes: 300_000_000_000,
+            monthlyQuotaBytes: 2_000_000_000_000
+        )
+        catalog.updateNodeTraffic(nodeID: "tokyo3-001", monthlyTraffic: refreshedNodeTraffic)
+        catalog.updateNodeTraffic(nodeID: localID, monthlyTraffic: refreshedNodeTraffic)
+        try expectEqual(catalog.nodes.first(where: { $0.id == "tokyo3-001" })?.monthlyTraffic?.isExceeded, true, "cloud node traffic updated in memory")
+        try expectEqual(catalog.nodes.first(where: { $0.id == localID })?.monthlyTraffic, nil, "local node ignored by updateNodeTraffic")
+
+        // 6. 409 conflict HTTP error maps to clear Chinese non-terminal error
+        let conflictJSON = #"{"error":{"code":"conflict","message":"username already exists"}}"#
+        let conflictErr = YGAuthClient.mapHTTPError(status: 409, data: Data(conflictJSON.utf8))
+        try expectEqual(conflictErr.isTerminalRevocation, false, "409 conflict is not terminal revocation")
+        try expect(conflictErr.localizedDescription.contains("用户名已被占用"), "409 conflict provides clear Chinese message")
+    }
+
+    static func testControlPlaneDirectRuleAndFakeIPFilter() throws {
+        let workerDirect = YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev")
+        try expectEqual(workerDirect?.rule, "DOMAIN,yg-vpn.juvymark1.workers.dev,DIRECT", "worker domain produces DOMAIN direct rule")
+        try expectEqual(workerDirect?.fakeIPFilterHost, "yg-vpn.juvymark1.workers.dev", "worker domain added to fake-ip-filter")
+
+        let ipv4Direct = YGMihomoEngine.controlPlaneDirectRule(for: "http://127.0.0.1:8787")
+        try expectEqual(ipv4Direct?.rule, "IP-CIDR,127.0.0.1/32,DIRECT,no-resolve", "IPv4 produces IP-CIDR/32 direct rule")
+        try expectEqual(ipv4Direct?.fakeIPFilterHost, nil, "IPv4 does not enter fake-ip-filter")
+
+        let ipv6Direct = YGMihomoEngine.controlPlaneDirectRule(for: "https://[2001:db8::1]:8443")
+        try expectEqual(ipv6Direct?.rule, "IP-CIDR6,2001:db8::1/128,DIRECT,no-resolve", "IPv6 produces IP-CIDR6/128 direct rule")
+        try expectEqual(ipv6Direct?.fakeIPFilterHost, nil, "IPv6 does not enter fake-ip-filter")
+
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "") == nil, "empty URL returns nil")
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://bad,host.example") == nil, "malformed host rejected")
+    }
+
+    static func testReconcileAbsorbsLocalDuplicatesAndPublicTemplateByPeerPublicKey() throws {
+        var catalog = VPNNodeCatalog.initial
+
+        // Manually imported copy of SG (same Peer PublicKey as cloud sg-001, but random local UUID)
+        let localSGID = try catalog.saveNode(VPNNodeDraft(alias: "Japan 02", serverLabel: "Local Manual JP02", regionCode: "JP"))
+        try catalog.saveProfile(VPNProfile(name: "Japan 02", configuration: AuthSyncFixtures.sampleWGConfigSG), for: localSGID)
+
+        // Independent local VLESS node that must never be touched
+        let localHKID = try catalog.saveNode(VPNNodeDraft(alias: "Local HK", serverLabel: "HK", regionCode: "HK"))
+        try catalog.saveYAMLNode(
+            YGYAMLNodeInput(name: "Local HK", protocolType: "vless", server: "hk.example.com", port: 443, proxyYAML: AuthSyncFixtures.sampleLocalYAML),
+            for: localHKID
+        )
+        try catalog.select(localSGID)
+
+        // 1. Server returns full Tokyo + public template (no PrivateKey/Address) for SG
+        let sgPublicTemplate = """
+        # Public template without PrivateKey/Address
+        [Interface]
+        DNS = 1.1.1.1
+        MTU = 1280
+
+        [Peer]
+        PublicKey = 3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK0E=
+        Endpoint = 198.51.100.20:51820
+        AllowedIPs = 0.0.0.0/0
+        """
+        let tokyoCloud = YGCloudNodePayload(
+            id: "tokyo3-001",
+            name: "Japan 01",
+            regionCode: "JP",
+            wireGuardConfig: AuthSyncFixtures.sampleWGConfigTokyo,
+            isDefault: true
+        )
+        let sgTemplateCloud = YGCloudNodePayload(
+            id: "tokyo3-002",
+            name: "Japan 02",
+            regionCode: "JP",
+            wireGuardConfig: sgPublicTemplate
+        )
+
+        let summary1 = catalog.reconcileCloudNodes([tokyoCloud, sgTemplateCloud])
+        try expectEqual(summary1.totalCloudNodes, 2, "template node promoted to cloud using local profile")
+        try expectEqual(catalog.nodes.filter { $0.isCloudManaged == true }.map(\.id), ["tokyo3-001", "tokyo3-002"], "both nodes under company bucket")
+        try expectEqual(catalog.nodes.filter { $0.isCloudManaged != true }.map(\.id), [localHKID], "duplicate local SG absorbed, unrelated local HK kept")
+        try expectEqual(catalog.selectedID, "tokyo3-002", "selection migrated smoothly from absorbed local UUID to cloud ID")
+
+        // 2. Now server returns full config for tokyo3-002 while another local duplicate with same Peer PublicKey exists
+        let dupLocalID = try catalog.saveNode(VPNNodeDraft(alias: "Japan 02 Local Dup", serverLabel: "Dup", regionCode: "JP"))
+        try catalog.saveProfile(VPNProfile(name: "Japan 02 Local Dup", configuration: AuthSyncFixtures.sampleWGConfigSG), for: dupLocalID)
+        let sgFullCloud = YGCloudNodePayload(
+            id: "tokyo3-002",
+            name: "Japan 02",
+            regionCode: "JP",
+            wireGuardConfig: AuthSyncFixtures.sampleWGConfigSG
+        )
+        _ = catalog.reconcileCloudNodes([tokyoCloud, sgFullCloud])
+        try expectEqual(catalog.nodes.filter { $0.isCloudManaged == true }.map(\.id), ["tokyo3-001", "tokyo3-002"], "two company nodes")
+        try expectEqual(catalog.nodes.filter { $0.isCloudManaged != true }.map(\.id), [localHKID], "duplicate local copy deduplicated cleanly")
     }
 }

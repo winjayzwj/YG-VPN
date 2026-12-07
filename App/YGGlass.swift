@@ -81,8 +81,8 @@ enum YGAppearanceMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Tabs inside the 设置 page. Shared by the popover, main window and MenuApp.
-enum YGSettingsTab: String, CaseIterable, Identifiable {
+/// Sections inside the 设置 page. Shared by the main window and MenuApp for scroll targeting.
+enum YGSettingsSection: String, CaseIterable, Identifiable {
     case general
     case proxy
     case advanced
@@ -252,21 +252,39 @@ enum YGPalette {
     }
 }
 
-extension Font {
-    /// 统一使用苹方（PingFang SC）柔和圆润字形，数字场景配合 `.monospacedDigit()` 使用。
-    static func yg(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        let name: String
+extension NSFont {
+    static func yg(_ size: CGFloat, weight: Font.Weight = .regular, monospaced: Bool = false) -> NSFont {
+        let latin: String
+        let chinese: String
         switch weight {
         case .ultraLight, .thin, .light:
-            name = "PingFangSC-Light"
+            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
+            chinese = "PingFangSC-Light"
         case .medium:
-            name = "PingFangSC-Medium"
+            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Medium"
+            chinese = "PingFangSC-Medium"
         case .semibold, .bold, .heavy, .black:
-            name = "PingFangSC-Semibold"
+            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
+            chinese = "PingFangSC-Semibold"
         default:
-            name = "PingFangSC-Regular"
+            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Regular"
+            chinese = "PingFangSC-Regular"
         }
-        return .custom(name, size: size)
+        // Keep Simplified Chinese glyph forms even on systems with another preferred language.
+        let descriptor = NSFontDescriptor(name: latin, size: size).addingAttributes([
+            .cascadeList: [NSFontDescriptor(name: chinese, size: 0)]
+        ])
+        return NSFont(descriptor: descriptor, size: size) ?? .systemFont(ofSize: size)
+    }
+}
+
+extension Font {
+    static func yg(_ size: CGFloat, weight: Weight = .regular) -> Font {
+        Font(NSFont.yg(size, weight: weight))
+    }
+
+    static func ygMono(_ size: CGFloat, weight: Weight = .regular) -> Font {
+        Font(NSFont.yg(size, weight: weight, monospaced: true))
     }
 }
 
@@ -353,7 +371,7 @@ private struct WindowAppearanceSync: NSViewRepresentable {
     }
 }
 
-/// Apply theme, color scheme, accent tint, and PingFang font across a window or floating popover.
+/// Apply theme, color scheme, accent tint, and the default text font across a window or popover.
 struct YGWindowSurface: ViewModifier {
     var radius: CGFloat = 0
     @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.blue.rawValue
@@ -508,7 +526,7 @@ struct YGSwitchStyle: ToggleStyle {
     }
 }
 
-/// Accent-tinted primary action button that always honors `ygTheme.accent` and PingFang font.
+/// Accent-tinted primary action button that honors `ygTheme.accent` and the app font.
 struct YGProminentButtonStyle: ButtonStyle {
     var compact: Bool = false
 
@@ -627,7 +645,7 @@ struct YGMenuAnchorRepresentable: NSViewRepresentable {
     }
 }
 
-/// Native NSMenu dropdown styled with PingFang font and `ygTheme.accent` indicator (replaces system-blue `NSPopUpButton`).
+/// Native dropdown with the app font and a themed selection indicator.
 struct YGMenuPicker<Option, ID: Hashable>: View {
     let options: [Option]
     @Binding var selection: ID
@@ -687,6 +705,7 @@ struct YGMenuPicker<Option, ID: Hashable>: View {
     private func openMenu() {
         guard let anchor = anchorView else { return }
         let menu = NSMenu()
+        menu.font = .yg(NSFont.menuFont(ofSize: 0).pointSize)
         menu.autoenablesItems = false
         let target = YGMenuItemTarget { obj in
             if let picked = obj as? ID {

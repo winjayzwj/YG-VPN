@@ -1,25 +1,47 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Network
 import OSLog
 import WireGuardKit
 
+struct YGLiveProxyGroupState: Equatable, Sendable {
+    let name: String
+    let type: String
+    let now: String?
+    let all: [String]
+    /// Latest positive delay (in ms) from Mihomo proxy history. Absent means unmeasured or no positive history.
+    let delays: [String: Int]
+}
+
 /// Native Mihomo-backed VPN engine supporting direct WireGuard, generic SSH relay,
-/// optional UDP source-port pinning, hot rule/mode reloads, and privileged TUN mode.
+/// optional UDP source-port pinning, hot rule/mode reloads, full Clash subscriptions, and privileged TUN mode.
 @MainActor
 final class YGMihomoEngine {
     static let log = Logger(subsystem: "com.winjay.personalvpn", category: "MihomoEngine")
+    nonisolated static let internalDNSProxyGroupName = "YG-DNS-PROXY"
+    private nonisolated static let virtualActionNames: Set<String> = [
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"
+    ]
+    private nonisolated static let complexRuleKinds: Set<String> = [
+        "AND", "OR", "NOT", "PROCESS-PATH-REGEX", "PROCESS-NAME-REGEX", "DOMAIN-REGEX"
+    ]
+
+    private nonisolated static func isVirtualActionName(_ name: String) -> Bool {
+        virtualActionNames.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
 
     var onStatus: ((YGMeasurement) -> Void)?
     var onStop: ((String?) -> Void)?
     private(set) var ruleSnapshot: YGRuleSnapshot?
 
-    /// When true and no SSH relay is configured, pins the WireGuard UDP source port
-    /// via `yg-tunnel relay-bridge` (`mode: "udp-pin"`) if the profile declares `ListenPort`.
-    var pinSourcePort = false
-
     /// True while `yg-mihomo` is actively running TUN mode under the privileged helper.
     var isTunActive: Bool { runningUnderHelper && routing?.tunEnabled == true && !stopping }
+
+    /// Current cumulative session traffic counters even while UI publishing is throttled.
+    var currentTrafficTotals: (rxBytes: UInt64, txBytes: UInt64) {
+        (lastSample.rxBytes ?? 0, lastSample.txBytes ?? 0)
+    }
 
     /// Controls whether UI-facing traffic ticks and frequent latency probes should run.
     private(set) var isUIVisible = false
@@ -119,11 +141,22 @@ final class YGMihomoEngine {
     private var currentProfile: VPNProfile?
     private var currentTunnelConfig: TunnelConfiguration?
     private var currentNodeID: String?
+    private var currentControlPlaneURL: String?
+    private var activeSubscriptionID: String?
+    private var activeSubscriptionParsed: YGYAMLSubscriptionParseResult?
+    private var activeSubscriptionGroupSelections: [String: String] = [:]
     private var effectiveServer: String?
     private var effectivePort: Int?
     private var routing: YGSettings?
     private var effectiveRuntimeSettings: YGSettings?
     private var consecutiveLatencyFailures = 0
+
+    /// True while the engine is running in full Clash subscription mode.
+    var isSubscriptionMode: Bool { activeSubscriptionParsed != nil }
+
+    private var primaryProbeProxyName: String {
+        activeSubscriptionParsed?.primaryGroupName ?? "YG"
+    }
 
     private var lastSample = YGMeasurement()
     private var baseRxBytes: UInt64 = 0
@@ -143,7 +176,12 @@ final class YGMihomoEngine {
 
     // MARK: - Public Lifecycle API
 
-    func start(profile: VPNProfile, settings: YGSettings, nodeID: String) async throws {
+    func start(
+        profile: VPNProfile,
+        settings: YGSettings,
+        nodeID: String,
+        controlPlaneURL: String? = nil
+    ) async throws {
         guard !stopping else { throw CancellationError() }
         guard mihomoProcess == nil && !runningUnderHelper else {
             throw YGTunnelError("连接引擎正在运行，请先断开当前连接。")
@@ -231,6 +269,10 @@ final class YGMihomoEngine {
         currentProfile = profile
         currentTunnelConfig = tunnelConfig
         currentNodeID = nodeID
+        currentControlPlaneURL = controlPlaneURL
+        activeSubscriptionID = nil
+        activeSubscriptionParsed = nil
+        activeSubscriptionGroupSelections = [:]
 
         do {
             let resolvedServer: String?
@@ -301,14 +343,169 @@ final class YGMihomoEngine {
         }
     }
 
+    func startSubscription(
+        subscriptionID: String,
+        parsed: YGYAMLSubscriptionParseResult,
+        settings: YGSettings,
+        savedGroupSelections: [String: String] = [:],
+        controlPlaneURL: String? = nil
+    ) async throws {
+        guard !stopping else { throw CancellationError() }
+        guard mihomoProcess == nil && !runningUnderHelper else {
+            throw YGTunnelError("连接引擎正在运行，请先断开当前连接。")
+        }
+
+        try validateSettings(settings)
+        guard !parsed.proxies.isEmpty || (parsed.proxyProvidersYAML != nil && !parsed.proxyGroups.isEmpty) else {
+            throw YGTunnelError("订阅配置中没有可用的代理节点。")
+        }
+
+        let primaryGroup = parsed.primaryGroupName
+        let customRules = try Self.formatCustomRulesForSubscription(settings.rules, proxyAction: primaryGroup)
+
+        if settings.tunEnabled {
+            guard await YGTunHelper.isHelperReachable() else {
+                if YGTunHelper.isHelperInstalled {
+                    throw YGTunHelperError.helperUnreachable("TUN 后台服务未运行，请在代理设置中重新安装后台服务。")
+                }
+                throw YGTunHelperError.helperNotInstalled
+            }
+        }
+
+        let neededPorts = listeningPorts(for: settings)
+        guard !stopping else { throw CancellationError() }
+
+        await reclaimOrphanedYGMihomo()
+        guard !stopping else { throw CancellationError() }
+
+        var launchSettings = settings
+        var useHelperForLaunch = settings.tunEnabled
+        if !neededPorts.isEmpty {
+            if let busyPort = neededPorts.first(where: ClashControl.isPortListening) {
+                let occupant = await Task.detached(priority: .userInitiated) {
+                    ClashControl.portOccupant(for: busyPort)
+                }.value
+                throw YGPortBusyError(occupant: occupant)
+            }
+            let allDirectlyBindable = neededPorts.allSatisfy(ClashControl.isPortAvailable)
+            if !allDirectlyBindable && !useHelperForLaunch {
+                if await YGTunHelper.isHelperReachable() {
+                    useHelperForLaunch = true
+                    Self.log.notice("using privileged helper to immediately bind TIME_WAIT ports \(neededPorts.description, privacy: .public)")
+                } else {
+                    launchSettings = substituteTimeWaitPorts(in: settings)
+                    Self.log.notice("ports in cross-UID TIME_WAIT; temporarily shifted to mixed=\(launchSettings.mixedPort ?? 0) http=\(launchSettings.httpPort ?? 0) socks=\(launchSettings.socksPort ?? 0)")
+                }
+            }
+        }
+
+        let runtimeDir = try prepareRuntimeDirectory()
+        let configURL = runtimeDir.appendingPathComponent("config.yaml", isDirectory: false)
+        let socketPath = makeControlSocketPath(in: runtimeDir)
+        let probePort = Self.allocateLoopbackPort(excluding: Set(neededPorts + listeningPorts(for: launchSettings)))
+
+        workDirURL = runtimeDir
+        configFileURL = configURL
+        controlSocketPath = socketPath
+        exitProbePort = probePort
+        currentProfile = nil
+        currentTunnelConfig = nil
+        currentNodeID = nil
+        effectiveServer = nil
+        effectivePort = nil
+        currentControlPlaneURL = controlPlaneURL
+        activeSubscriptionID = subscriptionID
+        activeSubscriptionParsed = parsed
+        activeSubscriptionGroupSelections = savedGroupSelections
+
+        do {
+            let providerSubdir = resolveSubscriptionProviderSubdir(
+                for: subscriptionID,
+                in: runtimeDir,
+                useHelper: useHelperForLaunch
+            )
+            let yaml = try buildSubscriptionConfigYAML(
+                subscriptionID: subscriptionID,
+                parsed: parsed,
+                settings: launchSettings,
+                customRules: customRules,
+                runtimeDir: runtimeDir,
+                providerSubdir: providerSubdir
+            )
+            try writeConfigFile(yaml, to: configURL)
+
+            do {
+                try await launchMihomo(
+                    settings: launchSettings,
+                    useHelper: useHelperForLaunch,
+                    workDir: runtimeDir,
+                    configURL: configURL,
+                    controlSocket: socketPath
+                )
+            } catch {
+                guard !stopping, hasCustomGeoDataFiles() else { throw error }
+                Self.log.error("mihomo subscription launch failed with custom GeoData, falling back to bundled GeoData: \(error.localizedDescription, privacy: .public)")
+                syncBundledGeoData(to: runtimeDir, preferCustom: false)
+                try await launchMihomo(
+                    settings: launchSettings,
+                    useHelper: useHelperForLaunch,
+                    workDir: runtimeDir,
+                    configURL: configURL,
+                    controlSocket: socketPath
+                )
+            }
+            guard !stopping else { throw CancellationError() }
+
+            await Self.replaySavedGroupSelections(
+                socketPath: socketPath,
+                parsed: parsed,
+                selections: savedGroupSelections
+            )
+            guard !stopping else { throw CancellationError() }
+
+            routing = settings
+            effectiveRuntimeSettings = launchSettings
+            ruleSnapshot = Self.makeSubscriptionRuleSnapshot(
+                subscriptionID: subscriptionID,
+                parsed: parsed,
+                customRules: customRules
+            )
+            applyPortFields(from: launchSettings, to: &lastSample)
+            publish()
+            startMonitors()
+            Self.log.notice("mihomo subscription engine started sub=\(subscriptionID, privacy: .public) proxies=\(parsed.proxies.count) groups=\(parsed.proxyGroups.count) tun=\(settings.tunEnabled) mode=\(settings.mode, privacy: .public)")
+        } catch {
+            if !stopping {
+                failure = error.localizedDescription
+            }
+            cleanupSubprocessesAndFiles(syncHelperStop: false)
+            throw error
+        }
+    }
+
     func apply(_ settings: YGSettings) async throws {
         guard !stopping else { throw YGTunnelError("连接已关闭。") }
         guard !changing,
               let previous = routing,
-              let profile = currentProfile,
               let runtimeDir = workDirURL,
               let configURL = configFileURL,
               let socketPath = controlSocketPath else {
+            throw YGTunnelError("正在切换设置或尚未建立连接，请稍后再试。")
+        }
+
+        if let parsed = activeSubscriptionParsed {
+            try await applySubscriptionSettings(
+                settings,
+                parsed: parsed,
+                previous: previous,
+                runtimeDir: runtimeDir,
+                configURL: configURL,
+                socketPath: socketPath
+            )
+            return
+        }
+
+        guard let profile = currentProfile else {
             throw YGTunnelError("正在切换设置或尚未建立连接，请稍后再试。")
         }
 
@@ -495,6 +692,376 @@ final class YGMihomoEngine {
         }
     }
 
+    private func applySubscriptionSettings(
+        _ settings: YGSettings,
+        parsed: YGYAMLSubscriptionParseResult,
+        previous: YGSettings,
+        runtimeDir: URL,
+        configURL: URL,
+        socketPath: String
+    ) async throws {
+        try validateSettings(settings)
+
+        var previousComparable = previous
+        previousComparable.systemProxyEnabled = settings.systemProxyEnabled
+        if previousComparable == settings {
+            routing = settings
+            return
+        }
+
+        let primaryGroup = parsed.primaryGroupName
+        let customRules = try Self.formatCustomRulesForSubscription(settings.rules, proxyAction: primaryGroup)
+        let subID = activeSubscriptionID ?? "subscription"
+
+        // Fast path: mode-only change uses PATCH /configs {"mode": ...} without dropping connections or resetting group choices.
+        var previousModeAdjusted = previous
+        previousModeAdjusted.systemProxyEnabled = settings.systemProxyEnabled
+        previousModeAdjusted.mode = settings.mode
+        if previousModeAdjusted == settings {
+            changing = true
+            defer {
+                changing = false
+                publish()
+            }
+            try await Self.patchMihomoMode(socketPath: socketPath, mode: settings.mode)
+            if settings.mode == "all" && primaryGroup != "GLOBAL" {
+                do {
+                    try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: primaryGroup)
+                } catch {
+                    try? await Self.patchMihomoMode(socketPath: socketPath, mode: previous.mode)
+                    throw error
+                }
+            }
+            var updatedEffective = effectiveRuntimeSettings ?? settings
+            updatedEffective.mode = settings.mode
+            updatedEffective.systemProxyEnabled = settings.systemProxyEnabled
+            let providerSubdir = resolveSubscriptionProviderSubdir(
+                for: subID,
+                in: runtimeDir,
+                useHelper: runningUnderHelper || updatedEffective.tunEnabled
+            )
+            if let syncedYAML = try? buildSubscriptionConfigYAML(
+                subscriptionID: subID,
+                parsed: parsed,
+                settings: updatedEffective,
+                customRules: customRules,
+                runtimeDir: runtimeDir,
+                providerSubdir: providerSubdir
+            ) {
+                try? writeConfigFile(syncedYAML, to: configURL)
+            }
+            routing = settings
+            effectiveRuntimeSettings = updatedEffective
+            scheduleExitRefresh()
+            Self.log.notice("mihomo subscription patched mode=\(settings.mode, privacy: .public)")
+            return
+        }
+
+        if settings.tunEnabled && !previous.tunEnabled {
+            guard await YGTunHelper.isHelperReachable() else {
+                if YGTunHelper.isHelperInstalled {
+                    throw YGTunHelperError.helperUnreachable("TUN 后台服务未运行，请在代理设置中重新安装后台服务。")
+                }
+                throw YGTunHelperError.helperNotInstalled
+            }
+        }
+
+        let oldPorts = Set(listeningPorts(for: effectiveRuntimeSettings ?? previous))
+        let requestedPorts = listeningPorts(for: settings)
+        let addedPorts = requestedPorts.filter { !oldPorts.contains($0) }
+        var effectiveNewSettings = settings
+        if let busyPort = addedPorts.first(where: ClashControl.isPortListening) {
+            let occupant = await Task.detached(priority: .userInitiated) {
+                ClashControl.portOccupant(for: busyPort)
+            }.value
+            throw YGPortBusyError(occupant: occupant)
+        }
+        if !addedPorts.isEmpty && addedPorts.contains(where: { !ClashControl.isPortAvailable($0) }) && !settings.tunEnabled && !runningUnderHelper {
+            effectiveNewSettings = substituteTimeWaitPorts(in: settings, preserving: oldPorts)
+            Self.log.notice("ports in cross-UID TIME_WAIT during subscription apply; shifted to mixed=\(effectiveNewSettings.mixedPort ?? 0) http=\(effectiveNewSettings.httpPort ?? 0) socks=\(effectiveNewSettings.socksPort ?? 0)")
+        }
+        let newPorts = listeningPorts(for: effectiveNewSettings)
+
+        let previousYAML = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
+        let targetUseHelper = (settings.tunEnabled == previous.tunEnabled)
+            ? (runningUnderHelper || settings.tunEnabled)
+            : settings.tunEnabled
+        let providerSubdir = resolveSubscriptionProviderSubdir(
+            for: subID,
+            in: runtimeDir,
+            useHelper: targetUseHelper
+        )
+        let newYAML = try buildSubscriptionConfigYAML(
+            subscriptionID: subID,
+            parsed: parsed,
+            settings: effectiveNewSettings,
+            customRules: customRules,
+            runtimeDir: runtimeDir,
+            providerSubdir: providerSubdir
+        )
+        let savedSelections = activeSubscriptionGroupSelections
+
+        changing = true
+        defer {
+            changing = false
+            publish()
+        }
+
+        if settings.tunEnabled == previous.tunEnabled && (runningUnderHelper == settings.tunEnabled || runningUnderHelper) {
+            let portsChanged = Set(newPorts) != oldPorts || settings.proxyEnabled != previous.proxyEnabled
+            do {
+                try writeConfigFile(newYAML, to: configURL)
+                try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
+                if portsChanged && !newPorts.allSatisfy({ ClashControl.isPortListening($0) }) {
+                    Self.log.notice("subscription hot reload did not rebind changed ports, performing seamless restart")
+                    cancelMonitors()
+                    baseRxBytes += currentProcessRxBytes
+                    baseTxBytes += currentProcessTxBytes
+                    currentProcessRxBytes = 0
+                    currentProcessTxBytes = 0
+                    let keepHelper = runningUnderHelper || settings.tunEnabled
+                    await stopMihomoInstance()
+                    try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
+                    try await launchMihomo(
+                        settings: effectiveNewSettings,
+                        useHelper: keepHelper,
+                        workDir: runtimeDir,
+                        configURL: configURL,
+                        controlSocket: socketPath
+                    )
+                    await Self.replaySavedGroupSelections(
+                        socketPath: socketPath,
+                        parsed: parsed,
+                        selections: savedSelections
+                    )
+                    startMonitors()
+                } else {
+                    if settings.mode == "all" && primaryGroup != "GLOBAL" {
+                        try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: primaryGroup)
+                    }
+                    await Self.replaySavedGroupSelections(
+                        socketPath: socketPath,
+                        parsed: parsed,
+                        selections: savedSelections
+                    )
+                }
+                routing = settings
+                effectiveRuntimeSettings = effectiveNewSettings
+                ruleSnapshot = Self.makeSubscriptionRuleSnapshot(
+                    subscriptionID: subID,
+                    parsed: parsed,
+                    customRules: customRules
+                )
+                applyPortFields(from: effectiveNewSettings, to: &lastSample)
+                scheduleExitRefresh()
+                Self.log.notice("mihomo subscription hot-reloaded mode=\(settings.mode, privacy: .public)")
+            } catch {
+                guard !stopping else { throw error }
+                let original = error
+                Self.log.error("subscription hot reload failed, rolling back: \(original.localizedDescription, privacy: .public)")
+                do {
+                    if !previousYAML.isEmpty {
+                        try writeConfigFile(previousYAML, to: configURL)
+                        try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
+                        if previous.mode == "all" && primaryGroup != "GLOBAL" {
+                            try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: primaryGroup)
+                        }
+                        await Self.replaySavedGroupSelections(
+                            socketPath: socketPath,
+                            parsed: parsed,
+                            selections: savedSelections
+                        )
+                    }
+                } catch {
+                    failure = "无法恢复原代理配置：\(error.localizedDescription)"
+                    stop(.settingsRollback)
+                }
+                throw original
+            }
+            return
+        }
+
+        // Switching between user-space mihomo and privileged helper TUN mode in subscription mode.
+        cancelMonitors()
+        baseRxBytes += currentProcessRxBytes
+        baseTxBytes += currentProcessTxBytes
+        currentProcessRxBytes = 0
+        currentProcessTxBytes = 0
+
+        await stopMihomoInstance()
+        try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
+
+        do {
+            try writeConfigFile(newYAML, to: configURL)
+            try await launchMihomo(
+                settings: effectiveNewSettings,
+                useHelper: settings.tunEnabled,
+                workDir: runtimeDir,
+                configURL: configURL,
+                controlSocket: socketPath
+            )
+            await Self.replaySavedGroupSelections(
+                socketPath: socketPath,
+                parsed: parsed,
+                selections: savedSelections
+            )
+            routing = settings
+            effectiveRuntimeSettings = effectiveNewSettings
+            ruleSnapshot = Self.makeSubscriptionRuleSnapshot(
+                subscriptionID: subID,
+                parsed: parsed,
+                customRules: customRules
+            )
+            applyPortFields(from: effectiveNewSettings, to: &lastSample)
+            startMonitors()
+            Self.log.notice("mihomo subscription switched runtime mode tun=\(settings.tunEnabled)")
+        } catch {
+            guard !stopping else { throw error }
+            let original = error
+            Self.log.error("subscription runtime switch failed, attempting rollback: \(original.localizedDescription, privacy: .public)")
+            do {
+                if !previousYAML.isEmpty {
+                    try writeConfigFile(previousYAML, to: configURL)
+                    try await launchMihomo(
+                        settings: effectiveRuntimeSettings ?? previous,
+                        useHelper: previous.tunEnabled,
+                        workDir: runtimeDir,
+                        configURL: configURL,
+                        controlSocket: socketPath
+                    )
+                    await Self.replaySavedGroupSelections(
+                        socketPath: socketPath,
+                        parsed: parsed,
+                        selections: savedSelections
+                    )
+                    routing = previous
+                    startMonitors()
+                } else {
+                    throw original
+                }
+            } catch {
+                failure = "切换 TUN 模式失败且无法恢复原连接：\(error.localizedDescription)"
+                stop(.settingsRollback)
+            }
+            throw original
+        }
+    }
+
+    // MARK: - Live Proxy Group Control API
+
+    /// Queries Mihomo `GET /proxies` and returns all live proxy groups with their active selection and member delays.
+    func fetchLiveProxyGroups() async -> [String: YGLiveProxyGroupState] {
+        guard !stopping, let socketPath = controlSocketPath,
+              (mihomoProcess?.isRunning == true || runningUnderHelper) else {
+            return [:]
+        }
+        return await Self.fetchLiveProxyGroups(socketPath: socketPath)
+    }
+
+    /// Hot-switches a `select` proxy group via `PUT /proxies/{group}`.
+    func selectProxy(group: String, proxy: String) async throws {
+        guard !stopping, let socketPath = controlSocketPath,
+              (mihomoProcess?.isRunning == true || runningUnderHelper) else {
+            throw YGTunnelError("请先连接节点。")
+        }
+        try await Self.putProxySelection(socketPath: socketPath, group: group, proxy: proxy)
+        activeSubscriptionGroupSelections[group] = proxy
+
+        var affectsPrimaryExit = (group == primaryProbeProxyName)
+        if !affectsPrimaryExit {
+            let liveGroups = await Self.fetchLiveProxyGroups(socketPath: socketPath)
+            var groupNowMap: [String: String] = [:]
+            if let parsed = activeSubscriptionParsed {
+                for parsedGroup in parsed.proxyGroups {
+                    if let first = parsedGroup.proxies.first, !first.isEmpty {
+                        groupNowMap[parsedGroup.name] = first
+                    }
+                }
+            }
+            for (g, sel) in activeSubscriptionGroupSelections where !sel.isEmpty {
+                groupNowMap[g] = sel
+            }
+            for (g, state) in liveGroups {
+                if let now = state.now, !now.isEmpty {
+                    groupNowMap[g] = now
+                }
+            }
+            affectsPrimaryExit = Self.isGroupInPrimaryChain(
+                targetGroup: group,
+                primaryGroup: primaryProbeProxyName,
+                groupNowMap: groupNowMap
+            ) || (routing?.mode == "all" && Self.isGroupInPrimaryChain(
+                targetGroup: group,
+                primaryGroup: "GLOBAL",
+                groupNowMap: groupNowMap
+            ))
+        }
+
+        if affectsPrimaryExit {
+            scheduleExitRefresh()
+            manualProbeTask?.cancel()
+            manualProbeTask = Task { [weak self] in
+                guard let self else { return }
+                _ = await self.performLatencyProbe(socketPath: socketPath)
+            }
+        }
+    }
+
+    /// Replays saved `select` group selections to the live controller (e.g. after async `proxy-providers` load).
+    func replaySavedSelections(_ selections: [String: String]) async {
+        guard !stopping,
+              let socketPath = controlSocketPath,
+              let parsed = activeSubscriptionParsed,
+              (mihomoProcess?.isRunning == true || runningUnderHelper) else {
+            return
+        }
+        for (group, proxy) in selections where !group.isEmpty && !proxy.isEmpty {
+            activeSubscriptionGroupSelections[group] = proxy
+        }
+        await Self.replaySavedGroupSelections(
+            socketPath: socketPath,
+            parsed: parsed,
+            selections: selections
+        )
+    }
+
+    /// Measures a single proxy delay via `GET /proxies/{name}/delay`.
+    /// Returns `nil` for built-in virtual actions (`DIRECT`/`REJECT`/etc.) or when disconnected.
+    func measureProxyDelay(name: String, timeoutMS: Int = 5000) async -> YGProxyDelay? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !Self.isVirtualActionName(trimmed) else {
+            return nil
+        }
+        guard !stopping, let socketPath = controlSocketPath,
+              (mihomoProcess?.isRunning == true || runningUnderHelper) else {
+            return nil
+        }
+        return await Self.measureSingleProxyDelay(socketPath: socketPath, name: trimmed, timeoutMS: timeoutMS)
+    }
+
+    /// Measures delays for candidate proxies in a group.
+    /// Prefers Mihomo's native `GET /group/{group}/delay`, falling back to bounded-concurrency per-proxy probes.
+    /// Built-in actions and names in `skipTimeoutNames` (plus known sub-group names) are never recorded as `.timeout`.
+    func measureGroupDelays(
+        group: String,
+        candidates: [String],
+        skipTimeoutNames: Set<String> = [],
+        timeoutMS: Int = 5000
+    ) async -> [String: YGProxyDelay] {
+        guard !stopping, let socketPath = controlSocketPath,
+              (mihomoProcess?.isRunning == true || runningUnderHelper) else {
+            return [:]
+        }
+        let effectiveSkipNames = skipTimeoutNames.union(activeSubscriptionParsed?.proxyGroupNames ?? [])
+        return await Self.measureGroupDelays(
+            socketPath: socketPath,
+            group: group,
+            candidates: candidates,
+            skipTimeoutNames: effectiveSkipNames,
+            timeoutMS: timeoutMS
+        )
+    }
+
     func probe() throws {
         guard !stopping, let socketPath = controlSocketPath,
               (mihomoProcess?.isRunning == true || runningUnderHelper) else {
@@ -528,9 +1095,21 @@ final class YGMihomoEngine {
             }
             if let configPath = self.configFileURL?.path {
                 Self.log.notice("post-wake tunnel stalled; forcing mihomo reload to refresh sockets")
-                try? await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configPath)
-                if self.routing?.mode == "all" {
-                    try? await Self.selectGlobalProxy(socketPath: socketPath, proxyName: "YG")
+                do {
+                    try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configPath)
+                    let targetGroup = self.primaryProbeProxyName
+                    if self.routing?.mode == "all" && targetGroup != "GLOBAL" {
+                        try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: targetGroup)
+                    }
+                } catch {
+                    Self.log.error("post-wake mihomo reload failed: \(error.localizedDescription, privacy: .public)")
+                }
+                if let parsed = self.activeSubscriptionParsed {
+                    await Self.replaySavedGroupSelections(
+                        socketPath: socketPath,
+                        parsed: parsed,
+                        selections: self.activeSubscriptionGroupSelections
+                    )
                 }
                 _ = await self.performLatencyProbe(socketPath: socketPath)
                 await self.performExitIPProbe()
@@ -708,8 +1287,16 @@ final class YGMihomoEngine {
         syncBundledGeoData(to: runtimeDir)
         do {
             try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
-            if routing?.mode == "all" {
-                try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: "YG")
+            let targetGroup = primaryProbeProxyName
+            if routing?.mode == "all" && targetGroup != "GLOBAL" {
+                try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: targetGroup)
+            }
+            if let parsed = activeSubscriptionParsed {
+                await Self.replaySavedGroupSelections(
+                    socketPath: socketPath,
+                    parsed: parsed,
+                    selections: activeSubscriptionGroupSelections
+                )
             }
             Self.log.notice("reloaded mihomo after GeoData update")
         } catch {
@@ -799,8 +1386,9 @@ final class YGMihomoEngine {
 
         do {
             try await waitForControllerReady(socketPath: controlSocket, timeout: 10.0)
-            if settings.mode == "all" {
-                try await Self.selectGlobalProxy(socketPath: controlSocket, proxyName: "YG")
+            let targetGroup = primaryProbeProxyName
+            if settings.mode == "all" && targetGroup != "GLOBAL" {
+                try await Self.selectGlobalProxy(socketPath: controlSocket, proxyName: targetGroup)
             }
         } catch {
             await stopMihomoInstance()
@@ -925,7 +1513,9 @@ final class YGMihomoEngine {
             return (handle.localServer, handle.localPort)
         }
 
-        if pinSourcePort, let listenPort = tunnelConfig.interface.listenPort, listenPort > 0 {
+        // Mihomo otherwise chooses a new source port on every node switch. A literal
+        // endpoint also lets TUN keep the bridge's outer packets on the physical route.
+        if peerEndpoint.hasHostAsIPAddress(), let listenPort = tunnelConfig.interface.listenPort, listenPort > 0 {
             let payload: [String: Any] = [
                 "mode": "udp-pin",
                 "remoteEndpoint": peerEndpoint.stringRepresentation,
@@ -1131,43 +1721,68 @@ final class YGMihomoEngine {
 
     // MARK: - Mihomo Config YAML Generation
 
-    private func buildMihomoConfigYAML(
-        tunnelConfig: TunnelConfiguration?,
-        peer: PeerConfiguration?,
-        server: String?,
-        port: Int?,
-        settings: YGSettings,
-        rules: [String],
-        runtimeDir: URL
-    ) throws -> String {
-        var ipv4Address: String?
-        var ipv6Address: String?
-        var mtuValue = 1360
-        var keepalive = 25
-        var wgDNS: [String] = ["1.1.1.1", "8.8.8.8"]
-        if let tunnelConfig {
-            guard let peer, server != nil, port != nil else {
-                throw YGTunnelError("节点配置缺少服务器地址，请重新导入。")
+    nonisolated static func subscriptionProviderSubdir(for subscriptionID: String) -> String {
+        let digest = SHA256.hash(data: Data(subscriptionID.utf8))
+        let hex12 = digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "providers/\(hex12)"
+    }
+
+    nonisolated static func scopeProviderPaths(in providersYAML: String, providerSubdir: String) -> String {
+        let cleanSubdir = providerSubdir.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanSubdir.isEmpty else { return providersYAML }
+        let lines = providersYAML.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let rewritten = lines.map { line -> String in
+            for kind in ["proxy-providers", "rule-providers"] {
+                let needle = "path: \"./\(kind)/"
+                if let range = line.range(of: needle) {
+                    return line.replacingCharacters(
+                        in: range,
+                        with: "path: \"./\(cleanSubdir)/\(kind)/"
+                    )
+                }
             }
-            ipv4Address = tunnelConfig.interface.addresses
-                .first(where: { $0.address is IPv4Address })
-                .map { String(describing: $0.address) }
-            ipv6Address = tunnelConfig.interface.addresses
-                .first(where: { $0.address is IPv6Address })
-                .map { String(describing: $0.address) }
-            guard ipv4Address != nil || ipv6Address != nil else {
-                throw YGTunnelError("节点配置缺少隧道 IP 地址，请重新导入。")
-            }
-            mtuValue = max(1280, min(1500, Int(tunnelConfig.interface.mtu ?? 1360)))
-            keepalive = max(15, Int(peer.persistentKeepAlive ?? 25))
-            let configuredDNS = tunnelConfig.interface.dns.map(\.stringRepresentation)
-            if !configuredDNS.isEmpty {
-                wgDNS = configuredDNS
+            return line
+        }
+        return rewritten.joined(separator: "\n")
+    }
+
+    private func resolveSubscriptionProviderSubdir(
+        for subscriptionID: String,
+        in runtimeDir: URL,
+        useHelper: Bool
+    ) -> String {
+        let baseSubdir = Self.subscriptionProviderSubdir(for: subscriptionID)
+        guard !useHelper else { return baseSubdir }
+
+        let fm = FileManager.default
+        let baseURL = runtimeDir.appendingPathComponent(baseSubdir, isDirectory: true)
+        let providersRoot = runtimeDir.appendingPathComponent("providers", isDirectory: true)
+        let checkTargets = [
+            providersRoot,
+            baseURL,
+            baseURL.appendingPathComponent("proxy-providers", isDirectory: true),
+            baseURL.appendingPathComponent("rule-providers", isDirectory: true)
+        ]
+        for url in checkTargets where fm.fileExists(atPath: url.path) {
+            if !fm.isWritableFile(atPath: url.path) {
+                let fallbackSubdir = "\(baseSubdir)-user"
+                Self.log.warning("provider dir not writable in non-TUN mode (\(url.lastPathComponent, privacy: .public)); isolating to \(fallbackSubdir, privacy: .public)")
+                return fallbackSubdir
             }
         }
+        return baseSubdir
+    }
 
-        let extra = try extraProxyLines(nodeID: currentNodeID)
-
+    private nonisolated static func buildCommonMihomoHeaderLines(
+        settings: YGSettings,
+        runtimeDir: URL,
+        controlPlaneDirect: (rule: String, fakeIPFilterHost: String?)?,
+        extraFakeIPFilterHosts: [String],
+        dnsProxyFragment: String,
+        tunExcludeCIDRs: [String] = [],
+        probePort: Int?,
+        probeListenerProxy: String
+    ) throws -> [String] {
         let mihomoMode: String
         switch settings.mode {
         case "all": mihomoMode = "global"
@@ -1191,21 +1806,12 @@ final class YGMihomoEngine {
             "+.msftconnecttest.com",
             "+.msftncsi.com"
         ]
-        if let peerHostname = peer?.endpoint?.hostname(), !peerHostname.isEmpty, !fakeIPFilters.contains(peerHostname) {
-            fakeIPFilters.append(peerHostname)
+        if let cpHost = controlPlaneDirect?.fakeIPFilterHost, !fakeIPFilters.contains(cpHost) {
+            fakeIPFilters.append(cpHost)
         }
-        if tunnelConfig == nil {
-            if let rawHost = currentProfile?.endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawHost.isEmpty {
-                let cleanHost = Self.stripIPv6Brackets(rawHost)
-                if !cleanHost.isEmpty, !Self.isValidIP(cleanHost), !fakeIPFilters.contains(cleanHost) {
-                    fakeIPFilters.append(cleanHost)
-                }
-            }
-            for proxyHost in Self.extractProxyServerHostnames(from: extra.lines) {
-                if !Self.isValidIP(proxyHost), !fakeIPFilters.contains(proxyHost) {
-                    fakeIPFilters.append(proxyHost)
-                }
+        for host in extraFakeIPFilterHosts {
+            if !host.isEmpty, !fakeIPFilters.contains(host) {
+                fakeIPFilters.append(host)
             }
         }
 
@@ -1248,7 +1854,7 @@ final class YGMihomoEngine {
         lines.append("  fake-ip-range: 198.18.0.1/16")
         lines.append("  fake-ip-filter:")
         for filter in fakeIPFilters {
-            lines.append("    - \(try Self.yamlQuote(filter))")
+            lines.append("    - \(try yamlQuote(filter))")
         }
         lines.append("  default-nameserver:")
         lines.append("    - 223.5.5.5")
@@ -1264,11 +1870,11 @@ final class YGMihomoEngine {
         lines.append("      - 223.5.5.5")
         lines.append("      - 119.29.29.29")
         lines.append("    \"geosite:gfw\":")
-        lines.append("      - https://1.1.1.1/dns-query#YG")
-        lines.append("      - https://dns.google/dns-query#YG")
+        lines.append("      - https://1.1.1.1/dns-query\(dnsProxyFragment)")
+        lines.append("      - https://dns.google/dns-query\(dnsProxyFragment)")
         lines.append("  fallback:")
-        lines.append("    - https://1.1.1.1/dns-query#YG")
-        lines.append("    - https://dns.google/dns-query#YG")
+        lines.append("    - https://1.1.1.1/dns-query\(dnsProxyFragment)")
+        lines.append("    - https://dns.google/dns-query\(dnsProxyFragment)")
         lines.append("  fallback-filter:")
         lines.append("    geoip: true")
         lines.append("    geoip-code: CN")
@@ -1281,6 +1887,12 @@ final class YGMihomoEngine {
             lines.append("  stack: mixed")
             lines.append("  auto-route: true")
             lines.append("  auto-detect-interface: true")
+            if !tunExcludeCIDRs.isEmpty {
+                lines.append("  route-exclude-address:")
+                for cidr in tunExcludeCIDRs {
+                    lines.append("    - \(try yamlQuote(cidr))")
+                }
+            }
             lines.append("  dns-hijack:")
             lines.append("    - \"any:53\"")
             lines.append("    - \"tcp://any:53\"")
@@ -1289,14 +1901,90 @@ final class YGMihomoEngine {
             lines.append("  enable: false")
         }
 
-        if let probePort = exitProbePort {
+        if let probePort {
             lines.append("listeners:")
             lines.append("  - name: \"yg-probe\"")
             lines.append("    type: http")
             lines.append("    port: \(probePort)")
             lines.append("    listen: \"127.0.0.1\"")
-            lines.append("    proxy: \"YG\"")
+            lines.append("    proxy: \(try yamlQuote(probeListenerProxy))")
         }
+
+        return lines
+    }
+
+    private func buildMihomoConfigYAML(
+        tunnelConfig: TunnelConfiguration?,
+        peer: PeerConfiguration?,
+        server: String?,
+        port: Int?,
+        settings: YGSettings,
+        rules: [String],
+        runtimeDir: URL
+    ) throws -> String {
+        var ipv4Address: String?
+        var ipv6Address: String?
+        var mtuValue = 1360
+        var keepalive = 25
+        var wgDNS: [String] = ["1.1.1.1", "8.8.8.8"]
+        if let tunnelConfig {
+            guard let peer, server != nil, port != nil else {
+                throw YGTunnelError("节点配置缺少服务器地址，请重新导入。")
+            }
+            ipv4Address = tunnelConfig.interface.addresses
+                .first(where: { $0.address is IPv4Address })
+                .map { String(describing: $0.address) }
+            ipv6Address = tunnelConfig.interface.addresses
+                .first(where: { $0.address is IPv6Address })
+                .map { String(describing: $0.address) }
+            guard ipv4Address != nil || ipv6Address != nil else {
+                throw YGTunnelError("节点配置缺少隧道 IP 地址，请重新导入。")
+            }
+            mtuValue = max(1280, min(1500, Int(tunnelConfig.interface.mtu ?? 1360)))
+            keepalive = max(15, Int(peer.persistentKeepAlive ?? 25))
+            let configuredDNS = tunnelConfig.interface.dns.map(\.stringRepresentation)
+            if !configuredDNS.isEmpty {
+                wgDNS = configuredDNS
+            }
+        }
+
+        let extra = try extraProxyLines(nodeID: currentNodeID)
+        let controlPlaneDirect = Self.controlPlaneDirectRule(for: currentControlPlaneURL ?? YGAuthClient.savedServerURL)
+
+        var extraHosts: [String] = []
+        if let peerHostname = peer?.endpoint?.hostname(), !peerHostname.isEmpty {
+            extraHosts.append(peerHostname)
+        }
+        if tunnelConfig == nil {
+            if let rawHost = currentProfile?.endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawHost.isEmpty {
+                let cleanHost = Self.stripIPv6Brackets(rawHost)
+                if !cleanHost.isEmpty, !Self.isValidIP(cleanHost) {
+                    extraHosts.append(cleanHost)
+                }
+            }
+            for proxyHost in Self.extractProxyServerHostnames(from: extra.lines) where !Self.isValidIP(proxyHost) {
+                extraHosts.append(proxyHost)
+            }
+        }
+
+        var tunExcludeCIDRs: [String] = []
+        if settings.tunEnabled, relayBridge?.mode == "udp-pin", let endpoint = peer?.endpoint {
+            let host = Self.extractHostString(from: endpoint)
+            let prefixLength = host.contains(":") ? 128 : 32
+            tunExcludeCIDRs.append("\(host)/\(prefixLength)")
+        }
+
+        var lines = try Self.buildCommonMihomoHeaderLines(
+            settings: settings,
+            runtimeDir: runtimeDir,
+            controlPlaneDirect: controlPlaneDirect,
+            extraFakeIPFilterHosts: extraHosts,
+            dnsProxyFragment: "#YG",
+            tunExcludeCIDRs: tunExcludeCIDRs,
+            probePort: exitProbePort,
+            probeListenerProxy: "YG"
+        )
 
         if let tunnelConfig, let peer, let server, let port {
             // Extra protocols for this node (e.g. Hysteria2/Reality) are listed first so the YG fallback group tries them before WireGuard in file order.
@@ -1372,11 +2060,311 @@ final class YGMihomoEngine {
         }
 
         lines.append("rules:")
+        if let cpRule = controlPlaneDirect?.rule {
+            lines.append("  - \(try Self.yamlQuote(cpRule))")
+        }
         for rule in rules {
+            if let cpRule = controlPlaneDirect?.rule, rule == cpRule {
+                continue
+            }
             lines.append("  - \(try Self.yamlQuote(rule))")
         }
 
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func buildSubscriptionConfigYAML(
+        subscriptionID: String,
+        parsed: YGYAMLSubscriptionParseResult,
+        settings: YGSettings,
+        customRules: [String],
+        runtimeDir: URL,
+        providerSubdir: String
+    ) throws -> String {
+        try Self.renderSubscriptionConfigYAML(
+            subscriptionID: subscriptionID,
+            parsed: parsed,
+            settings: settings,
+            customRules: customRules,
+            runtimeDir: runtimeDir,
+            providerSubdir: providerSubdir,
+            controlPlaneURL: currentControlPlaneURL ?? YGAuthClient.savedServerURL,
+            probePort: exitProbePort
+        )
+    }
+
+    nonisolated static func renderSubscriptionConfigYAML(
+        subscriptionID: String,
+        parsed: YGYAMLSubscriptionParseResult,
+        settings: YGSettings,
+        customRules: [String],
+        runtimeDir: URL,
+        providerSubdir: String? = nil,
+        controlPlaneURL: String? = nil,
+        probePort: Int? = nil
+    ) throws -> String {
+        let primaryGroup = parsed.primaryGroupName
+        let resolvedSubdir = providerSubdir ?? subscriptionProviderSubdir(for: subscriptionID)
+        let controlPlaneDirect = controlPlaneURL.flatMap { controlPlaneDirectRule(for: $0) }
+
+        var extraHosts: [String] = []
+        for proxy in parsed.proxies {
+            let cleanHost = stripIPv6Brackets(proxy.server.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !cleanHost.isEmpty, !isValidIP(cleanHost) {
+                extraHosts.append(cleanHost)
+            }
+        }
+
+        // Inject an internal hidden ASCII select group ("YG-DNS-PROXY") bridging `primaryGroup` so Mihomo
+        // DNS `#fragment` routing always works even when `primaryGroup` contains Chinese, spaces, or emoji.
+        let primaryUpper = primaryGroup.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let shouldInjectDNSProxy = !primaryGroup.isEmpty
+            && primaryUpper != "GLOBAL"
+            && !isVirtualActionName(primaryUpper)
+        let dnsFragment = shouldInjectDNSProxy ? "#\(internalDNSProxyGroupName)" : ""
+
+        var lines = try buildCommonMihomoHeaderLines(
+            settings: settings,
+            runtimeDir: runtimeDir,
+            controlPlaneDirect: controlPlaneDirect,
+            extraFakeIPFilterHosts: extraHosts,
+            dnsProxyFragment: dnsFragment,
+            probePort: probePort,
+            probeListenerProxy: primaryGroup
+        )
+
+        if !parsed.proxiesYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("proxies:")
+            lines.append(parsed.proxiesYAML)
+        }
+
+        if let proxyProvidersYAML = parsed.proxyProvidersYAML,
+           !proxyProvidersYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("proxy-providers:")
+            lines.append(scopeProviderPaths(in: proxyProvidersYAML, providerSubdir: resolvedSubdir))
+        }
+
+        let trimmedGroupsYAML = parsed.proxyGroupsYAML.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsDNSBridgeGroup = shouldInjectDNSProxy && !parsed.proxyGroups.contains(where: {
+            $0.name.caseInsensitiveCompare(internalDNSProxyGroupName) == .orderedSame
+        })
+        if !trimmedGroupsYAML.isEmpty || needsDNSBridgeGroup {
+            lines.append("proxy-groups:")
+            if !trimmedGroupsYAML.isEmpty {
+                lines.append(parsed.proxyGroupsYAML)
+            }
+            if needsDNSBridgeGroup {
+                lines.append("  - name: \(try yamlQuote(internalDNSProxyGroupName))")
+                lines.append("    type: select")
+                lines.append("    hidden: true")
+                lines.append("    proxies:")
+                lines.append("      - \(try yamlQuote(primaryGroup))")
+            }
+        }
+
+        if let ruleProvidersYAML = parsed.ruleProvidersYAML,
+           !ruleProvidersYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("rule-providers:")
+            lines.append(scopeProviderPaths(in: ruleProvidersYAML, providerSubdir: resolvedSubdir))
+        }
+
+        // Rules order: 1) control plane direct rule on top -> 2) user's custom settings.rules -> 3) subscription's rawRules.
+        lines.append("rules:")
+        var emittedControlPlaneRule: String?
+        if let cpRule = controlPlaneDirect?.rule {
+            lines.append("  - \(try yamlQuote(cpRule))")
+            emittedControlPlaneRule = cpRule
+        }
+        for rule in customRules {
+            if let cpRule = emittedControlPlaneRule, rule == cpRule {
+                continue
+            }
+            lines.append("  - \(try yamlQuote(rule))")
+        }
+        var hasMatchRule = false
+        for rule in parsed.rawRules {
+            if let cpRule = emittedControlPlaneRule, rule == cpRule {
+                continue
+            }
+            let upper = rule.uppercased()
+            if upper.hasPrefix("MATCH,") || upper.hasPrefix("FINAL,") {
+                hasMatchRule = true
+            }
+            lines.append("  - \(try yamlQuote(rule))")
+        }
+        if !hasMatchRule {
+            lines.append("  - \(try yamlQuote("MATCH,\(primaryGroup)"))")
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private nonisolated static func formatCustomRulesForSubscription(
+        _ rules: [YGRule],
+        proxyAction: String
+    ) throws -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(rules.count)
+        for rule in rules {
+            let value = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+            guard !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+                  !value.contains(",") else {
+                throw YGTunnelError("自定义规则「\(value)」包含不支持的字符。")
+            }
+            let action = rule.action.lowercased() == "direct" ? "DIRECT" : proxyAction
+            switch rule.kind.lowercased() {
+            case "cidr":
+                let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+                guard parts.count == 2, let prefix = Int(parts[1]) else {
+                    throw YGTunnelError("IP 网段规则格式无效：\(value)")
+                }
+                let address = String(parts[0])
+                if IPv6Address(address) != nil, (0...128).contains(prefix) {
+                    result.append("IP-CIDR6,\(value),\(action),no-resolve")
+                } else if IPv4Address(address) != nil, (0...32).contains(prefix) {
+                    result.append("IP-CIDR,\(value),\(action),no-resolve")
+                } else {
+                    throw YGTunnelError("IP 网段规则格式无效：\(value)")
+                }
+            default:
+                let cleaned = value.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard !cleaned.isEmpty,
+                      cleaned.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$"#, options: .regularExpression) != nil else {
+                    throw YGTunnelError("域名后缀规则格式无效：\(value)")
+                }
+                result.append("DOMAIN-SUFFIX,\(cleaned.lowercased()),\(action)")
+            }
+        }
+        return result
+    }
+
+    nonisolated static func makeSubscriptionRuleSnapshot(
+        subscriptionID: String,
+        parsed: YGYAMLSubscriptionParseResult,
+        customRules: [String] = []
+    ) -> YGRuleSnapshot {
+        let allLines = customRules + parsed.rawRules
+        let items: [YGRuleSnapshot.Rule] = allLines.enumerated().compactMap { index, line in
+            let parts = line.split(separator: ",", omittingEmptySubsequences: false).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            guard let rawKind = parts.first?.uppercased(), !rawKind.isEmpty else { return nil }
+            let kind = (rawKind == "FINAL") ? "MATCH" : rawKind
+
+            let parsedCondition: String
+            let rawAction: String
+            if kind == "MATCH" {
+                if parts.count == 2, !parts[1].isEmpty {
+                    parsedCondition = "其余请求"
+                    rawAction = parts[1]
+                } else if parts.count == 3, parts[1].isEmpty, !parts[2].isEmpty {
+                    parsedCondition = "其余请求"
+                    rawAction = parts[2]
+                } else {
+                    return nil
+                }
+            } else if complexRuleKinds.contains(kind) {
+                guard parts.count >= 3 else { return nil }
+                rawAction = parts[parts.count - 1]
+                parsedCondition = parts[1..<(parts.count - 1)].joined(separator: ",").trimmingCharacters(in: .whitespaces)
+                guard !parsedCondition.isEmpty, !rawAction.isEmpty else { return nil }
+            } else {
+                guard parts.count >= 3 else { return nil }
+                let base = parts[1]
+                rawAction = parts[2]
+                guard !base.isEmpty, !rawAction.isEmpty else { return nil }
+                let opts = parts.dropFirst(3).filter { !$0.isEmpty }
+                parsedCondition = opts.isEmpty ? base : ([base] + opts).joined(separator: ",")
+            }
+
+            let upperAction = rawAction.uppercased()
+            let action = YGRuleSnapshot.Action(rawValue: upperAction) ?? .proxy
+            let displayCondition: String
+            if action == .proxy && upperAction != "YG" {
+                displayCondition = "\(parsedCondition) → \(rawAction)"
+            } else {
+                displayCondition = parsedCondition
+            }
+            let searchText = "\(index + 1) \(kind) \(parsedCondition) \(rawAction) \(action.title)".lowercased()
+            return YGRuleSnapshot.Rule(
+                id: index + 1,
+                kind: kind,
+                condition: displayCondition,
+                action: action,
+                searchText: searchText
+            )
+        }
+        return YGRuleSnapshot(source: "subscription:\(subscriptionID)", aiEnabled: nil, rules: items)
+    }
+
+    nonisolated static func isGroupInPrimaryChain(
+        targetGroup: String,
+        primaryGroup: String,
+        groupNowMap: [String: String]
+    ) -> Bool {
+        var cursor = primaryGroup
+        var visited = Set<String>()
+        while !cursor.isEmpty, visited.insert(cursor).inserted {
+            if cursor == targetGroup {
+                return true
+            }
+            guard let next = groupNowMap[cursor], !next.isEmpty else {
+                break
+            }
+            cursor = next
+        }
+        return false
+    }
+
+    /// Derives a top-priority DIRECT rule and optional fake-ip-filter host for the control plane endpoint
+    /// so sync/traffic API calls never deadlock inside a broken proxy tunnel.
+    nonisolated static func controlPlaneDirectRule(for serverURL: String) -> (rule: String, fakeIPFilterHost: String?)? {
+        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let rawHost = components.host else {
+            return nil
+        }
+        let cleanHost = stripIPv6Brackets(rawHost.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
+        guard !cleanHost.isEmpty,
+              !cleanHost.contains(where: { $0.isWhitespace || $0 == "," || $0 == "\n" || $0 == "\r" }) else {
+            return nil
+        }
+        if IPv4Address(cleanHost) != nil {
+            return ("IP-CIDR,\(cleanHost)/32,DIRECT,no-resolve", nil)
+        }
+        if IPv6Address(cleanHost) != nil {
+            return ("IP-CIDR6,\(cleanHost)/128,DIRECT,no-resolve", nil)
+        }
+        guard isValidDomainHostname(cleanHost) else {
+            return nil
+        }
+        return ("DOMAIN,\(cleanHost),DIRECT", cleanHost)
+    }
+
+    private nonisolated static func isValidDomainHostname(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 253, !host.hasPrefix("."), !host.hasSuffix(".") else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63,
+                  !label.hasPrefix("-"), !label.hasSuffix("-") else {
+                return false
+            }
+            for scalar in label.unicodeScalars {
+                let v = scalar.value
+                let isLower = v >= 97 && v <= 122
+                let isDigit = v >= 48 && v <= 57
+                let isHyphen = v == 45
+                guard isLower || isDigit || isHyphen else {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private func writeConfigFile(_ yaml: String, to destination: URL) throws {
@@ -1535,8 +2523,9 @@ final class YGMihomoEngine {
     private func performLatencyProbe(socketPath: String) async -> Bool {
         guard !stopping, !changing else { return false }
         let measuredAt = Int64(Date().timeIntervalSince1970 * 1000)
+        let targetName = primaryProbeProxyName
         do {
-            let delayMS = try await Self.fetchProxyDelay(socketPath: socketPath, proxyName: "YG", timeoutMS: 5000)
+            let delayMS = try await Self.fetchProxyDelay(socketPath: socketPath, proxyName: targetName, timeoutMS: 5000)
             guard !stopping else { return false }
             consecutiveLatencyFailures = 0
             lastSample.latencyMS = Double(delayMS)
@@ -1696,18 +2685,252 @@ final class YGMihomoEngine {
 
     // MARK: - Mihomo Controller Unix Socket HTTP Client
 
+    private nonisolated static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/?#%")
+        return set
+    }()
+
+    private nonisolated static func encodePathSegment(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? value
+    }
+
+    private struct MihomoProxiesEnvelope: Decodable {
+        struct ProxyHistoryItem: Decodable {
+            let delay: Int?
+        }
+
+        struct ProxyItem: Decodable {
+            let name: String?
+            let type: String?
+            let now: String?
+            let all: [String]?
+            let history: [ProxyHistoryItem]?
+        }
+
+        let proxies: [String: ProxyItem]
+    }
+
     private nonisolated static func selectGlobalProxy(socketPath: String, proxyName: String) async throws {
-        let payload = try JSONSerialization.data(withJSONObject: ["name": proxyName])
+        try await putProxySelection(socketPath: socketPath, group: "GLOBAL", proxy: proxyName)
+    }
+
+    private nonisolated static func putProxySelection(
+        socketPath: String,
+        group: String,
+        proxy: String
+    ) async throws {
+        let encodedGroup = encodePathSegment(group)
+        let payload = try JSONSerialization.data(withJSONObject: ["name": proxy])
         let response = try await unixHTTPRequest(
             socketPath: socketPath,
             method: "PUT",
-            path: "/proxies/GLOBAL",
+            path: "/proxies/\(encodedGroup)",
             body: payload,
             timeout: 4.0
         )
         guard (200...299).contains(response.statusCode) else {
-            throw YGTunnelError("无法将全局代理切换到当前节点（HTTP \(response.statusCode)）。")
+            throw YGTunnelError("无法将代理组「\(group)」切换到「\(proxy)」（HTTP \(response.statusCode)）。")
         }
+    }
+
+    private nonisolated static func patchMihomoMode(socketPath: String, mode: String) async throws {
+        let mihomoMode: String
+        switch mode {
+        case "all": mihomoMode = "global"
+        case "direct": mihomoMode = "direct"
+        default: mihomoMode = "rule"
+        }
+        let payload = try JSONSerialization.data(withJSONObject: ["mode": mihomoMode])
+        let response = try await unixHTTPRequest(
+            socketPath: socketPath,
+            method: "PATCH",
+            path: "/configs",
+            body: payload,
+            timeout: 4.0
+        )
+        guard (200...299).contains(response.statusCode) else {
+            throw YGTunnelError("切换代理模式失败（HTTP \(response.statusCode)）。")
+        }
+    }
+
+    private nonisolated static func replaySavedGroupSelections(
+        socketPath: String,
+        parsed: YGYAMLSubscriptionParseResult,
+        selections: [String: String]
+    ) async {
+        guard !selections.isEmpty else { return }
+        let selectableGroups = Set(
+            parsed.proxyGroups
+                .filter {
+                    let t = $0.type.lowercased()
+                    return t == "select" || t == "selector"
+                }
+                .map(\.name)
+        )
+        let pairs = selections.filter { group, proxy in
+            !proxy.isEmpty && selectableGroups.contains(group)
+        }
+        guard !pairs.isEmpty else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            for (groupName, proxyName) in pairs {
+                group.addTask {
+                    try? await putProxySelection(socketPath: socketPath, group: groupName, proxy: proxyName)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func fetchLiveProxyGroups(socketPath: String) async -> [String: YGLiveProxyGroupState] {
+        guard let response = try? await unixHTTPRequest(
+            socketPath: socketPath,
+            method: "GET",
+            path: "/proxies",
+            body: nil,
+            timeout: 4.0
+        ), response.statusCode == 200,
+              let envelope = try? JSONDecoder().decode(MihomoProxiesEnvelope.self, from: response.body) else {
+            return [:]
+        }
+
+        // Collect latest positive delay from each proxy's history.
+        var latestDelayByName: [String: Int] = [:]
+        latestDelayByName.reserveCapacity(envelope.proxies.count)
+        for (name, item) in envelope.proxies {
+            if let last = item.history?.last, let delay = last.delay, delay > 0 {
+                latestDelayByName[name] = delay
+            }
+        }
+
+        var result: [String: YGLiveProxyGroupState] = [:]
+        for (name, item) in envelope.proxies {
+            // Never expose internal hidden DNS bridge group to UI.
+            if name == internalDNSProxyGroupName || item.name == internalDNSProxyGroupName {
+                continue
+            }
+            guard let rawAll = item.all, !rawAll.isEmpty else { continue }
+            let visibleAll = rawAll.filter { $0 != internalDNSProxyGroupName }
+            guard !visibleAll.isEmpty else { continue }
+            var memberDelays: [String: Int] = [:]
+            memberDelays.reserveCapacity(visibleAll.count)
+            for member in visibleAll {
+                if let delay = latestDelayByName[member] {
+                    memberDelays[member] = delay
+                }
+            }
+            result[name] = YGLiveProxyGroupState(
+                name: item.name ?? name,
+                type: item.type ?? "Selector",
+                now: item.now,
+                all: visibleAll,
+                delays: memberDelays
+            )
+        }
+        return result
+    }
+
+    private nonisolated static func measureSingleProxyDelay(
+        socketPath: String,
+        name: String,
+        timeoutMS: Int
+    ) async -> YGProxyDelay {
+        let clampedTimeout = max(500, min(30_000, timeoutMS))
+        let encoded = encodePathSegment(name)
+        let path = "/proxies/\(encoded)/delay?url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=\(clampedTimeout)"
+        guard let response = try? await unixHTTPRequest(
+            socketPath: socketPath,
+            method: "GET",
+            path: path,
+            body: nil,
+            timeout: Double(clampedTimeout) / 1000.0 + 2.0
+        ), response.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(DelaySummary.self, from: response.body),
+              let delay = decoded.delay, delay > 0 else {
+            return .timeout
+        }
+        return .ms(delay)
+    }
+
+    private nonisolated static func measureGroupDelays(
+        socketPath: String,
+        group: String,
+        candidates: [String],
+        skipTimeoutNames: Set<String>,
+        timeoutMS: Int
+    ) async -> [String: YGProxyDelay] {
+        let clampedTimeout = max(500, min(30_000, timeoutMS))
+        let encodedGroup = encodePathSegment(group)
+        let batchPath = "/group/\(encodedGroup)/delay?url=http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=\(clampedTimeout)"
+
+        if let response = try? await unixHTTPRequest(
+            socketPath: socketPath,
+            method: "GET",
+            path: batchPath,
+            body: nil,
+            timeout: Double(clampedTimeout) / 1000.0 + 3.0
+        ), response.statusCode == 200,
+           let rawMap = try? JSONDecoder().decode([String: Int].self, from: response.body),
+           !rawMap.isEmpty {
+            var results: [String: YGProxyDelay] = [:]
+            for candidate in candidates {
+                if isVirtualActionName(candidate) {
+                    continue
+                }
+                if let ms = rawMap[candidate], ms > 0 {
+                    results[candidate] = .ms(ms)
+                } else if !skipTimeoutNames.contains(candidate) {
+                    results[candidate] = .timeout
+                }
+            }
+            for (name, ms) in rawMap where results[name] == nil && !isVirtualActionName(name) {
+                if ms > 0 {
+                    results[name] = .ms(ms)
+                } else if !skipTimeoutNames.contains(name) {
+                    results[name] = .timeout
+                }
+            }
+            return results
+        }
+
+        // Fallback: bounded-concurrency individual proxy delay probes for real leaf proxies only.
+        let probeTargets = candidates.filter { !isVirtualActionName($0) && !skipTimeoutNames.contains($0) }
+        var results: [String: YGProxyDelay] = [:]
+        guard !probeTargets.isEmpty else { return results }
+
+        let maxConcurrency = 6
+        await withTaskGroup(of: (String, YGProxyDelay).self) { taskGroup in
+            var nextIndex = 0
+            let initialCount = min(maxConcurrency, probeTargets.count)
+            for _ in 0..<initialCount {
+                let target = probeTargets[nextIndex]
+                nextIndex += 1
+                taskGroup.addTask {
+                    let delay = await measureSingleProxyDelay(
+                        socketPath: socketPath,
+                        name: target,
+                        timeoutMS: clampedTimeout
+                    )
+                    return (target, delay)
+                }
+            }
+            while let (target, delay) = await taskGroup.next() {
+                results[target] = delay
+                if nextIndex < probeTargets.count {
+                    let upcoming = probeTargets[nextIndex]
+                    nextIndex += 1
+                    taskGroup.addTask {
+                        let d = await measureSingleProxyDelay(
+                            socketPath: socketPath,
+                            name: upcoming,
+                            timeoutMS: clampedTimeout
+                        )
+                        return (upcoming, d)
+                    }
+                }
+            }
+        }
+        return results
     }
 
     private nonisolated static func reloadMihomoConfig(socketPath: String, configPath: String) async throws {
@@ -1818,7 +3041,7 @@ final class YGMihomoEngine {
     }
 
     private nonisolated static func fetchProxyDelay(socketPath: String, proxyName: String, timeoutMS: Int) async throws -> Int {
-        let encodedProxy = proxyName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? proxyName
+        let encodedProxy = encodePathSegment(proxyName)
         let probeURLs = [
             "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
             "http%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace"

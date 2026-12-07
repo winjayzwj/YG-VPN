@@ -28,6 +28,8 @@
 	<string>NSApplication</string>
 	<key>CFBundleIconFile</key>
 	<string>YGVPN</string>
+	<key>ATSApplicationFontsPath</key>
+	<string>Fonts</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

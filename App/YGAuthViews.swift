@@ -30,6 +30,149 @@ enum YGAuthPalette {
     )
 }
 
+// MARK: - Built-in Animal Avatar Catalog & View
+
+struct YGAvatarItem: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+}
+
+enum YGAvatarCatalog {
+    static let all: [YGAvatarItem] = [
+        YGAvatarItem(id: "A01", name: "柴犬"),
+        YGAvatarItem(id: "A02", name: "大熊猫"),
+        YGAvatarItem(id: "A03", name: "橘猫"),
+        YGAvatarItem(id: "A04", name: "垂耳兔"),
+        YGAvatarItem(id: "A05", name: "狐狸"),
+        YGAvatarItem(id: "A06", name: "小企鹅"),
+        YGAvatarItem(id: "A07", name: "小棕熊"),
+        YGAvatarItem(id: "A08", name: "考拉"),
+        YGAvatarItem(id: "A09", name: "柯基"),
+        YGAvatarItem(id: "A10", name: "水豚"),
+        YGAvatarItem(id: "A11", name: "小熊猫"),
+        YGAvatarItem(id: "A12", name: "海豹"),
+        YGAvatarItem(id: "A13", name: "青蛙"),
+        YGAvatarItem(id: "A14", name: "小黄鸭"),
+        YGAvatarItem(id: "A15", name: "小猪"),
+        YGAvatarItem(id: "A16", name: "小绵羊"),
+        YGAvatarItem(id: "A17", name: "小奶牛"),
+        YGAvatarItem(id: "A18", name: "小狮子"),
+        YGAvatarItem(id: "A19", name: "小老虎"),
+        YGAvatarItem(id: "A20", name: "猫头鹰"),
+        YGAvatarItem(id: "A21", name: "小象"),
+        YGAvatarItem(id: "A22", name: "小恐龙"),
+        YGAvatarItem(id: "A23", name: "小鲸鱼"),
+        YGAvatarItem(id: "A24", name: "小章鱼"),
+        YGAvatarItem(id: "A25", name: "海獭"),
+        YGAvatarItem(id: "A26", name: "小刺猬"),
+        YGAvatarItem(id: "A27", name: "羊驼"),
+        YGAvatarItem(id: "A28", name: "浣熊"),
+        YGAvatarItem(id: "A29", name: "树懒"),
+        YGAvatarItem(id: "A30", name: "仓鼠")
+    ]
+
+    private static let itemsByID: [String: YGAvatarItem] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.id, $0) }
+    )
+
+    private final class ImageCacheStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: NSImage] = [:]
+
+        func image(for id: String, loader: () -> NSImage?) -> NSImage? {
+            lock.lock()
+            if let existing = cache[id] {
+                lock.unlock()
+                return existing
+            }
+            lock.unlock()
+
+            guard let loaded = loader() else { return nil }
+
+            lock.lock()
+            cache[id] = loaded
+            lock.unlock()
+            return loaded
+        }
+    }
+
+    private static let cacheStore = ImageCacheStore()
+
+    static func normalizedID(_ id: String?) -> String? {
+        guard let raw = id?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let upper = raw.uppercased()
+        return itemsByID[upper] != nil ? upper : nil
+    }
+
+    static func item(for id: String?) -> YGAvatarItem? {
+        guard let normalized = normalizedID(id) else { return nil }
+        return itemsByID[normalized]
+    }
+
+    static func displayName(for id: String?) -> String {
+        item(for: id)?.name ?? "默认首字母"
+    }
+
+    static func image(for id: String?) -> NSImage? {
+        guard let cleanID = normalizedID(id) else { return nil }
+        return cacheStore.image(for: cleanID) {
+            if let url = Bundle.main.url(forResource: cleanID, withExtension: "jpg", subdirectory: "Avatars"),
+               let image = NSImage(contentsOf: url) {
+                return image
+            }
+            if let resourceURL = Bundle.main.resourceURL {
+                let directURL = resourceURL
+                    .appendingPathComponent("Avatars", isDirectory: true)
+                    .appendingPathComponent("\(cleanID).jpg")
+                if FileManager.default.fileExists(atPath: directURL.path),
+                   let image = NSImage(contentsOf: directURL) {
+                    return image
+                }
+            }
+            if let flatURL = Bundle.main.url(forResource: cleanID, withExtension: "jpg"),
+               let image = NSImage(contentsOf: flatURL) {
+                return image
+            }
+            return nil
+        }
+    }
+}
+
+struct YGAvatarView: View {
+    let avatarID: String?
+    let fallbackInitial: String
+    let size: CGFloat
+
+    @Environment(\.ygTheme) private var ygTheme
+
+    var body: some View {
+        if let nsImage = YGAvatarCatalog.image(for: avatarID) {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+                .overlay(
+                    Circle().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
+                )
+        } else {
+            let trimmed = fallbackInitial.trimmingCharacters(in: .whitespacesAndNewlines)
+            let initial = trimmed.isEmpty ? "Y" : String(trimmed.prefix(1)).uppercased()
+            ZStack {
+                Circle()
+                    .fill(ygTheme.accent)
+                    .frame(width: size, height: size)
+                Text(initial)
+                    .font(.yg(max(9.5, size * 0.44), weight: size <= 20 ? .bold : .semibold))
+                    .foregroundStyle(ygTheme.buttonText)
+            }
+        }
+    }
+}
+
 private struct YGAuthRegionBadge: View {
     let regionCode: String?
 
@@ -799,6 +942,8 @@ struct YGAccountPageView: View {
     let onRevokeDevice: (String) async throws -> Void
     let onToggleAutoSync: (Bool) -> Void
     let onSelectCloudNode: ((String) -> Void)?
+    var onUpdateProfile: ((String?, String?) async throws -> Void)? = nil
+    var onChangePassword: ((String, String) async throws -> Int)? = nil
 
     @Environment(\.ygTheme) private var ygTheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -806,6 +951,9 @@ struct YGAccountPageView: View {
     @State private var devicePendingRevoke: YGAuthDevice?
     @State private var revokingDeviceID: String?
     @State private var actionError: String?
+    @State private var successBanner: String?
+    @State private var showingEditProfile = false
+    @State private var showingChangePassword = false
 
     var body: some View {
         if !account.hasSession {
@@ -813,6 +961,34 @@ struct YGAccountPageView: View {
         } else {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 8) {
+                    if let okMsg = successBanner, !okMsg.isEmpty {
+                        HStack(spacing: 7) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                            Text(okMsg)
+                                .font(.yg(11.5))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            Button {
+                                successBanner = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭提示")
+                        }
+                        .foregroundStyle(YGPalette.connected)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(YGAuthPalette.greenSoft)
+                        )
+                    }
+
                     if let err = actionError ?? account.errorMessage, !err.isEmpty {
                         HStack(spacing: 7) {
                             Image(systemName: account.isExpired ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
@@ -838,10 +1014,45 @@ struct YGAccountPageView: View {
                     }
 
                     profileCard
+                    monthlyTrafficCard
                     cloudNodesCard
                     devicesCard
                 }
                 .padding(.bottom, 4)
+            }
+            .sheet(isPresented: $showingEditProfile) {
+                YGEditProfileSheetView(
+                    currentUsername: account.username,
+                    currentAvatarID: account.avatarId,
+                    onSave: { newUsername, newAvatarID in
+                        guard let onUpdateProfile else { throw YGAuthError.serverUnreachable }
+                        try await onUpdateProfile(newUsername, newAvatarID)
+                        actionError = nil
+                        successBanner = "账号资料已更新。"
+                        showingEditProfile = false
+                    },
+                    onCancel: {
+                        showingEditProfile = false
+                    }
+                )
+            }
+            .sheet(isPresented: $showingChangePassword) {
+                YGChangePasswordSheetView(
+                    onSubmit: { currentPassword, newPassword in
+                        guard let onChangePassword else { throw YGAuthError.serverUnreachable }
+                        let revoked = try await onChangePassword(currentPassword, newPassword)
+                        actionError = nil
+                        if revoked > 0 {
+                            successBanner = "密码已更新，其他 \(revoked) 台设备已自动下线。"
+                        } else {
+                            successBanner = "密码已更新，当前设备会话保持在线。"
+                        }
+                        showingChangePassword = false
+                    },
+                    onCancel: {
+                        showingChangePassword = false
+                    }
+                )
             }
             .alert(
                 "移除设备「\(devicePendingRevoke?.deviceName ?? "")」？",
@@ -914,16 +1125,24 @@ struct YGAccountPageView: View {
     // MARK: - Card 1: Profile & Sync Status
 
     private var profileCard: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let canEdit = !account.isExpired && onUpdateProfile != nil
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(ygTheme.accent)
-                        .frame(width: 34, height: 34)
-                    Text(account.avatarInitial)
-                        .font(.yg(14, weight: .semibold))
-                        .foregroundStyle(ygTheme.buttonText)
+                Button {
+                    if canEdit {
+                        showingEditProfile = true
+                    }
+                } label: {
+                    YGAvatarView(
+                        avatarID: account.avatarId,
+                        fallbackInitial: account.avatarInitial,
+                        size: 36
+                    )
                 }
+                .buttonStyle(.plain)
+                .disabled(!canEdit)
+                .help(canEdit ? "点击编辑用户名或更换内置动物头像" : "请先重新登录以编辑资料")
+                .accessibilityLabel("账号头像")
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -953,6 +1172,23 @@ struct YGAccountPageView: View {
                 if account.isExpired {
                     Button("重新登录", action: onOpenLogin)
                         .buttonStyle(YGProminentButtonStyle(compact: true))
+                } else {
+                    HStack(spacing: 6) {
+                        if onUpdateProfile != nil {
+                            Button("编辑资料") {
+                                showingEditProfile = true
+                            }
+                            .buttonStyle(YGAccountActionButtonStyle())
+                            .help("修改用户名或选择 30 款内置动物头像")
+                        }
+                        if onChangePassword != nil {
+                            Button("修改密码") {
+                                showingChangePassword = true
+                            }
+                            .buttonStyle(YGAccountActionButtonStyle())
+                            .help("修改当前账号密码并自动下线其他设备")
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -978,6 +1214,157 @@ struct YGAccountPageView: View {
             .frame(height: 34)
         }
         .modifier(YGCard(radius: 12))
+    }
+
+    // MARK: - Card 1.5: Monthly Traffic & Node Quota
+
+    private var resolvedPeriodMonth: String {
+        if let m = account.monthlyTraffic?.periodMonth, !m.isEmpty {
+            return m
+        }
+        if let nodeMonth = account.cloudNodes.compactMap({ $0.monthlyTraffic?.periodMonth }).first(where: { !$0.isEmpty }) {
+            return nodeMonth
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        formatter.dateFormat = "yyyy-MM"
+        return formatter.string(from: Date())
+    }
+
+    private var monthlyTrafficCard: some View {
+        let userTraffic = account.monthlyTraffic
+        let totalBytes = userTraffic?.totalBytes ?? 0
+        let rxBytes = userTraffic?.rxBytes ?? 0
+        let txBytes = userTraffic?.txBytes ?? 0
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center) {
+                Text("本月流量")
+                    .font(.yg(12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(resolvedPeriodMonth)
+                    .font(.ygMono(10.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(YGGlassTokens.wellBackground))
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(YGDisplay.bytes(Double(totalBytes)))
+                    .font(.ygMono(17, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        Text(YGDisplay.bytes(Double(rxBytes)))
+                    }
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        Text(YGDisplay.bytes(Double(txBytes)))
+                    }
+                }
+                .font(.yg(11.5))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            }
+
+            if !account.cloudNodes.isEmpty {
+                Rectangle()
+                    .fill(YGGlassTokens.hairlineSubtle)
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(account.cloudNodes) { node in
+                        nodeQuotaProgressRow(node)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .modifier(YGCard(radius: 12))
+    }
+
+    private func nodeQuotaProgressRow(_ node: YGCloudNodeSummary) -> some View {
+        let fallbackQuota = node.monthlyQuotaBytes ?? YGNodeTrafficSummary.defaultMonthlyQuotaBytes
+        let traffic = node.monthlyTraffic ?? YGNodeTrafficSummary(
+            periodMonth: resolvedPeriodMonth,
+            rxBytes: 0,
+            txBytes: 0,
+            totalBytes: 0,
+            monthlyQuotaBytes: fallbackQuota
+        )
+        let barColor: Color = traffic.isExceeded
+            ? YGPalette.destructive
+            : (traffic.isWarning ? YGAuthPalette.amber : ygTheme.accent)
+        let percentText = String(format: "%.1f%%", traffic.usagePercent)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                YGAuthRegionBadge(regionCode: node.regionCode)
+                Text(node.name)
+                    .font(.yg(11.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if traffic.isExceeded {
+                    Text("已超额")
+                        .font(.yg(9.5, weight: .semibold))
+                        .foregroundStyle(YGPalette.destructive)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(YGAuthPalette.redSoft))
+                } else if traffic.isWarning {
+                    Text("高用量")
+                        .font(.yg(9.5, weight: .semibold))
+                        .foregroundStyle(YGAuthPalette.amber)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(YGAuthPalette.amberSoft))
+                }
+
+                Spacer(minLength: 6)
+
+                Text("\(YGDisplay.bytes(Double(traffic.totalBytes))) / \(YGDisplay.bytes(Double(traffic.monthlyQuotaBytes)))")
+                    .font(.yg(11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Text(percentText)
+                    .font(.ygMono(10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(traffic.isExceeded ? YGPalette.destructive : (traffic.isWarning ? YGAuthPalette.amber : .secondary))
+                    .frame(minWidth: 38, alignment: .trailing)
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(YGGlassTokens.wellBackground)
+                    Capsule()
+                        .fill(barColor)
+                        .frame(width: max(traffic.totalBytes > 0 ? 4 : 0, geo.size.width * traffic.progressFraction))
+                }
+            }
+            .frame(height: 5)
+        }
+        .help("本月下行 \(YGDisplay.bytes(Double(traffic.rxBytes))) · 上行 \(YGDisplay.bytes(Double(traffic.txBytes))) · 配额 \(YGDisplay.bytes(Double(traffic.monthlyQuotaBytes)))")
     }
 
     private var accountSubline: String {
@@ -1030,7 +1417,7 @@ struct YGAccountPageView: View {
     private var cloudNodesCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("云端已分配节点")
+                Text("公司分配")
                     .font(.yg(12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -1213,22 +1600,29 @@ struct YGAccountPageView: View {
                     }
                 }
 
+                let deviceTrafficText: String? = {
+                    guard let mt = device.monthlyTraffic, mt.totalBytes > 0 else { return nil }
+                    return "本月 " + YGDisplay.bytes(Double(mt.totalBytes))
+                }()
                 let metaParts: [String] = [
                     device.osVersion.flatMap { $0.isEmpty ? nil : $0 },
-                    YGAuthClient.relativeTimeText(fromISO: device.lastSeenAt) + "活跃"
+                    YGAuthClient.relativeTimeText(fromISO: device.lastSeenAt) + "活跃",
+                    deviceTrafficText
                 ].compactMap { $0 }
 
                 Text(metaParts.joined(separator: " · "))
                     .font(.yg(10.5))
+                    .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
             Spacer(minLength: 6)
 
             if let ip = device.tunnelIP?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
                 Text(ip)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.ygMono(11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -1248,6 +1642,11 @@ struct YGAccountPageView: View {
             }
         }
         .padding(.vertical, 7)
+        .help(device.monthlyTraffic.map { mt in
+            mt.totalBytes > 0
+                ? "本月流量：\(YGDisplay.bytes(Double(mt.totalBytes)))（↓ \(YGDisplay.bytes(Double(mt.rxBytes))) · ↑ \(YGDisplay.bytes(Double(mt.txBytes)))）"
+                : device.deviceName
+        } ?? device.deviceName)
     }
 
     private func deviceSymbol(for name: String) -> String {
@@ -1274,6 +1673,34 @@ struct YGAccountPageView: View {
     }
 }
 
+private struct YGAccountActionButtonStyle: ButtonStyle {
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.ygTheme) private var ygTheme
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.yg(11.5, weight: .medium))
+            .foregroundStyle(hovering ? ygTheme.accentInk : Color.primary)
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                shape
+                    .fill(hovering ? ygTheme.accent.opacity(0.10) : YGGlassTokens.wellBackground)
+                    .overlay(
+                        shape.strokeBorder(
+                            hovering ? ygTheme.accent.opacity(0.28) : YGGlassTokens.hairline,
+                            lineWidth: 0.75
+                        )
+                    )
+            )
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
 private struct YGRemoveDeviceButtonStyle: ButtonStyle {
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
@@ -1295,5 +1722,464 @@ private struct YGRemoveDeviceButtonStyle: ButtonStyle {
             .contentShape(shape)
             .onHover { hovering = $0 }
             .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+// MARK: - Edit Profile Sheet (Username + Built-in 30 Animal Avatars)
+
+@MainActor
+private struct YGEditProfileSheetView: View {
+    let currentUsername: String
+    let currentAvatarID: String
+    let onSave: (String?, String?) async throws -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.ygTheme) private var ygTheme
+    @State private var username: String
+    @State private var selectedAvatarID: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+
+    init(
+        currentUsername: String,
+        currentAvatarID: String,
+        onSave: @escaping (String?, String?) async throws -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.currentUsername = currentUsername
+        self.currentAvatarID = YGAvatarCatalog.normalizedID(currentAvatarID) ?? ""
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _username = State(initialValue: currentUsername)
+        _selectedAvatarID = State(initialValue: YGAvatarCatalog.normalizedID(currentAvatarID) ?? "")
+    }
+
+    private var previewInitial: String {
+        let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first ?? currentUsername.first else { return "Y" }
+        return String(first).uppercased()
+    }
+
+    private var trimmedUsername: String {
+        username.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasChanges: Bool {
+        trimmedUsername != currentUsername || selectedAvatarID != currentAvatarID
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("编辑资料")
+                    .font(.yg(14.5, weight: .semibold))
+                Spacer()
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(YGGlassTokens.wellBackground))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+            }
+
+            HStack(spacing: 12) {
+                YGAvatarView(
+                    avatarID: selectedAvatarID,
+                    fallbackInitial: previewInitial,
+                    size: 46
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("用户名")
+                            .font(.yg(11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("当前头像：\(YGAvatarCatalog.displayName(for: selectedAvatarID))")
+                            .font(.yg(10.5))
+                            .foregroundStyle(.tertiary)
+                    }
+                    TextField("输入新用户名", text: $username)
+                        .textFieldStyle(.plain)
+                        .font(.yg(13))
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(YGAuthPalette.inputBackground)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(YGAuthPalette.inputBorder, lineWidth: 0.75)
+                                )
+                        )
+                        .onChange(of: username) { _ in errorMessage = nil }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("选择内置动物头像")
+                        .font(.yg(12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("共 30 款内置头像")
+                        .font(.yg(10.5))
+                        .foregroundStyle(.tertiary)
+                }
+
+                let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 8), count: 6)
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        defaultInitialTile
+                        ForEach(YGAvatarCatalog.all) { item in
+                            avatarTile(item)
+                        }
+                    }
+                    .padding(4)
+                }
+                .frame(height: 176)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(YGGlassTokens.wellBackground.opacity(0.65))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(YGGlassTokens.hairlineSubtle, lineWidth: 0.75)
+                        )
+                )
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                    Text(errorMessage)
+                        .font(.yg(11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(YGPalette.destructive)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(YGAuthPalette.redSoft)
+                )
+            }
+
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(YGAccountActionButtonStyle())
+                    .disabled(isSaving)
+
+                Button {
+                    submit()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                        }
+                        Text(isSaving ? "保存中…" : "保存资料")
+                    }
+                }
+                .buttonStyle(YGProminentButtonStyle(compact: true))
+                .disabled(isSaving || trimmedUsername.isEmpty || !hasChanges)
+            }
+        }
+        .padding(16)
+        .frame(width: 472)
+        .modifier(YGSheetSurface())
+    }
+
+    private var defaultInitialTile: some View {
+        let selected = selectedAvatarID.isEmpty
+        return Button {
+            selectedAvatarID = ""
+            errorMessage = nil
+        } label: {
+            VStack(spacing: 3) {
+                ZStack(alignment: .topTrailing) {
+                    YGAvatarView(avatarID: nil, fallbackInitial: previewInitial, size: 38)
+                        .padding(2)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(selected ? ygTheme.accent : Color.clear, lineWidth: 2)
+                        )
+                    if selected {
+                        selectionCheckBadge
+                    }
+                }
+                Text("默认")
+                    .font(.yg(10, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? ygTheme.accentInk : .secondary)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? ygTheme.accent.opacity(0.11) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("恢复默认首字母头像")
+    }
+
+    private func avatarTile(_ item: YGAvatarItem) -> some View {
+        let selected = selectedAvatarID == item.id
+        return Button {
+            selectedAvatarID = item.id
+            errorMessage = nil
+        } label: {
+            VStack(spacing: 3) {
+                ZStack(alignment: .topTrailing) {
+                    YGAvatarView(avatarID: item.id, fallbackInitial: previewInitial, size: 38)
+                        .padding(2)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(selected ? ygTheme.accent : Color.clear, lineWidth: 2)
+                        )
+                    if selected {
+                        selectionCheckBadge
+                    }
+                }
+                Text(item.name)
+                    .font(.yg(10, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? ygTheme.accentInk : .secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? ygTheme.accent.opacity(0.11) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(item.name) (\(item.id))")
+    }
+
+    private var selectionCheckBadge: some View {
+        Image(systemName: "checkmark.circle.fill")
+            .font(.system(size: 12))
+            .foregroundStyle(ygTheme.accent)
+            .background(Circle().fill(Color.white).padding(1.5))
+            .offset(x: 2, y: -1)
+    }
+
+    private func submit() {
+        guard !isSaving else { return }
+        let cleanName = trimmedUsername
+        guard !cleanName.isEmpty else {
+            errorMessage = "用户名不能为空。"
+            return
+        }
+        let usernamePayload: String? = (cleanName != currentUsername) ? cleanName : nil
+        let avatarPayload: String? = (selectedAvatarID != currentAvatarID) ? selectedAvatarID : nil
+        guard usernamePayload != nil || avatarPayload != nil else {
+            onCancel()
+            return
+        }
+
+        isSaving = true
+        errorMessage = nil
+        Task { @MainActor in
+            defer { isSaving = false }
+            do {
+                try await onSave(usernamePayload, avatarPayload)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+// MARK: - Change Password Sheet
+
+@MainActor
+private struct YGChangePasswordSheetView: View {
+    let onSubmit: (String, String) async throws -> Void
+    let onCancel: () -> Void
+
+    @State private var currentPassword = ""
+    @State private var newPassword = ""
+    @State private var confirmPassword = ""
+    @State private var showCurrent = false
+    @State private var showNew = false
+    @State private var showConfirm = false
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                Text("修改密码")
+                    .font(.yg(14.5, weight: .semibold))
+                Spacer()
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(YGGlassTokens.wellBackground))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("关闭")
+            }
+
+            Text("修改密码后本机将保持在线，该账号下其他已登录设备会自动下线。")
+                .font(.yg(11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 9) {
+                passwordField(title: "当前密码", placeholder: "输入当前登录密码", text: $currentPassword, revealed: $showCurrent)
+                passwordField(title: "新密码（至少 6 位）", placeholder: "输入新密码", text: $newPassword, revealed: $showNew)
+                passwordField(title: "确认新密码", placeholder: "再次输入新密码", text: $confirmPassword, revealed: $showConfirm)
+            }
+
+            if let errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                    Text(errorMessage)
+                        .font(.yg(11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(YGPalette.destructive)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(YGAuthPalette.redSoft)
+                )
+            }
+
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .buttonStyle(YGAccountActionButtonStyle())
+                    .disabled(isSubmitting)
+
+                Button {
+                    submit()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isSubmitting {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.75)
+                        }
+                        Text(isSubmitting ? "提交中…" : "确认修改")
+                    }
+                }
+                .buttonStyle(YGProminentButtonStyle(compact: true))
+                .disabled(isSubmitting || currentPassword.isEmpty || newPassword.isEmpty || confirmPassword.isEmpty)
+            }
+            .padding(.top, 2)
+        }
+        .padding(16)
+        .frame(width: 380)
+        .modifier(YGSheetSurface())
+    }
+
+    private func passwordField(
+        title: String,
+        placeholder: String,
+        text: Binding<String>,
+        revealed: Binding<Bool>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.yg(11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Group {
+                    if revealed.wrappedValue {
+                        TextField(placeholder, text: text)
+                    } else {
+                        SecureField(placeholder, text: text)
+                    }
+                }
+                .textFieldStyle(.plain)
+                .font(.yg(13))
+                .onChange(of: text.wrappedValue) { _ in errorMessage = nil }
+                .onSubmit { submit() }
+
+                Button {
+                    revealed.wrappedValue.toggle()
+                } label: {
+                    Image(systemName: revealed.wrappedValue ? "eye.slash" : "eye")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(revealed.wrappedValue ? "隐藏密码" : "显示密码")
+                .accessibilityLabel(revealed.wrappedValue ? "隐藏密码" : "显示密码")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 4)
+            .frame(height: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(YGAuthPalette.inputBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(YGAuthPalette.inputBorder, lineWidth: 0.75)
+                    )
+            )
+        }
+    }
+
+    private func submit() {
+        guard !isSubmitting else { return }
+        guard !currentPassword.isEmpty else {
+            errorMessage = "请输入当前密码。"
+            return
+        }
+        guard newPassword.count >= 6 else {
+            errorMessage = "新密码至少需要 6 位字符。"
+            return
+        }
+        guard newPassword == confirmPassword else {
+            errorMessage = "两次输入的新密码不一致，请核对。"
+            return
+        }
+        guard newPassword != currentPassword else {
+            errorMessage = "新密码不能与当前密码相同。"
+            return
+        }
+
+        isSubmitting = true
+        errorMessage = nil
+        let cur = currentPassword
+        let next = newPassword
+        Task { @MainActor in
+            defer { isSubmitting = false }
+            do {
+                try await onSubmit(cur, next)
+            } catch let authError as YGAuthError {
+                if case .invalidCredentials = authError {
+                    errorMessage = "当前密码不正确，请核对后重试。"
+                } else {
+                    errorMessage = authError.localizedDescription
+                }
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }

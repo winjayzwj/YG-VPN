@@ -4,14 +4,25 @@ import type {
   AdminCurrentUserView,
   AdminNodeView,
   AdminRow,
+  AdminSubscriptionDetailView,
+  AdminSubscriptionView,
   AdminView,
+  AppReleasePlatform,
+  AppReleaseRow,
+  AppReleaseView,
   AuditActorType,
   AuditLogRow,
   AuditLogView,
   ClientNodeView,
+  ClientSubscriptionView,
   DeviceRow,
   DeviceView,
   NodeRow,
+  NodeTrafficSummary,
+  QuotaWarningLevel,
+  SubscriptionRow,
+  TrafficTotals,
+  UserNodeTrafficBreakdown,
   UserRow,
   UserSummary,
 } from "./types.js";
@@ -41,26 +52,109 @@ export interface DbPool extends DbQueryable {
   close(): Promise<void>;
 }
 
+export const DEFAULT_NODE_MONTHLY_QUOTA_BYTES = 1_000_000_000_000;
+export const MIN_NODE_MONTHLY_QUOTA_BYTES = 1_000_000_000;
+export const MAX_NODE_MONTHLY_QUOTA_BYTES = 100_000_000_000_000;
+export const MAX_TRAFFIC_DELTA_BYTES = 500_000_000_000;
+export const VALID_AVATAR_ID_RE = /^(?:|A(?:0[1-9]|[12][0-9]|30))$/;
+
+export function isValidAvatarId(s: string): boolean {
+  return VALID_AVATAR_ID_RE.test(s);
+}
+
+const ASIA_SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function currentPeriodMonth(now: Date = new Date()): string {
+  const shifted = new Date(now.getTime() + ASIA_SHANGHAI_OFFSET_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  return `${year}-${month}`;
+}
+
+export function resolveNodeQuotaBytes(
+  raw: number | string | null | undefined
+): number {
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) {
+    return Math.floor(n);
+  }
+  return DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
+}
+
+export function makeTrafficTotals(
+  periodMonth: string,
+  rxBytes: number,
+  txBytes: number
+): TrafficTotals {
+  const rx = Math.max(0, Math.floor(Number(rxBytes) || 0));
+  const tx = Math.max(0, Math.floor(Number(txBytes) || 0));
+  return {
+    periodMonth,
+    rxBytes: rx,
+    txBytes: tx,
+    totalBytes: rx + tx,
+  };
+}
+
+export function makeNodeTrafficSummary(
+  periodMonth: string,
+  rxBytes: number,
+  txBytes: number,
+  monthlyQuotaBytes: number
+): NodeTrafficSummary {
+  const totals = makeTrafficTotals(periodMonth, rxBytes, txBytes);
+  const quota = Math.max(0, Math.floor(Number(monthlyQuotaBytes) || 0));
+  const usagePercent =
+    quota > 0 ? Math.round((totals.totalBytes / quota) * 1000) / 10 : 0;
+  let warningLevel: QuotaWarningLevel = "normal";
+  if (usagePercent >= 100) {
+    warningLevel = "exceeded";
+  } else if (usagePercent >= 80) {
+    warningLevel = "warning";
+  }
+  return {
+    ...totals,
+    monthlyQuotaBytes: quota,
+    usagePercent,
+    warningLevel,
+  };
+}
+
 export const ADMIN_SELECT_COLS =
   "id, username, email, role, status, password_hash, failed_login_attempts, locked_until, last_login_at, created_at, updated_at";
 
 export const USER_SELECT_COLS =
-  "id, username, email, role, is_admin, status, password_hash, max_devices, expires_at, sync_version, failed_login_attempts, locked_until, created_at, updated_at";
+  "id, username, email, role, is_admin, status, password_hash, max_devices, expires_at, sync_version, failed_login_attempts, locked_until, avatar_id, created_at, updated_at";
 
 export const NODE_SELECT_COLS =
-  "id, name, region_code, server_label, exit_ip, status, latency_ms, protocols, wireguard_config, extra_proxies_yaml, protocol_type, endpoint_host, endpoint_port, relay_json, sort_order, created_at, updated_at";
+  "id, name, region_code, server_label, exit_ip, status, latency_ms, protocols, wireguard_config, extra_proxies_yaml, protocol_type, endpoint_host, endpoint_port, relay_json, sort_order, monthly_quota_bytes, created_at, updated_at";
 
 export const DEVICE_SELECT_COLS =
   "id, user_id, device_fingerprint, device_name, os_version, tunnel_ip, wg_public_key, refresh_token_hash, last_seen_at, revoked_at, created_at";
 
+export const SUBSCRIPTION_META_COLS =
+  "id, name, source_type, source_url, proxy_count, group_count, rule_count, upload_bytes, download_bytes, total_bytes, expire_at, status, is_default, last_fetched_at, content_hash, created_at, updated_at";
+
+export const SUBSCRIPTION_FULL_COLS =
+  "id, name, source_type, source_url, raw_yaml, proxy_count, group_count, rule_count, upload_bytes, download_bytes, total_bytes, expire_at, status, is_default, last_fetched_at, content_hash, created_at, updated_at";
+
 export const CACHE_NS_BOOTSTRAP = "bootstrap";
 export const CACHE_NS_CLIENT_SYNC = "client_sync";
 export const CACHE_NS_NODE_PROBE = "node_probe";
+export const CACHE_NS_APP_RELEASE = "app_release";
 
 export const CACHE_KEY_BOOTSTRAP = "admin:bootstrap:v1";
 export const CACHE_TTL_BOOTSTRAP_SEC = 30;
 export const CACHE_TTL_CLIENT_SYNC_SEC = 120;
 export const CACHE_TTL_NODE_PROBE_SEC = 300;
+export const CACHE_TTL_APP_RELEASE_SEC = 60;
+
+export const APP_RELEASE_SELECT_COLS =
+  "id, platform, version, build, download_url, sha256, release_notes, force_update, is_active, published_by, published_at, updated_at";
+
+export function appReleaseCacheKey(platform: AppReleasePlatform = "macos"): string {
+  return `client:release:${platform}:v1`;
+}
 
 export function clientSyncCacheKey(userId: string, syncVersion: number): string {
   return `client:sync:${userId}:v${syncVersion}`;
@@ -75,12 +169,14 @@ export type PgCacheGetResult<T> =
   | { hit: false };
 
 export class NeonDatabase implements DbPool {
+  readonly schemaCacheKey: string;
   private readonly connectionString: string;
   private readonly httpSql: ReturnType<typeof neon<false, true>>;
   private pool: Pool | null = null;
 
   constructor(connectionString: string) {
     this.connectionString = connectionString;
+    this.schemaCacheKey = connectionString;
     // Use low-latency HTTP fetch for single queries; only open a WebSocket Pool for multi-statement transactions.
     this.httpSql = neon(connectionString, { fullResults: true });
   }
@@ -149,6 +245,151 @@ export class NeonDatabase implements DbPool {
   }
 }
 
+const EXTENDED_SCHEMA_STATEMENTS: readonly string[] = [
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_id TEXT NOT NULL DEFAULT ''`,
+  `ALTER TABLE nodes ADD COLUMN IF NOT EXISTS monthly_quota_bytes BIGINT NOT NULL DEFAULT ${DEFAULT_NODE_MONTHLY_QUOTA_BYTES}`,
+  `CREATE TABLE IF NOT EXISTS traffic_usage_monthly (
+    period_month TEXT NOT NULL,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    rx_bytes BIGINT NOT NULL DEFAULT 0,
+    tx_bytes BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (period_month, node_id, user_id, device_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_monthly_period_node ON traffic_usage_monthly (period_month, node_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_traffic_monthly_period_user ON traffic_usage_monthly (period_month, user_id)`,
+  `CREATE TABLE IF NOT EXISTS subscriptions (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    source_type TEXT NOT NULL DEFAULT 'upload',
+    source_url TEXT,
+    raw_yaml TEXT NOT NULL,
+    proxy_count INTEGER NOT NULL DEFAULT 0,
+    group_count INTEGER NOT NULL DEFAULT 0,
+    rule_count INTEGER NOT NULL DEFAULT 0,
+    upload_bytes BIGINT NOT NULL DEFAULT 0,
+    download_bytes BIGINT NOT NULL DEFAULT 0,
+    total_bytes BIGINT NOT NULL DEFAULT 0,
+    expire_at TIMESTAMPTZ,
+    status TEXT NOT NULL DEFAULT 'active',
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    last_fetched_at TIMESTAMPTZ,
+    content_hash TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_subscriptions (
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+    assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, subscription_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_subscriptions_sub_id ON user_subscriptions (subscription_id)`,
+  `CREATE TABLE IF NOT EXISTS app_releases (
+    id TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'macos',
+    version TEXT NOT NULL,
+    build INTEGER NOT NULL DEFAULT 1,
+    download_url TEXT NOT NULL,
+    sha256 TEXT NOT NULL DEFAULT '',
+    release_notes TEXT NOT NULL DEFAULT '',
+    force_update BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    published_by TEXT NOT NULL DEFAULT '',
+    published_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_app_releases_platform_active ON app_releases (platform, is_active, published_at DESC)`,
+];
+
+const EXTENDED_SCHEMA_CHECK_SQL = `SELECT
+  to_regclass('traffic_usage_monthly') IS NOT NULL AS has_traffic_usage_monthly,
+  to_regclass('subscriptions') IS NOT NULL AS has_subscriptions,
+  to_regclass('user_subscriptions') IS NOT NULL AS has_user_subscriptions,
+  to_regclass('app_releases') IS NOT NULL AS has_app_releases,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'avatar_id'
+  ) AS has_users_avatar_id,
+  EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'nodes' AND column_name = 'monthly_quota_bytes'
+  ) AS has_nodes_monthly_quota_bytes`;
+
+interface ExtendedSchemaCheckRow {
+  has_traffic_usage_monthly: boolean;
+  has_subscriptions: boolean;
+  has_user_subscriptions: boolean;
+  has_app_releases: boolean;
+  has_users_avatar_id: boolean;
+  has_nodes_monthly_quota_bytes: boolean;
+}
+
+const schemaReadyByUrl = new Map<string, Promise<void>>();
+const schemaReadyByPool = new WeakMap<DbPool, Promise<void>>();
+
+async function runExtendedSchemaMigrations(db: DbPool): Promise<void> {
+  // Fast lock-free read-only check: skip DDL (and its ACCESS EXCLUSIVE locks) when schema is already ready.
+  const checkRes = await db.query<ExtendedSchemaCheckRow>(
+    EXTENDED_SCHEMA_CHECK_SQL
+  );
+  const check = checkRes.rows[0];
+  if (
+    check &&
+    Boolean(check.has_traffic_usage_monthly) &&
+    Boolean(check.has_subscriptions) &&
+    Boolean(check.has_user_subscriptions) &&
+    Boolean(check.has_app_releases) &&
+    Boolean(check.has_users_avatar_id) &&
+    Boolean(check.has_nodes_monthly_quota_bytes)
+  ) {
+    return;
+  }
+
+  for (const stmt of EXTENDED_SCHEMA_STATEMENTS) {
+    try {
+      await db.query(stmt);
+    } catch (err) {
+      // Concurrent CREATE TABLE/INDEX IF NOT EXISTS can race on pg_type/pg_class unique constraints (23505).
+      if (
+        isUniqueViolation(err) &&
+        (stmt.startsWith("CREATE TABLE IF NOT EXISTS") ||
+          stmt.startsWith("CREATE INDEX IF NOT EXISTS"))
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export function ensureExtendedSchema(db: DbPool): Promise<void> {
+  if (db instanceof NeonDatabase) {
+    const key = db.schemaCacheKey;
+    let pending = schemaReadyByUrl.get(key);
+    if (!pending) {
+      pending = runExtendedSchemaMigrations(db).catch((err) => {
+        schemaReadyByUrl.delete(key);
+        throw err;
+      });
+      schemaReadyByUrl.set(key, pending);
+    }
+    return pending;
+  }
+
+  let pending = schemaReadyByPool.get(db);
+  if (!pending) {
+    pending = runExtendedSchemaMigrations(db).catch((err) => {
+      schemaReadyByPool.delete(db);
+      throw err;
+    });
+    schemaReadyByPool.set(db, pending);
+  }
+  return pending;
+}
+
 export function isUniqueViolation(err: unknown): boolean {
   if (typeof err !== "object" || err === null) {
     return false;
@@ -183,8 +424,11 @@ export function adminToView(a: AdminRow): AdminView {
   };
 }
 
-export function userToSummary(u: UserRow): UserSummary {
-  return {
+export function userToSummary(
+  u: UserRow,
+  monthlyTraffic?: TrafficTotals
+): UserSummary {
+  const summary: UserSummary = {
     id: u.id,
     username: u.username,
     email: u.email,
@@ -195,11 +439,20 @@ export function userToSummary(u: UserRow): UserSummary {
     maxDevices: Number(u.max_devices),
     expiresAt: formatRFC3339Nullable(u.expires_at),
     syncVersion: Number(u.sync_version),
+    avatarId: u.avatar_id ?? "",
   };
+  if (monthlyTraffic !== undefined) {
+    summary.monthlyTraffic = monthlyTraffic;
+  }
+  return summary;
 }
 
-export function deviceToView(d: DeviceRow, currentDeviceId: string): DeviceView {
-  return {
+export function deviceToView(
+  d: DeviceRow,
+  currentDeviceId: string,
+  monthlyTraffic?: TrafficTotals
+): DeviceView {
+  const view: DeviceView = {
     id: d.id,
     deviceName: d.device_name,
     osVersion: d.os_version,
@@ -207,9 +460,27 @@ export function deviceToView(d: DeviceRow, currentDeviceId: string): DeviceView 
     lastSeenAt: formatRFC3339(d.last_seen_at),
     isCurrent: currentDeviceId !== "" && d.id === currentDeviceId,
   };
+  if (monthlyTraffic !== undefined) {
+    view.monthlyTraffic = monthlyTraffic;
+  }
+  return view;
 }
 
-export function nodeToClientView(n: NodeRow, isDefault: boolean): ClientNodeView {
+export function nodeToClientView(
+  n: NodeRow,
+  isDefault: boolean,
+  monthlyTraffic?: NodeTrafficSummary,
+  periodMonth?: string
+): ClientNodeView {
+  const monthlyQuotaBytes = resolveNodeQuotaBytes(n.monthly_quota_bytes);
+  const traffic =
+    monthlyTraffic ??
+    makeNodeTrafficSummary(
+      periodMonth ?? currentPeriodMonth(),
+      0,
+      0,
+      monthlyQuotaBytes
+    );
   return {
     id: n.id,
     name: n.name,
@@ -226,14 +497,30 @@ export function nodeToClientView(n: NodeRow, isDefault: boolean): ClientNodeView
     endpointPort: n.endpoint_port === null ? null : Number(n.endpoint_port),
     relay: parseRelayJson(n.relay_json),
     isDefault,
+    monthlyQuotaBytes,
+    monthlyTraffic: traffic,
   };
 }
 
-export function nodeToAdminView(n: NodeRow, assignedCount: number): AdminNodeView {
+export function nodeToAdminView(
+  n: NodeRow,
+  assignedCount: number,
+  monthlyTraffic?: NodeTrafficSummary,
+  periodMonth?: string
+): AdminNodeView {
   const hasWG = stripBom(n.wireguard_config ?? "").trim() !== "";
   const hasExtra =
     n.extra_proxies_yaml !== null &&
     stripBom(n.extra_proxies_yaml).trim() !== "";
+  const monthlyQuotaBytes = resolveNodeQuotaBytes(n.monthly_quota_bytes);
+  const traffic =
+    monthlyTraffic ??
+    makeNodeTrafficSummary(
+      periodMonth ?? currentPeriodMonth(),
+      0,
+      0,
+      monthlyQuotaBytes
+    );
   return {
     id: n.id,
     name: n.name,
@@ -251,8 +538,80 @@ export function nodeToAdminView(n: NodeRow, assignedCount: number): AdminNodeVie
     relay: parseRelayJson(n.relay_json),
     sortOrder: Number(n.sort_order),
     assignedCount: Number(assignedCount),
+    monthlyQuotaBytes,
+    monthlyTraffic: traffic,
     createdAt: formatRFC3339(n.created_at),
     updatedAt: formatRFC3339(n.updated_at),
+  };
+}
+
+export function subscriptionToAdminView(
+  s: Omit<SubscriptionRow, "raw_yaml">,
+  assignedUserIds: readonly string[]
+): AdminSubscriptionView {
+  return {
+    id: s.id,
+    name: s.name,
+    sourceType: s.source_type,
+    sourceUrl: s.source_url ?? null,
+    proxyCount: Number(s.proxy_count ?? 0),
+    groupCount: Number(s.group_count ?? 0),
+    ruleCount: Number(s.rule_count ?? 0),
+    uploadBytes: Math.max(0, Math.floor(Number(s.upload_bytes ?? 0))),
+    downloadBytes: Math.max(0, Math.floor(Number(s.download_bytes ?? 0))),
+    totalBytes: Math.max(0, Math.floor(Number(s.total_bytes ?? 0))),
+    expireAt: formatRFC3339Nullable(s.expire_at),
+    status: s.status === "disabled" ? "disabled" : "active",
+    isDefault: Boolean(s.is_default),
+    lastFetchedAt: formatRFC3339Nullable(s.last_fetched_at),
+    contentHash: s.content_hash ?? "",
+    assignedUserIds: [...assignedUserIds],
+    assignedCount: assignedUserIds.length,
+    createdAt: formatRFC3339(s.created_at),
+    updatedAt: formatRFC3339(s.updated_at),
+  };
+}
+
+export function subscriptionToAdminDetailView(
+  s: SubscriptionRow,
+  assignedUserIds: readonly string[]
+): AdminSubscriptionDetailView {
+  return {
+    ...subscriptionToAdminView(s, assignedUserIds),
+    rawYaml: s.raw_yaml,
+  };
+}
+
+export function subscriptionToClientView(
+  s: Pick<
+    SubscriptionRow,
+    | "id"
+    | "name"
+    | "raw_yaml"
+    | "content_hash"
+    | "proxy_count"
+    | "group_count"
+    | "rule_count"
+    | "upload_bytes"
+    | "download_bytes"
+    | "total_bytes"
+    | "expire_at"
+    | "updated_at"
+  >
+): ClientSubscriptionView {
+  return {
+    id: s.id,
+    name: s.name,
+    rawYaml: s.raw_yaml,
+    contentHash: s.content_hash ?? "",
+    proxyCount: Number(s.proxy_count ?? 0),
+    groupCount: Number(s.group_count ?? 0),
+    ruleCount: Number(s.rule_count ?? 0),
+    uploadBytes: Math.max(0, Math.floor(Number(s.upload_bytes ?? 0))),
+    downloadBytes: Math.max(0, Math.floor(Number(s.download_bytes ?? 0))),
+    totalBytes: Math.max(0, Math.floor(Number(s.total_bytes ?? 0))),
+    expireAt: formatRFC3339Nullable(s.expire_at),
+    updatedAt: formatRFC3339(s.updated_at),
   };
 }
 
@@ -368,14 +727,323 @@ export async function listUserNodeBindings(
   return { nodeIds, defaultNodeId };
 }
 
+export async function recordMonthlyTrafficDelta(
+  q: DbQueryable,
+  params: {
+    periodMonth: string;
+    nodeId: string;
+    userId: string;
+    deviceId: string;
+    rxDelta: number;
+    txDelta: number;
+  }
+): Promise<void> {
+  await q.query(
+    `INSERT INTO traffic_usage_monthly (period_month, node_id, user_id, device_id, rx_bytes, tx_bytes, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (period_month, node_id, user_id, device_id)
+     DO UPDATE SET rx_bytes = traffic_usage_monthly.rx_bytes + EXCLUDED.rx_bytes,
+                   tx_bytes = traffic_usage_monthly.tx_bytes + EXCLUDED.tx_bytes,
+                   updated_at = NOW()`,
+    [
+      params.periodMonth,
+      params.nodeId,
+      params.userId,
+      params.deviceId,
+      params.rxDelta,
+      params.txDelta,
+    ]
+  );
+}
+
+export async function getUserMonthlyTraffic(
+  q: DbQueryable,
+  userId: string,
+  periodMonth: string
+): Promise<TrafficTotals> {
+  const res = await q.query<{
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>(
+    `SELECT COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+            COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+     FROM traffic_usage_monthly
+     WHERE period_month = $1 AND user_id = $2`,
+    [periodMonth, userId]
+  );
+  const row = res.rows[0];
+  return makeTrafficTotals(
+    periodMonth,
+    Number(row?.rx_bytes ?? 0),
+    Number(row?.tx_bytes ?? 0)
+  );
+}
+
+export async function getUserDeviceMonthlyTrafficMap(
+  q: DbQueryable,
+  userId: string,
+  periodMonth: string
+): Promise<Map<string, TrafficTotals>> {
+  const res = await q.query<{
+    device_id: string;
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>(
+    `SELECT device_id,
+            COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+            COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+     FROM traffic_usage_monthly
+     WHERE period_month = $1 AND user_id = $2
+     GROUP BY device_id`,
+    [periodMonth, userId]
+  );
+  const map = new Map<string, TrafficTotals>();
+  for (const row of res.rows) {
+    map.set(
+      row.device_id,
+      makeTrafficTotals(
+        periodMonth,
+        Number(row.rx_bytes ?? 0),
+        Number(row.tx_bytes ?? 0)
+      )
+    );
+  }
+  return map;
+}
+
+export async function getUserNodeTrafficBreakdown(
+  q: DbQueryable,
+  userId: string,
+  periodMonth: string
+): Promise<UserNodeTrafficBreakdown[]> {
+  const res = await q.query<{
+    node_id: string;
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>(
+    `SELECT node_id,
+            COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+            COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+     FROM traffic_usage_monthly
+     WHERE period_month = $1 AND user_id = $2
+     GROUP BY node_id`,
+    [periodMonth, userId]
+  );
+  return res.rows
+    .map((row) => {
+      const rx = Math.max(0, Math.floor(Number(row.rx_bytes ?? 0)));
+      const tx = Math.max(0, Math.floor(Number(row.tx_bytes ?? 0)));
+      return {
+        nodeId: row.node_id,
+        rxBytes: rx,
+        txBytes: tx,
+        totalBytes: rx + tx,
+      };
+    })
+    .sort((a, b) => b.totalBytes - a.totalBytes || a.nodeId.localeCompare(b.nodeId));
+}
+
+export async function getNodeMonthlyTraffic(
+  q: DbQueryable,
+  nodeId: string,
+  periodMonth: string,
+  monthlyQuotaBytes: number
+): Promise<NodeTrafficSummary> {
+  const res = await q.query<{
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>(
+    `SELECT COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+            COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+     FROM traffic_usage_monthly
+     WHERE period_month = $1 AND node_id = $2`,
+    [periodMonth, nodeId]
+  );
+  const row = res.rows[0];
+  return makeNodeTrafficSummary(
+    periodMonth,
+    Number(row?.rx_bytes ?? 0),
+    Number(row?.tx_bytes ?? 0),
+    monthlyQuotaBytes
+  );
+}
+
+export async function getNodesMonthlyTrafficMap(
+  q: DbQueryable,
+  periodMonth: string,
+  nodeIds?: readonly string[]
+): Promise<Map<string, { rxBytes: number; txBytes: number }>> {
+  const map = new Map<string, { rxBytes: number; txBytes: number }>();
+  if (nodeIds !== undefined && nodeIds.length === 0) {
+    return map;
+  }
+  const res =
+    nodeIds !== undefined
+      ? await q.query<{
+          node_id: string;
+          rx_bytes: number | string;
+          tx_bytes: number | string;
+        }>(
+          `SELECT node_id,
+                  COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+                  COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+           FROM traffic_usage_monthly
+           WHERE period_month = $1 AND node_id = ANY($2::text[])
+           GROUP BY node_id`,
+          [periodMonth, nodeIds]
+        )
+      : await q.query<{
+          node_id: string;
+          rx_bytes: number | string;
+          tx_bytes: number | string;
+        }>(
+          `SELECT node_id,
+                  COALESCE(SUM(rx_bytes), 0)::BIGINT AS rx_bytes,
+                  COALESCE(SUM(tx_bytes), 0)::BIGINT AS tx_bytes
+           FROM traffic_usage_monthly
+           WHERE period_month = $1
+           GROUP BY node_id`,
+          [periodMonth]
+        );
+
+  for (const row of res.rows) {
+    map.set(row.node_id, {
+      rxBytes: Math.max(0, Math.floor(Number(row.rx_bytes ?? 0))),
+      txBytes: Math.max(0, Math.floor(Number(row.tx_bytes ?? 0))),
+    });
+  }
+  return map;
+}
+
+export async function listPeriodTrafficRows(
+  q: DbQueryable,
+  periodMonth: string
+): Promise<
+  Array<{
+    node_id: string;
+    user_id: string;
+    device_id: string;
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>
+> {
+  const res = await q.query<{
+    node_id: string;
+    user_id: string;
+    device_id: string;
+    rx_bytes: number | string;
+    tx_bytes: number | string;
+  }>(
+    `SELECT node_id, user_id, device_id, rx_bytes, tx_bytes
+     FROM traffic_usage_monthly
+     WHERE period_month = $1`,
+    [periodMonth]
+  );
+  return res.rows;
+}
+
+export async function listUserSubscriptionIds(
+  q: DbQueryable,
+  userId: string
+): Promise<string[]> {
+  const res = await q.query<{ subscription_id: string }>(
+    `SELECT us.subscription_id
+     FROM user_subscriptions us
+     JOIN subscriptions s ON s.id = us.subscription_id
+     WHERE us.user_id = $1
+     ORDER BY s.created_at DESC, s.name ASC`,
+    [userId]
+  );
+  return res.rows.map((r) => r.subscription_id);
+}
+
+export async function listSubscriptionAssignedUserIds(
+  q: DbQueryable,
+  subscriptionId: string
+): Promise<string[]> {
+  const res = await q.query<{ user_id: string }>(
+    `SELECT user_id FROM user_subscriptions WHERE subscription_id = $1 ORDER BY assigned_at ASC`,
+    [subscriptionId]
+  );
+  return res.rows.map((r) => r.user_id);
+}
+
+export async function verifySubscriptionsExist(
+  q: DbQueryable,
+  subIds: readonly string[]
+): Promise<string | null> {
+  if (subIds.length === 0) {
+    return null;
+  }
+  const res = await q.query<{ id: string }>(
+    `SELECT id FROM subscriptions WHERE id = ANY($1::text[])`,
+    [subIds]
+  );
+  const found = new Set(res.rows.map((r) => r.id));
+  for (const id of subIds) {
+    if (!found.has(id)) {
+      return `订阅 "${id}" 不存在`;
+    }
+  }
+  return null;
+}
+
+export async function verifyUsersExist(
+  q: DbQueryable,
+  userIds: readonly string[]
+): Promise<string | null> {
+  if (userIds.length === 0) {
+    return null;
+  }
+  const res = await q.query<{ id: string }>(
+    `SELECT id FROM users WHERE id = ANY($1::uuid[])`,
+    [userIds]
+  );
+  const found = new Set(res.rows.map((r) => r.id));
+  for (const id of userIds) {
+    if (!found.has(id)) {
+      return `用户 "${id}" 不存在`;
+    }
+  }
+  return null;
+}
+
+export async function bumpUsersSyncVersion(
+  q: DbQueryable,
+  userIds: readonly string[]
+): Promise<number> {
+  if (userIds.length === 0) {
+    return 0;
+  }
+  const res = await q.query(
+    `UPDATE users SET sync_version = sync_version + 1, updated_at = NOW() WHERE id = ANY($1::uuid[])`,
+    [userIds]
+  );
+  return res.rowCount;
+}
+
 export async function buildAdminAccountView(
   q: DbQueryable,
-  u: UserRow
+  u: UserRow,
+  now: Date = new Date()
 ): Promise<AdminAccountView> {
-  const [{ nodeIds, defaultNodeId }, devs] = await Promise.all([
+  const periodMonth = currentPeriodMonth(now);
+  const [
+    { nodeIds, defaultNodeId },
+    subscriptionIds,
+    devs,
+    monthlyTraffic,
+    nodeTraffic,
+    devTrafficMap,
+  ] = await Promise.all([
     listUserNodeBindings(q, u.id),
+    listUserSubscriptionIds(q, u.id),
     listUserActiveDevices(q, u.id),
+    getUserMonthlyTraffic(q, u.id, periodMonth),
+    getUserNodeTrafficBreakdown(q, u.id, periodMonth),
+    getUserDeviceMonthlyTrafficMap(q, u.id, periodMonth),
   ]);
+  const zeroTraffic = makeTrafficTotals(periodMonth, 0, 0);
   return {
     id: u.id,
     username: u.username,
@@ -389,11 +1057,17 @@ export async function buildAdminAccountView(
     syncVersion: Number(u.sync_version),
     failedLoginAttempts: Number(u.failed_login_attempts),
     lockedUntil: formatRFC3339Nullable(u.locked_until),
+    avatarId: u.avatar_id ?? "",
+    monthlyTraffic,
+    nodeTraffic,
     createdAt: formatRFC3339(u.created_at),
     updatedAt: formatRFC3339(u.updated_at),
     nodeIds,
     defaultNodeId,
-    devices: devs.map((d) => deviceToView(d, "")),
+    subscriptionIds,
+    devices: devs.map((d) =>
+      deviceToView(d, "", devTrafficMap.get(d.id) ?? zeroTraffic)
+    ),
   };
 }
 
@@ -605,4 +1279,67 @@ export async function pgCachePurgeExpired(q: DbQueryable): Promise<number> {
     logCacheDegraded("purge_expired", err);
     return 0;
   }
+}
+
+export function appReleaseToView(row: AppReleaseRow): AppReleaseView {
+  return {
+    id: row.id,
+    platform: "macos",
+    version: row.version,
+    build: Math.max(1, Number(row.build) || 1),
+    downloadUrl: row.download_url,
+    sha256: row.sha256 ?? "",
+    releaseNotes: row.release_notes ?? "",
+    forceUpdate: Boolean(row.force_update),
+    isActive: Boolean(row.is_active),
+    publishedBy: row.published_by ?? "",
+    publishedAt: formatRFC3339(row.published_at),
+    updatedAt: formatRFC3339(row.updated_at),
+  };
+}
+
+export async function getActiveAppRelease(
+  q: DbQueryable,
+  platform: AppReleasePlatform = "macos"
+): Promise<{ release: AppReleaseView | null; cacheHit: boolean }> {
+  const key = appReleaseCacheKey(platform);
+  const cached = await pgCacheGet<{ release: AppReleaseView | null }>(q, key);
+  if (cached.hit && cached.value && "release" in cached.value) {
+    return { release: cached.value.release ?? null, cacheHit: true };
+  }
+
+  const res = await q.query<AppReleaseRow>(
+    `SELECT ${APP_RELEASE_SELECT_COLS}
+     FROM app_releases
+     WHERE platform = $1 AND is_active = TRUE
+     ORDER BY published_at DESC, updated_at DESC
+     LIMIT 1`,
+    [platform]
+  );
+  const release = res.rows[0] ? appReleaseToView(res.rows[0]) : null;
+  await pgCacheSet(
+    q,
+    key,
+    CACHE_NS_APP_RELEASE,
+    { release },
+    CACHE_TTL_APP_RELEASE_SEC
+  );
+  return { release, cacheHit: false };
+}
+
+export async function listAppReleases(
+  q: DbQueryable,
+  platform: AppReleasePlatform = "macos",
+  limit = 30
+): Promise<AppReleaseView[]> {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const res = await q.query<AppReleaseRow>(
+    `SELECT ${APP_RELEASE_SELECT_COLS}
+     FROM app_releases
+     WHERE platform = $1
+     ORDER BY is_active DESC, published_at DESC, updated_at DESC
+     LIMIT $2`,
+    [platform, safeLimit]
+  );
+  return res.rows.map(appReleaseToView);
 }

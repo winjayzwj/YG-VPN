@@ -3,7 +3,138 @@ import Foundation
 import Security
 import SystemConfiguration
 
-// MARK: - Auth & Sync Wire Models
+// MARK: - Traffic & Auth Wire Models
+
+struct YGTrafficTotals: Codable, Equatable, Sendable {
+    let periodMonth: String
+    let rxBytes: UInt64
+    let txBytes: UInt64
+    let totalBytes: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case periodMonth, rxBytes, txBytes, totalBytes
+    }
+
+    init(
+        periodMonth: String,
+        rxBytes: UInt64,
+        txBytes: UInt64,
+        totalBytes: UInt64? = nil
+    ) {
+        self.periodMonth = periodMonth
+        self.rxBytes = rxBytes
+        self.txBytes = txBytes
+        self.totalBytes = totalBytes ?? Self.saturatingAdd(rxBytes, txBytes)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.periodMonth = try container.decodeIfPresent(String.self, forKey: .periodMonth) ?? ""
+        let rx = container.decodeFlexibleUInt64IfPresent(forKey: .rxBytes) ?? 0
+        let tx = container.decodeFlexibleUInt64IfPresent(forKey: .txBytes) ?? 0
+        self.rxBytes = rx
+        self.txBytes = tx
+        self.totalBytes = container.decodeFlexibleUInt64IfPresent(forKey: .totalBytes) ?? Self.saturatingAdd(rx, tx)
+    }
+
+    private static func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? UInt64.max : sum
+    }
+}
+
+struct YGNodeTrafficSummary: Codable, Equatable, Sendable {
+    static let defaultMonthlyQuotaBytes: UInt64 = 1_000_000_000_000
+
+    let periodMonth: String
+    let rxBytes: UInt64
+    let txBytes: UInt64
+    let totalBytes: UInt64
+    let monthlyQuotaBytes: UInt64
+    let usagePercent: Double
+    let warningLevel: String
+
+    enum CodingKeys: String, CodingKey {
+        case periodMonth, rxBytes, txBytes, totalBytes, monthlyQuotaBytes, usagePercent, warningLevel
+    }
+
+    init(
+        periodMonth: String,
+        rxBytes: UInt64,
+        txBytes: UInt64,
+        totalBytes: UInt64? = nil,
+        monthlyQuotaBytes: UInt64 = YGNodeTrafficSummary.defaultMonthlyQuotaBytes,
+        usagePercent: Double? = nil,
+        warningLevel: String? = nil
+    ) {
+        let resolvedTotal = totalBytes ?? Self.saturatingAdd(rxBytes, txBytes)
+        let resolvedQuota = monthlyQuotaBytes > 0 ? monthlyQuotaBytes : Self.defaultMonthlyQuotaBytes
+        let resolvedPercent = usagePercent ?? Self.computeUsagePercent(totalBytes: resolvedTotal, quotaBytes: resolvedQuota)
+        let resolvedWarning = warningLevel?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            ?? Self.computeWarningLevel(usagePercent: resolvedPercent)
+        self.periodMonth = periodMonth
+        self.rxBytes = rxBytes
+        self.txBytes = txBytes
+        self.totalBytes = resolvedTotal
+        self.monthlyQuotaBytes = resolvedQuota
+        self.usagePercent = resolvedPercent
+        self.warningLevel = resolvedWarning
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.periodMonth = try container.decodeIfPresent(String.self, forKey: .periodMonth) ?? ""
+        let rx = container.decodeFlexibleUInt64IfPresent(forKey: .rxBytes) ?? 0
+        let tx = container.decodeFlexibleUInt64IfPresent(forKey: .txBytes) ?? 0
+        let total = container.decodeFlexibleUInt64IfPresent(forKey: .totalBytes) ?? Self.saturatingAdd(rx, tx)
+        let decodedQuota = container.decodeFlexibleUInt64IfPresent(forKey: .monthlyQuotaBytes)
+        let quota = (decodedQuota ?? 0) > 0 ? decodedQuota! : Self.defaultMonthlyQuotaBytes
+        let decodedPercent = container.decodeFlexibleDoubleIfPresent(forKey: .usagePercent)
+        let percent = decodedPercent ?? Self.computeUsagePercent(totalBytes: total, quotaBytes: quota)
+        let decodedLevel = try container.decodeIfPresent(String.self, forKey: .warningLevel)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.rxBytes = rx
+        self.txBytes = tx
+        self.totalBytes = total
+        self.monthlyQuotaBytes = quota
+        self.usagePercent = percent
+        self.warningLevel = (decodedLevel?.isEmpty == false ? decodedLevel! : Self.computeWarningLevel(usagePercent: percent))
+    }
+
+    var isWarning: Bool {
+        warningLevel.lowercased() == "warning"
+    }
+
+    var isExceeded: Bool {
+        warningLevel.lowercased() == "exceeded"
+    }
+
+    var progressFraction: Double {
+        min(1.0, max(0.0, usagePercent / 100.0))
+    }
+
+    static func computeUsagePercent(totalBytes: UInt64, quotaBytes: UInt64) -> Double {
+        guard quotaBytes > 0 else { return 0 }
+        return ((Double(totalBytes) / Double(quotaBytes)) * 1000.0).rounded() / 10.0
+    }
+
+    static func computeWarningLevel(usagePercent: Double) -> String {
+        if usagePercent >= 100.0 { return "exceeded" }
+        if usagePercent >= 80.0 { return "warning" }
+        return "normal"
+    }
+
+    private static func saturatingAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? UInt64.max : sum
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        isEmpty ? nil : self
+    }
+}
 
 struct YGAuthUser: Codable, Equatable, Sendable {
     let id: String
@@ -15,9 +146,11 @@ struct YGAuthUser: Codable, Equatable, Sendable {
     let maxDevices: Int?
     let expiresAt: String?
     let syncVersion: Int?
+    let avatarId: String?
+    let monthlyTraffic: YGTrafficTotals?
 
     enum CodingKeys: String, CodingKey {
-        case id, username, email, role, isAdmin, status, maxDevices, expiresAt, syncVersion
+        case id, username, email, role, isAdmin, status, maxDevices, expiresAt, syncVersion, avatarId, monthlyTraffic
     }
 
     init(
@@ -29,7 +162,9 @@ struct YGAuthUser: Codable, Equatable, Sendable {
         status: String? = nil,
         maxDevices: Int? = nil,
         expiresAt: String? = nil,
-        syncVersion: Int? = nil
+        syncVersion: Int? = nil,
+        avatarId: String? = nil,
+        monthlyTraffic: YGTrafficTotals? = nil
     ) {
         self.id = id
         self.username = username
@@ -40,6 +175,8 @@ struct YGAuthUser: Codable, Equatable, Sendable {
         self.maxDevices = maxDevices
         self.expiresAt = expiresAt
         self.syncVersion = syncVersion
+        self.avatarId = avatarId
+        self.monthlyTraffic = monthlyTraffic
     }
 
     init(from decoder: Decoder) throws {
@@ -53,6 +190,24 @@ struct YGAuthUser: Codable, Equatable, Sendable {
         self.maxDevices = try container.decodeIfPresent(Int.self, forKey: .maxDevices)
         self.expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt)
         self.syncVersion = try container.decodeIfPresent(Int.self, forKey: .syncVersion)
+        self.avatarId = try container.decodeIfPresent(String.self, forKey: .avatarId)
+        self.monthlyTraffic = try container.decodeIfPresent(YGTrafficTotals.self, forKey: .monthlyTraffic)
+    }
+
+    func withMonthlyTraffic(_ traffic: YGTrafficTotals?) -> YGAuthUser {
+        YGAuthUser(
+            id: id,
+            username: username,
+            email: email,
+            role: role,
+            isAdmin: isAdmin,
+            status: status,
+            maxDevices: maxDevices,
+            expiresAt: expiresAt,
+            syncVersion: syncVersion,
+            avatarId: avatarId,
+            monthlyTraffic: traffic
+        )
     }
 
     var isAdminUser: Bool {
@@ -79,9 +234,10 @@ struct YGAuthDevice: Codable, Equatable, Identifiable, Sendable {
     let tunnelIP: String?
     let lastSeenAt: String?
     let isCurrent: Bool?
+    let monthlyTraffic: YGTrafficTotals?
 
     enum CodingKeys: String, CodingKey {
-        case id, deviceName, osVersion, tunnelIP, lastSeenAt, isCurrent
+        case id, deviceName, osVersion, tunnelIP, lastSeenAt, isCurrent, monthlyTraffic
     }
 
     init(
@@ -90,7 +246,8 @@ struct YGAuthDevice: Codable, Equatable, Identifiable, Sendable {
         osVersion: String? = nil,
         tunnelIP: String? = nil,
         lastSeenAt: String? = nil,
-        isCurrent: Bool? = nil
+        isCurrent: Bool? = nil,
+        monthlyTraffic: YGTrafficTotals? = nil
     ) {
         self.id = id
         self.deviceName = deviceName
@@ -98,6 +255,7 @@ struct YGAuthDevice: Codable, Equatable, Identifiable, Sendable {
         self.tunnelIP = tunnelIP
         self.lastSeenAt = lastSeenAt
         self.isCurrent = isCurrent
+        self.monthlyTraffic = monthlyTraffic
     }
 
     init(from decoder: Decoder) throws {
@@ -108,6 +266,7 @@ struct YGAuthDevice: Codable, Equatable, Identifiable, Sendable {
         self.tunnelIP = try container.decodeIfPresent(String.self, forKey: .tunnelIP)
         self.lastSeenAt = try container.decodeIfPresent(String.self, forKey: .lastSeenAt)
         self.isCurrent = try container.decodeIfPresent(Bool.self, forKey: .isCurrent)
+        self.monthlyTraffic = try container.decodeIfPresent(YGTrafficTotals.self, forKey: .monthlyTraffic)
     }
 }
 
@@ -119,16 +278,137 @@ struct YGAuthLoginResponse: Codable, Equatable, Sendable {
     let device: YGAuthDevice?
 }
 
+struct YGCloudSubscriptionPayload: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let rawYaml: String
+    let contentHash: String
+    let proxyCount: Int
+    let groupCount: Int
+    let ruleCount: Int
+    let uploadBytes: UInt64
+    let downloadBytes: UInt64
+    let totalBytes: UInt64
+    let expireAt: String?
+    let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, rawYaml, contentHash
+        case proxyCount, groupCount, ruleCount
+        case uploadBytes, downloadBytes, totalBytes
+        case expireAt, updatedAt
+    }
+
+    init(
+        id: String,
+        name: String,
+        rawYaml: String,
+        contentHash: String = "",
+        proxyCount: Int = 0,
+        groupCount: Int = 0,
+        ruleCount: Int = 0,
+        uploadBytes: UInt64 = 0,
+        downloadBytes: UInt64 = 0,
+        totalBytes: UInt64 = 0,
+        expireAt: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.rawYaml = rawYaml
+        self.contentHash = contentHash
+        self.proxyCount = proxyCount
+        self.groupCount = groupCount
+        self.ruleCount = ruleCount
+        self.uploadBytes = uploadBytes
+        self.downloadBytes = downloadBytes
+        self.totalBytes = totalBytes
+        self.expireAt = expireAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeFlexibleString(forKey: .id)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.rawYaml = try container.decodeIfPresent(String.self, forKey: .rawYaml) ?? ""
+        self.contentHash = try container.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        self.proxyCount = try container.decodeIfPresent(Int.self, forKey: .proxyCount) ?? 0
+        self.groupCount = try container.decodeIfPresent(Int.self, forKey: .groupCount) ?? 0
+        self.ruleCount = try container.decodeIfPresent(Int.self, forKey: .ruleCount) ?? 0
+        self.uploadBytes = container.decodeFlexibleUInt64IfPresent(forKey: .uploadBytes) ?? 0
+        self.downloadBytes = container.decodeFlexibleUInt64IfPresent(forKey: .downloadBytes) ?? 0
+        self.totalBytes = container.decodeFlexibleUInt64IfPresent(forKey: .totalBytes) ?? 0
+        self.expireAt = try container.decodeIfPresent(String.self, forKey: .expireAt)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+struct YGAppReleasePayload: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let platform: String
+    let version: String
+    let build: Int
+    let downloadUrl: String
+    let sha256: String
+    let releaseNotes: String
+    let forceUpdate: Bool
+    let publishedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, platform, version, build, downloadUrl, sha256, releaseNotes, forceUpdate, publishedAt
+    }
+
+    init(
+        id: String,
+        platform: String = "macos",
+        version: String,
+        build: Int = 1,
+        downloadUrl: String,
+        sha256: String = "",
+        releaseNotes: String = "",
+        forceUpdate: Bool = false,
+        publishedAt: String? = nil
+    ) {
+        self.id = id
+        self.platform = platform
+        self.version = version
+        self.build = max(1, build)
+        self.downloadUrl = downloadUrl
+        self.sha256 = sha256
+        self.releaseNotes = releaseNotes
+        self.forceUpdate = forceUpdate
+        self.publishedAt = publishedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeFlexibleString(forKey: .id)
+        self.platform = try container.decodeIfPresent(String.self, forKey: .platform) ?? "macos"
+        self.version = try container.decode(String.self, forKey: .version)
+        self.build = max(1, (try? container.decodeIfPresent(Int.self, forKey: .build)) ?? 1)
+        self.downloadUrl = try container.decode(String.self, forKey: .downloadUrl)
+        self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        self.releaseNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes) ?? ""
+        self.forceUpdate = try container.decodeIfPresent(Bool.self, forKey: .forceUpdate) ?? false
+        self.publishedAt = try container.decodeIfPresent(String.self, forKey: .publishedAt)
+    }
+}
+
 struct YGClientSyncResponse: Codable, Equatable, Sendable {
     let user: YGAuthUser
     let device: YGAuthDevice?
     let syncVersion: Int
     let syncedAt: String?
+    let periodMonth: String?
+    let monthlyTraffic: YGTrafficTotals?
     let nodes: [YGCloudNodePayload]
     let devices: [YGAuthDevice]
+    let subscriptions: [YGCloudSubscriptionPayload]
+    let latestRelease: YGAppReleasePayload?
 
     enum CodingKeys: String, CodingKey {
-        case user, device, syncVersion, syncedAt, nodes, devices
+        case user, device, syncVersion, syncedAt, periodMonth, monthlyTraffic, nodes, devices, subscriptions, latestRelease
     }
 
     init(
@@ -136,15 +416,23 @@ struct YGClientSyncResponse: Codable, Equatable, Sendable {
         device: YGAuthDevice? = nil,
         syncVersion: Int,
         syncedAt: String? = nil,
+        periodMonth: String? = nil,
+        monthlyTraffic: YGTrafficTotals? = nil,
         nodes: [YGCloudNodePayload],
-        devices: [YGAuthDevice]
+        devices: [YGAuthDevice],
+        subscriptions: [YGCloudSubscriptionPayload] = [],
+        latestRelease: YGAppReleasePayload? = nil
     ) {
         self.user = user
         self.device = device
         self.syncVersion = syncVersion
         self.syncedAt = syncedAt
+        self.periodMonth = periodMonth
+        self.monthlyTraffic = monthlyTraffic
         self.nodes = nodes
         self.devices = devices
+        self.subscriptions = subscriptions
+        self.latestRelease = latestRelease
     }
 
     init(from decoder: Decoder) throws {
@@ -153,8 +441,12 @@ struct YGClientSyncResponse: Codable, Equatable, Sendable {
         self.device = try container.decodeIfPresent(YGAuthDevice.self, forKey: .device)
         self.syncVersion = try container.decodeIfPresent(Int.self, forKey: .syncVersion) ?? user.syncVersion ?? 0
         self.syncedAt = try container.decodeIfPresent(String.self, forKey: .syncedAt)
+        self.periodMonth = try container.decodeIfPresent(String.self, forKey: .periodMonth)
+        self.monthlyTraffic = try container.decodeIfPresent(YGTrafficTotals.self, forKey: .monthlyTraffic)
         self.nodes = try container.decodeIfPresent([YGCloudNodePayload].self, forKey: .nodes) ?? []
         self.devices = try container.decodeIfPresent([YGAuthDevice].self, forKey: .devices) ?? []
+        self.subscriptions = try container.decodeIfPresent([YGCloudSubscriptionPayload].self, forKey: .subscriptions) ?? []
+        self.latestRelease = try container.decodeIfPresent(YGAppReleasePayload.self, forKey: .latestRelease)
     }
 }
 
@@ -178,6 +470,12 @@ struct YGAuthSession: Codable, Equatable, Sendable {
     var lastSyncedAt: Date?
     var devices: [YGAuthDevice]
     var sessionExpired: Bool
+    var avatarId: String
+    var monthlyTraffic: YGTrafficTotals?
+
+    enum CodingKeys: String, CodingKey {
+        case serverURL, accessToken, refreshToken, user, device, syncVersion, lastSyncedAt, devices, sessionExpired, avatarId, monthlyTraffic
+    }
 
     init(
         serverURL: String,
@@ -188,7 +486,9 @@ struct YGAuthSession: Codable, Equatable, Sendable {
         syncVersion: Int = 0,
         lastSyncedAt: Date? = nil,
         devices: [YGAuthDevice] = [],
-        sessionExpired: Bool = false
+        sessionExpired: Bool = false,
+        avatarId: String? = nil,
+        monthlyTraffic: YGTrafficTotals? = nil
     ) {
         self.serverURL = serverURL
         self.accessToken = accessToken
@@ -199,6 +499,24 @@ struct YGAuthSession: Codable, Equatable, Sendable {
         self.lastSyncedAt = lastSyncedAt
         self.devices = devices
         self.sessionExpired = sessionExpired
+        self.avatarId = avatarId ?? (user.avatarId ?? "")
+        self.monthlyTraffic = monthlyTraffic ?? user.monthlyTraffic
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.serverURL = try container.decode(String.self, forKey: .serverURL)
+        self.accessToken = try container.decode(String.self, forKey: .accessToken)
+        self.refreshToken = try container.decode(String.self, forKey: .refreshToken)
+        let decodedUser = try container.decode(YGAuthUser.self, forKey: .user)
+        self.user = decodedUser
+        self.device = try container.decodeIfPresent(YGAuthDevice.self, forKey: .device)
+        self.syncVersion = try container.decodeIfPresent(Int.self, forKey: .syncVersion) ?? decodedUser.syncVersion ?? 0
+        self.lastSyncedAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        self.devices = try container.decodeIfPresent([YGAuthDevice].self, forKey: .devices) ?? []
+        self.sessionExpired = try container.decodeIfPresent(Bool.self, forKey: .sessionExpired) ?? false
+        self.avatarId = try container.decodeIfPresent(String.self, forKey: .avatarId) ?? decodedUser.avatarId ?? ""
+        self.monthlyTraffic = try container.decodeIfPresent(YGTrafficTotals.self, forKey: .monthlyTraffic) ?? decodedUser.monthlyTraffic
     }
 }
 
@@ -215,6 +533,28 @@ struct YGCloudNodeSummary: Identifiable, Equatable, Sendable {
     let status: String
     let protocols: [String]
     let isSelected: Bool
+    let monthlyQuotaBytes: UInt64?
+    let monthlyTraffic: YGNodeTrafficSummary?
+
+    init(
+        id: String,
+        name: String,
+        regionCode: String?,
+        status: String,
+        protocols: [String],
+        isSelected: Bool,
+        monthlyQuotaBytes: UInt64? = nil,
+        monthlyTraffic: YGNodeTrafficSummary? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.regionCode = regionCode
+        self.status = status
+        self.protocols = protocols
+        self.isSelected = isSelected
+        self.monthlyQuotaBytes = monthlyQuotaBytes
+        self.monthlyTraffic = monthlyTraffic
+    }
 }
 
 struct YGAccountUIState: Equatable, Sendable {
@@ -223,6 +563,8 @@ struct YGAccountUIState: Equatable, Sendable {
     var email: String = ""
     var role: String = "成员"
     var isAdmin: Bool = false
+    var avatarId: String = ""
+    var monthlyTraffic: YGTrafficTotals? = nil
     var serverURL: String = YGAuthClient.defaultServerURL
     var serverHost: String = YGAuthClient.displayHost(for: YGAuthClient.defaultServerURL)
     var syncVersion: Int = 0
@@ -566,19 +908,35 @@ final class YGAuthClient: Sendable {
         return stripped.isEmpty ? "未设置" : stripped
     }
 
+    private final class CachedISO8601Parser: @unchecked Sendable {
+        private let lock = NSLock()
+        private let withFractional: ISO8601DateFormatter
+        private let plain: ISO8601DateFormatter
+
+        init() {
+            let frac = ISO8601DateFormatter()
+            frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.withFractional = frac
+
+            let base = ISO8601DateFormatter()
+            base.formatOptions = [.withInternetDateTime]
+            self.plain = base
+        }
+
+        func parse(_ text: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            return withFractional.date(from: text) ?? plain.date(from: text)
+        }
+    }
+
+    private static let iso8601Parser = CachedISO8601Parser()
+
     static func parseISO8601(_ text: String?) -> Date? {
         guard let text else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: trimmed) {
-            return date
-        }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: trimmed)
+        return iso8601Parser.parse(trimmed)
     }
 
     static func relativeTimeText(from date: Date?, now: Date = Date()) -> String {
@@ -733,7 +1091,12 @@ final class YGAuthClient: Sendable {
         }
 
         var updated = activeSession
-        updated.user = syncResponse.user
+        let mergedMonthly = syncResponse.monthlyTraffic ?? syncResponse.user.monthlyTraffic
+        updated.user = syncResponse.user.monthlyTraffic == nil && mergedMonthly != nil
+            ? syncResponse.user.withMonthlyTraffic(mergedMonthly)
+            : syncResponse.user
+        updated.avatarId = syncResponse.user.avatarId ?? updated.avatarId
+        updated.monthlyTraffic = mergedMonthly
         if let device = syncResponse.device {
             updated.device = device
         }
@@ -743,6 +1106,200 @@ final class YGAuthClient: Sendable {
         updated.sessionExpired = false
         try saveSession(updated)
         return (updated, syncResponse)
+    }
+
+    func updateProfile(
+        username: String?,
+        avatarId: String?,
+        session: YGAuthSession
+    ) async throws -> YGAuthSession {
+        struct UpdateProfileBody: Encodable {
+            let username: String?
+            let avatarId: String?
+
+            enum CodingKeys: String, CodingKey {
+                case username, avatarId
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                if let username {
+                    try container.encode(username, forKey: .username)
+                }
+                if let avatarId {
+                    try container.encode(avatarId, forKey: .avatarId)
+                }
+            }
+        }
+
+        struct UpdateProfileResponse: Decodable {
+            let user: YGAuthUser
+        }
+
+        let bodyData = try JSONEncoder().encode(UpdateProfileBody(username: username, avatarId: avatarId))
+        let (activeSession, data, status) = try await performAuthenticatedRequest(
+            session: session,
+            path: "/api/v1/client/profile",
+            method: "PATCH",
+            bodyData: bodyData
+        )
+        guard (200...299).contains(status) else {
+            throw mapAndPersistAuthError(status: status, data: data, session: activeSession)
+        }
+        let decoded: UpdateProfileResponse
+        do {
+            decoded = try JSONDecoder().decode(UpdateProfileResponse.self, from: data)
+        } catch {
+            throw YGAuthError.decodingError
+        }
+
+        var updated = activeSession
+        let mergedTraffic = decoded.user.monthlyTraffic ?? updated.monthlyTraffic
+        updated.user = decoded.user.monthlyTraffic == nil && mergedTraffic != nil
+            ? decoded.user.withMonthlyTraffic(mergedTraffic)
+            : decoded.user
+        updated.avatarId = decoded.user.avatarId ?? avatarId ?? updated.avatarId
+        updated.monthlyTraffic = mergedTraffic
+        updated.sessionExpired = false
+        try saveSession(updated)
+        return updated
+    }
+
+    func changePassword(
+        currentPassword: String,
+        newPassword: String,
+        session: YGAuthSession
+    ) async throws -> (session: YGAuthSession, revokedOtherDevices: Int) {
+        struct ChangePasswordBody: Encodable {
+            let currentPassword: String
+            let newPassword: String
+        }
+
+        struct ChangePasswordResponse: Decodable {
+            let ok: Bool?
+            let revokedOtherDevices: Int?
+            let devices: [YGAuthDevice]?
+        }
+
+        let bodyData = try JSONEncoder().encode(
+            ChangePasswordBody(currentPassword: currentPassword, newPassword: newPassword)
+        )
+        let (activeSession, data, status) = try await performAuthenticatedRequest(
+            session: session,
+            path: "/api/v1/client/password",
+            method: "POST",
+            bodyData: bodyData
+        )
+        guard (200...299).contains(status) else {
+            let mapped = Self.mapHTTPError(status: status, data: data)
+            if case .invalidCredentials = mapped {
+                throw YGAuthError.serverError(code: "invalid_credentials", message: "当前密码不正确，请核对后重试。")
+            }
+            throw mapAndPersistAuthError(status: status, data: data, session: activeSession)
+        }
+        let decoded: ChangePasswordResponse
+        do {
+            decoded = try JSONDecoder().decode(ChangePasswordResponse.self, from: data)
+        } catch {
+            throw YGAuthError.decodingError
+        }
+
+        var updated = activeSession
+        if let devices = decoded.devices {
+            updated.devices = devices
+        }
+        updated.sessionExpired = false
+        try saveSession(updated)
+        return (updated, decoded.revokedOtherDevices ?? 0)
+    }
+
+    func reportTraffic(
+        nodeId: String,
+        rxDelta: UInt64,
+        txDelta: UInt64,
+        session: YGAuthSession
+    ) async throws -> (session: YGAuthSession, userMonthly: YGTrafficTotals?, nodeMonthly: YGNodeTrafficSummary?) {
+        struct ReportTrafficBody: Encodable {
+            let nodeId: String
+            let rxDelta: UInt64
+            let txDelta: UInt64
+        }
+
+        struct ReportTrafficResponse: Decodable {
+            let ok: Bool?
+            let periodMonth: String?
+            let userMonthly: YGTrafficTotals?
+            let nodeMonthly: YGNodeTrafficSummary?
+        }
+
+        let bodyData = try JSONEncoder().encode(
+            ReportTrafficBody(nodeId: nodeId, rxDelta: rxDelta, txDelta: txDelta)
+        )
+        let (activeSession, data, status) = try await performAuthenticatedRequest(
+            session: session,
+            path: "/api/v1/client/traffic",
+            method: "POST",
+            bodyData: bodyData
+        )
+        guard (200...299).contains(status) else {
+            throw mapAndPersistAuthError(status: status, data: data, session: activeSession)
+        }
+        let decoded: ReportTrafficResponse
+        do {
+            decoded = try JSONDecoder().decode(ReportTrafficResponse.self, from: data)
+        } catch {
+            throw YGAuthError.decodingError
+        }
+
+        var updated = activeSession
+        if let userMonthly = decoded.userMonthly {
+            updated.monthlyTraffic = userMonthly
+            updated.user = updated.user.withMonthlyTraffic(userMonthly)
+        }
+        updated.sessionExpired = false
+        return (updated, decoded.userMonthly, decoded.nodeMonthly)
+    }
+
+    /// Best-effort synchronous traffic report used exclusively when the app is terminating.
+    func reportTrafficSynchronouslyOnTerminate(
+        nodeId: String,
+        rxDelta: UInt64,
+        txDelta: UInt64,
+        session: YGAuthSession,
+        timeout: TimeInterval = 1.2
+    ) {
+        guard !session.accessToken.isEmpty,
+              let baseURL = try? Self.normalizeServerURL(session.serverURL),
+              let url = URL(string: baseURL + "/api/v1/client/traffic") else {
+            return
+        }
+        struct ReportTrafficBody: Encodable {
+            let nodeId: String
+            let rxDelta: UInt64
+            let txDelta: UInt64
+        }
+        guard let bodyData = try? JSONEncoder().encode(
+            ReportTrafficBody(nodeId: nodeId, rxDelta: rxDelta, txDelta: txDelta)
+        ) else {
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = max(0.5, timeout)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = bodyData
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let task = self.session(for: url).dataTask(with: request) { _, _, _ in
+            semaphore.signal()
+        }
+        task.resume()
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            task.cancel()
+        }
     }
 
     func revokeDevice(id: String, session: YGAuthSession) async throws -> YGAuthSession {
@@ -781,7 +1338,8 @@ final class YGAuthClient: Sendable {
     private func performAuthenticatedRequest(
         session: YGAuthSession,
         path: String,
-        method: String
+        method: String,
+        bodyData: Data? = nil
     ) async throws -> (session: YGAuthSession, data: Data, status: Int) {
         let baseURL = try Self.normalizeServerURL(session.serverURL)
         let (firstData, firstStatus) = try await sendRaw(
@@ -789,9 +1347,14 @@ final class YGAuthClient: Sendable {
             path: path,
             method: method,
             bearerToken: session.accessToken,
-            bodyData: nil
+            bodyData: bodyData
         )
         if firstStatus != 401 {
+            return (session, firstData, firstStatus)
+        }
+
+        // Preserve business credential errors (e.g. wrong currentPassword on /client/password) without refreshing or expiring session.
+        if case .invalidCredentials = Self.mapHTTPError(status: firstStatus, data: firstData) {
             return (session, firstData, firstStatus)
         }
 
@@ -802,9 +1365,12 @@ final class YGAuthClient: Sendable {
             path: path,
             method: method,
             bearerToken: refreshed.accessToken,
-            bodyData: nil
+            bodyData: bodyData
         )
         if retryStatus == 401 || retryStatus == 403 {
+            if case .invalidCredentials = Self.mapHTTPError(status: retryStatus, data: retryData) {
+                return (refreshed, retryData, retryStatus)
+            }
             throw mapAndPersistAuthError(status: retryStatus, data: retryData, session: refreshed)
         }
         return (refreshed, retryData, retryStatus)
@@ -818,6 +1384,9 @@ final class YGAuthClient: Sendable {
 
     private func mapAndPersistAuthError(status: Int, data: Data, session: YGAuthSession) -> YGAuthError {
         let mapped = Self.mapHTTPError(status: status, data: data)
+        if case .invalidCredentials = mapped {
+            return mapped
+        }
         let resolved: YGAuthError = (status == 401 && !mapped.isTerminalRevocation) ? .sessionExpired : mapped
         if resolved.isTerminalRevocation {
             markSessionExpired(session)
@@ -855,7 +1424,12 @@ final class YGAuthClient: Sendable {
         var updated = session
         updated.accessToken = decoded.accessToken
         updated.refreshToken = decoded.refreshToken
-        updated.user = decoded.user
+        let mergedMonthly = decoded.user.monthlyTraffic ?? updated.monthlyTraffic
+        updated.user = decoded.user.monthlyTraffic == nil && mergedMonthly != nil
+            ? decoded.user.withMonthlyTraffic(mergedMonthly)
+            : decoded.user
+        updated.avatarId = decoded.user.avatarId ?? updated.avatarId
+        updated.monthlyTraffic = mergedMonthly
         if let device = decoded.device {
             updated.device = device
         }
@@ -954,23 +1528,65 @@ final class YGAuthClient: Sendable {
                 return .adminAccountNotForVPN(detail.message)
             case "token_expired", "invalid_token", "session_revoked", "device_revoked", "unauthorized":
                 return .sessionExpired
+            case "conflict", "username_taken", "duplicate_username":
+                return .serverError(
+                    code: detail.code,
+                    message: localizedConflictOrServerMessage(code: code, rawMessage: detail.message, fallback: "该用户名已被占用，请更换后重试。")
+                )
+            case "bad_request":
+                return .serverError(
+                    code: detail.code,
+                    message: localizedConflictOrServerMessage(code: code, rawMessage: detail.message, fallback: "提交的参数格式无效，请检查后重试。")
+                )
             default:
+                if status == 409 {
+                    return .serverError(
+                        code: detail.code,
+                        message: localizedConflictOrServerMessage(code: "conflict", rawMessage: detail.message, fallback: "该用户名已被占用，请更换后重试。")
+                    )
+                }
                 return .serverError(code: detail.code, message: detail.message)
             }
         }
         if status == 401 {
             return .sessionExpired
         }
+        if status == 409 {
+            return .serverError(code: "conflict", message: "该用户名已被占用或存在数据冲突，请修改后重试。")
+        }
         if status >= 500 {
             return .serverError(code: "http_\(status)", message: "认证服务暂时不可用（HTTP \(status)），请稍后重试。")
         }
         return .serverError(code: "http_\(status)", message: "请求失败（HTTP \(status)）。")
     }
+
+    private static func localizedConflictOrServerMessage(code: String, rawMessage: String, fallback: String) -> String {
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return fallback }
+        // Preserve Chinese messages directly from backend.
+        if trimmed.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+            return trimmed
+        }
+        let lower = trimmed.lowercased()
+        if code == "conflict" || lower.contains("username") && (lower.contains("exist") || lower.contains("taken") || lower.contains("in use") || lower.contains("conflict")) {
+            return "该用户名已被占用，请更换后重试。"
+        }
+        if lower.contains("avatar") {
+            return "所选头像无效，请重新选择内置动物头像。"
+        }
+        if lower.contains("username") {
+            return "用户名格式无效（仅支持字母、数字、下划线或连字符，长度 2–32 位）。"
+        }
+        if lower.contains("password") && (lower.contains("6") || lower.contains("short") || lower.contains("length")) {
+            return "新密码至少需要 6 位字符。"
+        }
+        return trimmed
+    }
 }
 
 // MARK: - Decoding Helper
 
-private extension KeyedDecodingContainer {
+extension KeyedDecodingContainer {
     func decodeFlexibleString(forKey key: Key) throws -> String {
         if let stringVal = try? decode(String.self, forKey: key) {
             return stringVal
@@ -979,5 +1595,46 @@ private extension KeyedDecodingContainer {
             return String(intVal)
         }
         return try decode(String.self, forKey: key)
+    }
+
+    func decodeFlexibleUInt64IfPresent(forKey key: Key) -> UInt64? {
+        let uint64UpperBoundDouble: Double = 18446744073709551616.0 // 2^64
+        if let val = try? decodeIfPresent(UInt64.self, forKey: key) {
+            return val
+        }
+        if let intVal = try? decodeIfPresent(Int64.self, forKey: key) {
+            return intVal >= 0 ? UInt64(intVal) : 0
+        }
+        if let doubleVal = try? decodeIfPresent(Double.self, forKey: key), doubleVal.isFinite {
+            guard doubleVal >= 0 else { return 0 }
+            let rounded = doubleVal.rounded()
+            return rounded >= uint64UpperBoundDouble ? UInt64.max : UInt64(rounded)
+        }
+        if let strVal = try? decodeIfPresent(String.self, forKey: key) {
+            let trimmed = strVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let parsed = UInt64(trimmed) {
+                return parsed
+            }
+            if let parsedDouble = Double(trimmed), parsedDouble.isFinite, parsedDouble >= 0 {
+                let rounded = parsedDouble.rounded()
+                return rounded >= uint64UpperBoundDouble ? UInt64.max : UInt64(rounded)
+            }
+        }
+        return nil
+    }
+
+    func decodeFlexibleDoubleIfPresent(forKey key: Key) -> Double? {
+        if let doubleVal = try? decodeIfPresent(Double.self, forKey: key), doubleVal.isFinite {
+            return doubleVal
+        }
+        if let intVal = try? decodeIfPresent(Int64.self, forKey: key) {
+            return Double(intVal)
+        }
+        if let strVal = try? decodeIfPresent(String.self, forKey: key),
+           let parsed = Double(strVal.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed.isFinite {
+            return parsed
+        }
+        return nil
     }
 }

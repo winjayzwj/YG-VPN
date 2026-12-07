@@ -46,6 +46,179 @@ struct VPNPanelState {
     var tunnelAddressSummary: String? = nil
     var account: YGAccountUIState = .signedOut
 
+    // Subscription & proxy group state
+    var subscriptions: [YGSubscriptionRecord] = []
+    var activeSubscriptionID: String = YGSubscriptionID.companyAssigned
+    var activeSubscriptionParsed: YGYAMLSubscriptionParseResult? = nil
+    var liveProxyGroups: [String: YGLiveProxyGroupState] = [:]
+    var savedGroupSelections: [String: String] = [:]
+    var proxyDelays: [String: YGProxyDelay] = [:]
+    var measuringProxyGroups: Set<String> = []
+    var measuringProxies: Set<String> = []
+    var switchingSubscriptionID: String? = nil
+    var refreshingSubscriptionIDs: Set<String> = []
+    var subscriptionError: String? = nil
+    var collapsedProxyGroups: Set<String> = []
+    var proxyCategoryFilter: YGProxyGroupCategory = .all
+    var proxySortMode: String = "default"
+
+    var isCompanyAssignedActive: Bool {
+        activeSubscriptionID == YGSubscriptionID.companyAssigned
+    }
+
+    var activeSubscription: YGSubscriptionRecord? {
+        subscriptions.first { $0.id == activeSubscriptionID }
+    }
+
+    var activePrimaryGroup: YGYAMLProxyGroup? {
+        guard let parsed = activeSubscriptionParsed else { return nil }
+        let primaryName = parsed.primaryGroupName
+        return parsed.proxyGroups.first { $0.name == primaryName } ?? parsed.proxyGroups.first
+    }
+
+    var activePrimaryGroupName: String? {
+        activePrimaryGroup?.name ?? activeSubscriptionParsed?.primaryGroupName
+    }
+
+    var activePrimaryProxyName: String? {
+        if isCompanyAssignedActive {
+            return selectedNode?.displayName
+        }
+        guard let group = activePrimaryGroup else { return nil }
+        return currentSelection(for: group)
+    }
+
+    var activeDisplayTitle: String {
+        if isCompanyAssignedActive {
+            return selectedNode?.displayName ?? "未选择节点"
+        }
+        return activePrimaryProxyName ?? activeSubscription?.name ?? "未选择订阅"
+    }
+
+    var activeDisplayRegionCode: String? {
+        if isCompanyAssignedActive {
+            return selectedNode?.resolvedRegionCode
+        }
+        guard let name = activePrimaryProxyName else { return nil }
+        if let direct = YGRegion.infer(alias: name, serverLabel: "", id: "") {
+            return direct
+        }
+        if let leaf = resolveNestedTarget(for: name).leafName {
+            return YGRegion.infer(alias: leaf, serverLabel: "", id: "")
+        }
+        return nil
+    }
+
+    var hasAnyNonCompanySubscription: Bool {
+        subscriptions.contains { !$0.isCompanyAssigned && ($0.proxyCount > 0 || $0.groupCount > 0) }
+    }
+
+    func currentSelection(for group: YGYAMLProxyGroup) -> String? {
+        let lower = group.type.lowercased()
+        if lower == "select" {
+            if let live = liveProxyGroups[group.name]?.now, !live.isEmpty {
+                return live
+            }
+            if let saved = savedGroupSelections[group.name], !saved.isEmpty {
+                return saved
+            }
+            return proxyMembers(for: group).first
+        }
+        if let live = liveProxyGroups[group.name]?.now, !live.isEmpty {
+            return live
+        }
+        return proxyMembers(for: group).first
+    }
+
+    func proxyMembers(for group: YGYAMLProxyGroup) -> [String] {
+        if let liveAll = liveProxyGroups[group.name]?.all, !liveAll.isEmpty {
+            return liveAll
+        }
+        if !group.proxies.isEmpty {
+            return group.proxies
+        }
+        if group.hasIncludeAll, let parsed = activeSubscriptionParsed {
+            return parsed.proxies.map(\.proxyName)
+        }
+        return []
+    }
+
+    static let builtinActionNames: Set<String> = [
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"
+    ]
+
+    static func isBuiltinAction(_ name: String) -> Bool {
+        builtinActionNames.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
+    struct ResolvedNestedProxyTarget: Equatable {
+        let leafName: String?
+        let delay: YGProxyDelay?
+    }
+
+    func delay(for proxyName: String, in groupName: String? = nil) -> YGProxyDelay? {
+        if Self.isBuiltinAction(proxyName) {
+            return nil
+        }
+        if let recorded = proxyDelays[proxyName] {
+            return recorded
+        }
+        if let groupName, let ms = liveProxyGroups[groupName]?.delays[proxyName], ms > 0 {
+            return .ms(ms)
+        }
+        for group in liveProxyGroups.values {
+            if let ms = group.delays[proxyName], ms > 0 {
+                return .ms(ms)
+            }
+        }
+        return nil
+    }
+
+    /// Recursively follows nested proxy group selections down to the leaf proxy with cycle protection.
+    func resolveNestedTarget(for memberName: String) -> ResolvedNestedProxyTarget {
+        guard let parsed = activeSubscriptionParsed else {
+            return ResolvedNestedProxyTarget(leafName: nil, delay: nil)
+        }
+        let isGroup = parsed.proxyGroupNames.contains(memberName) || liveProxyGroups[memberName] != nil
+        guard isGroup else {
+            return ResolvedNestedProxyTarget(leafName: memberName, delay: delay(for: memberName))
+        }
+
+        var visited: Set<String> = [memberName]
+        var cursor = memberName
+        var leafName: String?
+
+        while true {
+            let nextSelection: String?
+            if let group = parsed.proxyGroups.first(where: { $0.name == cursor }) {
+                nextSelection = currentSelection(for: group)
+            } else if let liveNow = liveProxyGroups[cursor]?.now, !liveNow.isEmpty {
+                nextSelection = liveNow
+            } else {
+                nextSelection = nil
+            }
+
+            guard let next = nextSelection, !next.isEmpty else {
+                break
+            }
+            guard visited.insert(next).inserted else {
+                break
+            }
+            if parsed.proxyGroupNames.contains(next) || liveProxyGroups[next] != nil {
+                cursor = next
+            } else {
+                leafName = next
+                break
+            }
+        }
+
+        guard let leafName else {
+            return ResolvedNestedProxyTarget(leafName: nil, delay: nil)
+        }
+        let leafDelay = delay(for: leafName, in: cursor)
+        return ResolvedNestedProxyTarget(leafName: leafName, delay: leafDelay)
+    }
+
     var takeoverSummary: String {
         if tunActive && systemProxyActive { return "系统代理 · TUN" }
         if tunActive { return "TUN 已开启" }
@@ -63,7 +236,7 @@ struct VPNPanelState {
     var activeSelection: String { switchingID ?? selectedID }
 
     var shortStatus: String {
-        if switchingID != nil { return "切换中" }
+        if switchingSubscriptionID != nil || switchingID != nil { return "切换中" }
         switch phase {
         case .idle: return "未连接"
         case .connected: return "已连接"
@@ -108,6 +281,10 @@ struct VPNPanelState {
     var hasAvailableOnlineNode: Bool { nodes.contains { $0.isConfigured && !$0.isMaintenance } }
 
     var publicStatus: String {
+        if let subID = switchingSubscriptionID,
+           let subName = subscriptions.first(where: { $0.id == subID })?.name {
+            return "正在切换至 " + subName
+        }
         if let name = switchingNodeName { return "正在切换至 " + name }
         if status == "已断开" { return "未连接" }
         return YGDisplay.safeText(status, fallback: "连接状态已更新")
@@ -131,9 +308,20 @@ struct VPNNodeOption: Identifiable {
     var protocolSummary: String? = nil
     var isCloudManaged = false
     var cloudStatus: String? = nil
+    var groupName: String? = nil
+    var monthlyQuotaBytes: UInt64? = nil
+    var monthlyTraffic: YGNodeTrafficSummary? = nil
 
     var isMaintenance: Bool {
         cloudStatus?.lowercased() == "maintenance"
+    }
+
+    var resolvedGroupTitle: String {
+        if isCloudManaged { return "公司分配" }
+        if let g = groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+            return g
+        }
+        return "本地导入"
     }
 
     var displayName: String {
@@ -168,16 +356,17 @@ final class VPNPanelModel: ObservableObject {
     @Published var settings = YGSettings()
     @Published var nodeEditor: YGNodeEdit?
     @Published var settingsPage: YGSettingsView.Page = .overview
-    /// Selected tab when settingsPage == .settings.
-    @Published var settingsTab: YGSettingsTab = .general
+    /// One-shot scroll target when jumping into a specific section of 设置.
+    @Published var settingsScrollTarget: YGSettingsSection?
     /// One-shot mixed-port suggestion shown in 设置 · 代理 (e.g. from the port-busy alert).
     @Published var portPrefill: Int?
     @Published var showingLoginSheet = false
+    @Published var showingUpdateSheet = false
 
     /// Single entry point for jumping into 设置. Callers then show the window themselves.
-    func openSettings(tab: YGSettingsTab, portPrefill: Int? = nil) {
-        settingsTab = tab
+    func openSettings(section: YGSettingsSection? = nil, portPrefill: Int? = nil) {
         if let portPrefill { self.portPrefill = portPrefill }
+        settingsScrollTarget = section
         settingsPage = .settings
     }
 }
@@ -247,11 +436,11 @@ struct YGStatus: View {
                     .accessibilityHidden(true)
             }
             Text(state.publicStatus)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.yg(14, weight: .semibold))
                 .lineLimit(2).truncationMode(.middle).help(state.publicStatus)
             if state.isConnected, state.connectedSince != nil {
                 YGDuration(state: state)
-                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .font(.ygMono(13)).foregroundStyle(.secondary)
                     .fixedSize().help("连接时长")
             }
         }
@@ -288,7 +477,7 @@ struct YGNodeName: View {
     }
 }
 
-private struct YGRegionFlag: View {
+struct YGRegionFlag: View {
     let regionCode: String?
     let compact: Bool
 
@@ -342,9 +531,26 @@ struct YGNodeRow: View {
         let switching = state.switchingID == node.id
         let value = isMaintenance ? "维护中" : (!node.isConfigured ? "未配置" : (switching ? "切换中" : timing.value))
         let canTap = navigationHint != nil || (node.isConfigured && !isMaintenance && state.canManageNodes)
+        let cloudTraffic = node.isCloudManaged ? node.monthlyTraffic : nil
+        let cloudTrafficTooltip: String? = {
+            guard node.isCloudManaged else { return nil }
+            if let mt = cloudTraffic {
+                let used = YGDisplay.bytes(Double(mt.totalBytes))
+                let quota = YGDisplay.bytes(Double(mt.monthlyQuotaBytes))
+                let pct = String(format: "%.1f%%", mt.usagePercent)
+                let suffix = mt.isExceeded ? " · 已超额" : (mt.isWarning ? " · 接近上限" : "")
+                return "本月流量：\(used) / \(quota)（\(pct)\(suffix)）"
+            }
+            if let q = node.monthlyQuotaBytes, q > 0 {
+                return "本月流量：0 B / \(YGDisplay.bytes(Double(q)))"
+            }
+            return nil
+        }()
+        let baseHelp = navigationHint ?? (isMaintenance ? "该节点正在维护中，暂不可连接" : (node.isConfigured ? state.timingHelp(node) : "从右侧更多操作导入配置"))
+        let fullHelp = cloudTrafficTooltip.map { "\(baseHelp)\n\($0)" } ?? baseHelp
         HStack(spacing: 0) {
             Button(action: onTap) {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
                     YGRegionFlag(regionCode: node.resolvedRegionCode, compact: true)
                         .frame(width: 16, height: 11)
                         .accessibilityHidden(true)
@@ -354,6 +560,19 @@ struct YGNodeRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
+                    if !isMaintenance, let mt = cloudTraffic, mt.isWarning || mt.isExceeded {
+                        Text(mt.isExceeded ? "超额" : "\(Int(mt.usagePercent.rounded()))%")
+                            .font(.yg(9.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(mt.isExceeded ? YGPalette.destructive : YGAuthPalette.amber)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(mt.isExceeded ? YGAuthPalette.redSoft : YGAuthPalette.amberSoft)
+                            )
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                     Group {
                         if isMaintenance {
                             Text("维护中")
@@ -364,7 +583,7 @@ struct YGNodeRow: View {
                                 .background(Capsule().fill(YGAuthPalette.amberSoft))
                         } else if node.isConfigured && !switching {
                             Text(value)
-                                .font(.yg(11.5, weight: .semibold))
+                                .font(.ygMono(11.5, weight: .semibold))
                                 .foregroundStyle(timing.color)
                         } else {
                             Text(value)
@@ -387,12 +606,16 @@ struct YGNodeRow: View {
             .accessibilityValue(isMaintenance ? "维护中" : (state.isLive(node) ? "已连接，" + value : value))
             .accessibilityHint(navigationHint ?? (isMaintenance ? "该节点正在维护中，暂不可连接" : (node.isConfigured ? "选择并连接此节点" : "从更多操作导入配置")))
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .help(navigationHint ?? (isMaintenance ? "该节点正在维护中，暂不可连接" : (node.isConfigured ? state.timingHelp(node) : "从右侧更多操作导入配置")))
+            .help(fullHelp)
 
             Menu {
                 if node.isCloudManaged {
-                    Button(isMaintenance ? "状态：维护中（暂不可连接）" : "云端托管节点（自动同步）") {}
+                    Button(isMaintenance ? "状态：维护中（暂不可连接）" : "公司分配节点（自动同步）") {}
                         .disabled(true)
+                    if let cloudTrafficTooltip {
+                        Button(cloudTrafficTooltip) {}
+                            .disabled(true)
+                    }
                     if !isMaintenance && !selected && node.isConfigured {
                         Button("切换至此节点", action: onTap)
                             .disabled(!canTap)
@@ -439,7 +662,7 @@ struct YGNodeRow: View {
             .frame(width: 24)
             .padding(.trailing, isGrid ? 4 : 2)
             .accessibilityLabel(node.displayName + " 的选项")
-            .help(node.isCloudManaged ? (isMaintenance ? "该云端节点正在维护中" : "云端托管节点选项") : "修改名称、更换或删除配置")
+            .help(node.isCloudManaged ? (isMaintenance ? "该公司分配节点正在维护中" : "公司分配节点选项") : "修改名称、更换或删除配置")
         }
         .modifier(YGNodeRowSurface(isGrid: isGrid, selected: selected, hovering: hovering && canTap))
         .onHover { hovering = $0 }
@@ -492,7 +715,7 @@ struct YGSearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField()
         field.placeholderString = placeholder
-        field.font = NSFont(name: "PingFangSC-Regular", size: 12.5)
+        field.font = .yg(12.5)
         field.setAccessibilityLabel(placeholder)
         field.sendsSearchStringImmediately = true
         field.target = context.coordinator
@@ -589,7 +812,7 @@ struct YGAddressRow: View {
     }
 
     private var address: some View {
-        Text(value ?? "—").font(.yg(11.5))
+        Text(value ?? "—").font(.ygMono(11.5))
             .monospacedDigit()
             .textSelection(.enabled)
     }
@@ -613,12 +836,78 @@ struct YGLatencyWindow {
     var label: String { count == 0 ? "等待测速" : "最近 \(count) 次" }
 }
 
+struct VPNNodeGroup: Identifiable {
+    let id: String
+    let title: String
+    let isCompany: Bool
+    let groupName: String?
+    let nodes: [VPNNodeOption]
+}
+
 extension VPNPanelState {
+    static func groupNodes(_ items: [VPNNodeOption]) -> [VPNNodeGroup] {
+        var company: [VPNNodeOption] = []
+        var importedOrder: [String] = []
+        var importedByName: [String: [VPNNodeOption]] = [:]
+        var local: [VPNNodeOption] = []
+
+        for node in items {
+            if node.isCloudManaged {
+                company.append(node)
+            } else if let raw = node.groupName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                if importedByName[raw] == nil {
+                    importedOrder.append(raw)
+                }
+                importedByName[raw, default: []].append(node)
+            } else {
+                local.append(node)
+            }
+        }
+
+        var result: [VPNNodeGroup] = []
+        if !company.isEmpty {
+            result.append(VPNNodeGroup(
+                id: "company",
+                title: "公司分配",
+                isCompany: true,
+                groupName: nil,
+                nodes: company
+            ))
+        }
+        for name in importedOrder {
+            if let list = importedByName[name], !list.isEmpty {
+                result.append(VPNNodeGroup(
+                    id: "import:" + name,
+                    title: name,
+                    isCompany: false,
+                    groupName: name,
+                    nodes: list
+                ))
+            }
+        }
+        if !local.isEmpty {
+            result.append(VPNNodeGroup(
+                id: "local",
+                title: "本地导入",
+                isCompany: false,
+                groupName: nil,
+                nodes: local
+            ))
+        }
+        return result
+    }
+
+    func groupedNodes(matching query: String) -> [VPNNodeGroup] {
+        Self.groupNodes(matchingNodes(query))
+    }
+
     func matchingNodes(_ query: String) -> [VPNNodeOption] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return nodes }
         return nodes.filter { node in
-            if node.displayName.localizedStandardContains(term) || node.alias.localizedStandardContains(term) {
+            if node.displayName.localizedStandardContains(term)
+                || node.alias.localizedStandardContains(term)
+                || node.resolvedGroupTitle.localizedStandardContains(term) {
                 return true
             }
             if let code = node.resolvedRegionCode {
@@ -703,12 +992,13 @@ struct VPNPanel: View {
     let onQuit: () -> Void
     let onSettings: () -> Void
     var onDelete: (String) -> Void = { _ in }
-    var onQuickToggleSystemProxy: (() -> Void)? = nil
-    var onQuickToggleTun: (() -> Void)? = nil
     var onSetRouteMode: ((String) -> Void)? = nil
     var onOpenLogin: (() -> Void)? = nil
     var onImportLocal: (() -> Void)? = nil
     var onSyncAccount: (() -> Void)? = nil
+    var onSelectSubscription: ((String) -> Void)? = nil
+    var onSelectProxyInGroup: ((String, String) -> Void)? = nil
+    var onOpenPage: ((YGSettingsView.Page) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.blue.rawValue
@@ -727,13 +1017,16 @@ struct VPNPanel: View {
         state.phase != .preparing
             && !state.account.hasSession
             && !state.nodes.contains(where: \.isConfigured)
+            && !state.hasAnyNonCompanySubscription
             && !state.shouldDisconnect
     }
 
     private var showsNoOnlineNodesState: Bool {
         state.phase != .preparing
             && state.account.hasSession
+            && state.isCompanyAssignedActive
             && !state.hasAvailableOnlineNode
+            && !state.hasAnyNonCompanySubscription
             && !state.shouldDisconnect
     }
 
@@ -759,6 +1052,8 @@ struct VPNPanel: View {
                     rateModule(title: "上传", symbol: "arrow.up", rate: state.txRate)
                 }
                 routeModule
+                subscriptionBarModule
+                quickProxyListModule
                 infoModule
                 noticesSection
                 footerSection
@@ -766,7 +1061,7 @@ struct VPNPanel: View {
         }
         .font(.yg(12))
         .padding(8)
-        .frame(width: 226)
+        .frame(width: 256)
         .modifier(YGWindowSurface(radius: 16))
     }
 
@@ -931,15 +1226,17 @@ struct VPNPanel: View {
     }
 
     private var headerModule: some View {
-        HStack(spacing: 8) {
+        let titleText = state.activeDisplayTitle
+        let showMaintenance = state.isCompanyAssignedActive && state.selectedNode?.isMaintenance == true
+        return HStack(spacing: 8) {
             YGPowerButton(state: state, action: onConnect)
             VStack(alignment: .leading, spacing: 2) {
-                Text(state.selectedNode?.displayName ?? "未选择节点")
+                Text(titleText)
                     .font(.yg(13.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(state.selectedNode?.displayName ?? "尚未添加节点")
+                    .help(titleText)
                 HStack(spacing: 5) {
                     if state.showsProgress && !state.isConnected && !reduceMotion {
                         ProgressView()
@@ -953,6 +1250,7 @@ struct VPNPanel: View {
                     }
                     if state.isConnected, state.connectedSince != nil {
                         YGDuration(state: state)
+                            .font(.ygMono(11))
                             .fixedSize()
                     } else {
                         Text(state.shortStatus)
@@ -965,7 +1263,7 @@ struct VPNPanel: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: state.status)
             }
             Spacer(minLength: 4)
-            if state.selectedNode?.isMaintenance == true {
+            if showMaintenance {
                 Text("维护中")
                     .font(.yg(10.5, weight: .semibold))
                     .foregroundStyle(YGAuthPalette.amber)
@@ -976,7 +1274,7 @@ struct VPNPanel: View {
                     .fixedSize()
             } else {
                 Text(state.latestLatency)
-                    .font(.yg(12.5, weight: .semibold))
+                    .font(.ygMono(12.5, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(state.latencyColor)
                     .lineLimit(1)
@@ -997,7 +1295,7 @@ struct VPNPanel: View {
                 .foregroundStyle(.secondary)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(parts.first ?? formatted)
-                    .font(.yg(12.5, weight: .semibold))
+                    .font(.ygMono(12.5, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
                 if parts.count == 2 {
@@ -1062,6 +1360,304 @@ struct VPNPanel: View {
         .modifier(YGCard(radius: 10))
     }
 
+    @ViewBuilder
+    private var subscriptionBarModule: some View {
+        let activeSub = state.activeSubscription
+        let subs = state.subscriptions
+        HStack(spacing: 6) {
+            Image(systemName: activeSub?.source == .companyAssigned ? "building.2" : "square.stack.3d.up")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(ygTheme.accentInk)
+                .frame(width: 14)
+
+            if subs.count > 1, let onSelectSubscription {
+                Menu {
+                    ForEach(subs) { sub in
+                        Button {
+                            onSelectSubscription(sub.id)
+                        } label: {
+                            let badge = sub.source == .companyImported ? " [公司导入]" : (sub.source == .companyAssigned ? "" : " [\(sub.source == .localURL ? "远程" : "本地")]")
+                            let label = "\(sub.name)\(badge)"
+                            if sub.id == state.activeSubscriptionID {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("管理订阅…") {
+                        openWindowPage(.subscriptions)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(activeSub?.name ?? "公司分配")
+                            .font(.yg(11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let source = activeSub?.source, source != .companyAssigned {
+                            Text(source == .companyImported ? "公司导入" : (source == .localURL ? "远程" : "本地"))
+                                .font(.yg(9.5, weight: .semibold))
+                                .foregroundStyle(source == .companyImported ? YGAuthPalette.amber : ygTheme.accentInk)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    Capsule().fill(source == .companyImported ? YGAuthPalette.amberSoft : ygTheme.accent.opacity(0.12))
+                                )
+                                .fixedSize()
+                        }
+                        Spacer(minLength: 2)
+                        if state.switchingSubscriptionID != nil && !reduceMotion {
+                            ProgressView().controlSize(.mini).scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .disabled(state.switchingSubscriptionID != nil)
+                .help("切换当前订阅")
+            } else {
+                Text(activeSub?.name ?? "公司分配")
+                    .font(.yg(11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    openWindowPage(.subscriptions)
+                } label: {
+                    Text("管理")
+                        .font(.yg(10.5, weight: .medium))
+                        .foregroundStyle(ygTheme.accentInk)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 30)
+        .modifier(YGCard(radius: 10))
+    }
+
+    @ViewBuilder
+    private var quickProxyListModule: some View {
+        if state.isCompanyAssignedActive {
+            if !state.nodes.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text("节点")
+                            .font(.yg(10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("\(state.nodes.count)")
+                            .font(.yg(10, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                        Spacer(minLength: 4)
+                        Button {
+                            openWindowPage(.proxies)
+                        } label: {
+                            Text("全部 ›")
+                                .font(.yg(10.5, weight: .medium))
+                                .foregroundStyle(ygTheme.accentInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 5)
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 2) {
+                            ForEach(state.nodes) { node in
+                                YGNodeRow(
+                                    state: state,
+                                    node: node,
+                                    navigationHint: nil,
+                                    onTap: { onSelect(node.id) },
+                                    onEdit: {
+                                        model.nodeEditor = YGNodeEdit(node: node)
+                                        openWindowPage(.proxies)
+                                    },
+                                    onImport: { onImport(node.id) },
+                                    onDelete: { onDelete(node.id) },
+                                    onDisconnect: onConnect,
+                                    isGrid: false
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 4)
+                    }
+                    .frame(maxHeight: 152)
+                }
+                .modifier(YGCard(radius: 10))
+            }
+        } else if let group = state.activePrimaryGroup {
+            let members = state.proxyMembers(for: group)
+            let isSelectable = group.type.lowercased() == "select"
+            let current = state.currentSelection(for: group)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(group.name)
+                        .font(.yg(10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text("\(members.count)")
+                        .font(.yg(10, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 4)
+                    Button {
+                        openWindowPage(.proxies)
+                    } label: {
+                        Text("全部代理组 ›")
+                            .font(.yg(10.5, weight: .medium))
+                            .foregroundStyle(ygTheme.accentInk)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 5)
+
+                if members.isEmpty {
+                    Text("当前分组暂无可选节点")
+                        .font(.yg(11))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 2) {
+                            ForEach(members, id: \.self) { member in
+                                popoverProxyMemberRow(
+                                    groupName: group.name,
+                                    member: member,
+                                    selected: current == member,
+                                    selectable: isSelectable
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 4)
+                    }
+                    .frame(maxHeight: 152)
+                }
+            }
+            .modifier(YGCard(radius: 10))
+        }
+    }
+
+    private func popoverProxyMemberRow(groupName: String, member: String, selected: Bool, selectable: Bool) -> some View {
+        let isNestedGroup = state.activeSubscriptionParsed?.proxyGroupNames.contains(member) == true
+        let resolvedNested = isNestedGroup ? state.resolveNestedTarget(for: member) : nil
+        let effectiveDelay: YGProxyDelay? = {
+            if isNestedGroup {
+                return resolvedNested?.delay ?? state.delay(for: member, in: groupName)
+            }
+            return state.delay(for: member, in: groupName)
+        }()
+        let isMeasuring = state.measuringProxies.contains(member)
+            || (resolvedNested?.leafName.map { state.measuringProxies.contains($0) } == true)
+        let delayText: String = {
+            if isMeasuring { return "…" }
+            guard let effectiveDelay else { return "" }
+            switch effectiveDelay {
+            case .ms(let ms): return "\(ms) ms"
+            case .timeout: return "超时"
+            }
+        }()
+        let delayColor: Color = {
+            guard let effectiveDelay else { return .secondary }
+            switch effectiveDelay {
+            case .ms(let ms): return YGPalette.latency(Double(ms))
+            case .timeout: return YGPalette.latency(nil, timedOut: true)
+            }
+        }()
+        let upper = member.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isDirectAction = upper == "DIRECT" || upper == "PASS" || upper == "PASS-RULE" || upper == "COMPATIBLE"
+        let isRejectAction = upper == "REJECT" || upper == "REJECT-DROP"
+        let regionCode = (isDirectAction || isRejectAction || isNestedGroup)
+            ? nil
+            : YGRegion.infer(alias: member, serverLabel: "", id: "")
+
+        return Button {
+            guard selectable else { return }
+            onSelectProxyInGroup?(groupName, member)
+        } label: {
+            HStack(spacing: 6) {
+                if isDirectAction {
+                    Image(systemName: "arrow.turn.up.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 11)
+                } else if isRejectAction {
+                    Image(systemName: "hand.raised")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 11)
+                } else if isNestedGroup {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ygTheme.accentInk)
+                        .frame(width: 16, height: 11)
+                } else if let regionCode {
+                    YGRegionFlag(regionCode: regionCode, compact: true)
+                        .frame(width: 16, height: 11)
+                } else {
+                    Image(systemName: "network")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 11)
+                }
+
+                Text(member)
+                    .font(.yg(11.5, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? selectedInk : Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                if !delayText.isEmpty {
+                    Text(delayText)
+                        .font(.ygMono(10.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(delayColor)
+                        .fixedSize()
+                }
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(selectedInk)
+                }
+            }
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: 27, maxHeight: 27)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(selected ? ygTheme.accent.opacity(0.14) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!selectable)
+        .help(selectable ? member : "\(member)（自动选择组）")
+    }
+
+    private func openWindowPage(_ page: YGSettingsView.Page) {
+        if let onOpenPage {
+            onOpenPage(page)
+        } else {
+            model.settingsPage = page
+            onSettings()
+        }
+    }
+
     private var infoModule: some View {
         let proxyAddress = YGDisplay.address(state.mixedPort)
             ?? YGDisplay.address(state.socksPort)
@@ -1089,7 +1685,7 @@ struct VPNPanel: View {
                 .foregroundStyle(.secondary)
             Spacer(minLength: 4)
             Text(value ?? "—")
-                .font(.yg(11.5))
+                .font(.ygMono(11.5))
                 .monospacedDigit()
                 .foregroundStyle(value == nil ? .secondary : .primary)
                 .lineLimit(1)
@@ -1102,8 +1698,12 @@ struct VPNPanel: View {
     }
 
     @ViewBuilder private var noticesSection: some View {
-        let needsImport = state.profileError == nil && state.profileName == nil && state.canManageNodes && state.selectedNode != nil
-        if state.profileError != nil || needsImport || state.nodeNotice != nil {
+        let needsImport = state.isCompanyAssignedActive
+            && state.profileError == nil
+            && state.profileName == nil
+            && state.canManageNodes
+            && state.selectedNode != nil
+        if state.profileError != nil || needsImport || state.nodeNotice != nil || state.subscriptionError != nil {
             VStack(alignment: .leading, spacing: 4) {
                 if state.profileError != nil {
                     Label("无法读取节点配置", systemImage: "exclamationmark.triangle")
@@ -1114,6 +1714,12 @@ struct VPNPanel: View {
                         .buttonStyle(.plain)
                         .font(.yg(11.5, weight: .medium))
                         .foregroundStyle(ygTheme.accentInk)
+                }
+                if let err = state.subscriptionError {
+                    Text(err)
+                        .font(.yg(11))
+                        .foregroundStyle(YGPalette.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let notice = state.nodeNotice {
                     Text(notice)
@@ -1127,47 +1733,43 @@ struct VPNPanel: View {
     }
 
     private var footerSection: some View {
-        HStack(spacing: 4) {
-            footerAction(title: "主界面", shortcut: "⌘,") {
-                model.settingsPage = .overview
-                onSettings()
+        HStack(spacing: 2) {
+            footerSimpleAction(title: state.account.isSyncing ? "刷新中…" : "刷新") {
+                if let onSyncAccount {
+                    onSyncAccount()
+                } else {
+                    onMeasure(true)
+                }
+            }
+            .disabled(state.account.isSyncing)
+            .help(state.account.hasSession ? "从云端刷新节点、订阅与更新" : "刷新节点延迟与更新")
+
+            Spacer(minLength: 4)
+
+            footerSimpleAction(title: "打开") {
+                openWindowPage(.overview)
             }
             .keyboardShortcut(",")
+            .help("打开主窗口")
 
-            Spacer(minLength: 2)
+            Spacer(minLength: 4)
 
-            if state.account.hasSession, let onSyncAccount {
-                Button(action: onSyncAccount) {
-                    HStack(spacing: 3.5) {
-                        if state.account.isSyncing && !reduceMotion {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.68)
-                                .frame(width: 11, height: 11)
-                        } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        Text(state.account.isSyncing ? "同步" : "刷新")
-                            .font(.yg(11.5))
-                    }
-                    .foregroundStyle(state.account.isSyncing ? .secondary : .primary)
-                    .padding(.horizontal, 6)
-                    .frame(height: 24)
-                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(PopoverFooterButtonStyle())
-                .disabled(state.account.isSyncing)
-                .help("从云端刷新节点与状态")
-                .accessibilityLabel("从云端刷新节点")
-
-                Spacer(minLength: 2)
-            }
-
-            footerAction(title: "退出", shortcut: "⌘Q", action: onQuit)
+            footerSimpleAction(title: "退出", action: onQuit)
                 .keyboardShortcut("q")
         }
         .padding(.horizontal, 2)
+    }
+
+    private func footerSimpleAction(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.yg(11.5))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 6)
+                .frame(height: 24)
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(PopoverFooterButtonStyle())
     }
 
     private func footerAction(title: String, shortcut: String, action: @escaping () -> Void) -> some View {

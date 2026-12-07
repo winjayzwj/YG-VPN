@@ -835,3 +835,171 @@ func TestHelperSystemProxyOwnerWatchdogRestoresClashOnCrash(t *testing.T) {
 	}
 	t.Fatalf("proxy owner watchdog did not restore Clash 7890 after crash; got %+v", fake.state("Ethernet"))
 }
+
+func TestHelperRestoreWorkDirOwnershipAndRejectsSymlinks(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	scopedProxyDir := filepath.Join(workDir, "providers", "abc123def456", "proxy-providers")
+	scopedRuleDir := filepath.Join(workDir, "providers", "abc123def456", "rule-providers")
+	legacyProxyDir := filepath.Join(workDir, "proxy-providers")
+	legacyRuleDir := filepath.Join(workDir, "rule-providers")
+	for _, dir := range []string{scopedProxyDir, scopedRuleDir, legacyProxyDir, legacyRuleDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	scopedProxyFile := filepath.Join(scopedProxyDir, "sub_1.yaml")
+	scopedRuleFile := filepath.Join(scopedRuleDir, "rules_1.mrs")
+	legacyProxyFile := filepath.Join(legacyProxyDir, "legacy.yaml")
+	legacyRuleFile := filepath.Join(legacyRuleDir, "legacy.yaml")
+	cacheFile := filepath.Join(workDir, "cache.db")
+	configFile := filepath.Join(workDir, "config.yaml")
+	for _, f := range []string{scopedProxyFile, scopedRuleFile, legacyProxyFile, legacyRuleFile, cacheFile, configFile} {
+		if err := os.WriteFile(f, []byte("data"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+
+	symlinkFile := filepath.Join(scopedProxyDir, "evil-file-link")
+	if err := os.Symlink(outsideFile, symlinkFile); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	symlinkDir := filepath.Join(workDir, "providers", "evil-dir-link")
+	if err := os.Symlink(outsideDir, symlinkDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+
+	chowned := make(map[string][2]int)
+	restoreWorkDirArtifacts(workDir, 501, 20, func(path string, uid, gid int) error {
+		chowned[path] = [2]int{uid, gid}
+		return nil
+	})
+
+	mustOwn := []string{
+		filepath.Join(workDir, "providers"),
+		filepath.Join(workDir, "providers", "abc123def456"),
+		scopedProxyDir,
+		scopedRuleDir,
+		scopedProxyFile,
+		scopedRuleFile,
+		legacyProxyDir,
+		legacyProxyFile,
+		legacyRuleDir,
+		legacyRuleFile,
+		cacheFile,
+	}
+	for _, p := range mustOwn {
+		got, ok := chowned[p]
+		if !ok {
+			t.Fatalf("expected %s to be chowned, got map=%v", p, chowned)
+		}
+		if got != [2]int{501, 20} {
+			t.Fatalf("expected %s chowned to 501:20, got %v", p, got)
+		}
+	}
+
+	mustNotOwn := []string{
+		symlinkFile,
+		symlinkDir,
+		outsideDir,
+		outsideFile,
+		configFile,
+	}
+	for _, p := range mustNotOwn {
+		if _, ok := chowned[p]; ok {
+			t.Fatalf("path %s must NOT be chowned", p)
+		}
+	}
+}
+
+func TestHelperStopRestoresProviderOwnershipBeforeReply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fakeHome := shortTempDir(t, "ygc-")
+	appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+	workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+
+	// Pre-create a provider cache file inside workDir as if root yg-mihomo created it during the run.
+	provFile := filepath.Join(workDir, "providers", "deadbeef1234", "rule-providers", "gfw.yaml")
+	if err := os.MkdirAll(filepath.Dir(provFile), 0o700); err != nil {
+		t.Fatalf("mkdir provider dir: %v", err)
+	}
+	if err := os.WriteFile(provFile, []byte("payload: []\n"), 0o600); err != nil {
+		t.Fatalf("write provider file: %v", err)
+	}
+	realProvFile, err := filepath.EvalSymlinks(provFile)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+
+	helperSock := filepath.Join(fakeHome, "h.sock")
+
+	var mu sync.Mutex
+	chowned := make(map[string][2]int)
+
+	creds := peerCredentials{
+		PID:      os.Getpid(),
+		UID:      uint32(os.Getuid()),
+		GID:      uint32(os.Getgid()),
+		ExecPath: appExec,
+	}
+	srv := newHelperServer(ctx, helperOptions{
+		SocketPath: helperSock,
+		PeerCreds:  func(*net.UnixConn) (peerCredentials, error) { return creds, nil },
+		LookupHomeDir: func(uint32) (string, error) {
+			return fakeHome, nil
+		},
+		ValidateCaller: func(peerCredentials, string) error { return nil },
+		ProcessAlive:   func(int) bool { return true },
+		ChownPath: func(path string, uid, gid int) error {
+			mu.Lock()
+			chowned[path] = [2]int{uid, gid}
+			mu.Unlock()
+			return nil
+		},
+		WatchdogInterval: 50 * time.Millisecond,
+	})
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.serve(ctx) }()
+	waitForSocket(t, helperSock)
+
+	startResp := sendHelperRequest(t, helperSock, helperRequest{
+		Action:        "start",
+		MihomoPath:    mihomoPath,
+		WorkDir:       workDir,
+		ConfigPath:    configPath,
+		ControlSocket: controlSocket,
+		OwnerPid:      os.Getpid(),
+	})
+	if !startResp.OK || !startResp.Running {
+		t.Fatalf("start failed: %+v", startResp)
+	}
+
+	stopResp := sendHelperRequest(t, helperSock, helperRequest{Action: "stop"})
+	if !stopResp.OK || stopResp.Running {
+		t.Fatalf("stop failed: %+v", stopResp)
+	}
+
+	mu.Lock()
+	got, ok := chowned[realProvFile]
+	mu.Unlock()
+	if !ok {
+		t.Fatalf("expected %s to be chowned synchronously before stop returned; chowned=%v", realProvFile, chowned)
+	}
+	if got != [2]int{int(creds.UID), int(creds.GID)} {
+		t.Fatalf("expected chown to %d:%d, got %v", creds.UID, creds.GID, got)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("serve exited with error: %v", err)
+	}
+}

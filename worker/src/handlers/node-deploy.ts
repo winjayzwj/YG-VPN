@@ -4,6 +4,7 @@ import {
   CACHE_NS_BOOTSTRAP,
   CACHE_NS_CLIENT_SYNC,
   NODE_SELECT_COLS,
+  currentPeriodMonth,
   isUniqueViolation,
   nodeToAdminView,
   pgCacheInvalidateNamespaces,
@@ -573,7 +574,10 @@ export async function handleNodeRegisterByToken(
         },
       });
 
-      return { kind: "ok", node: nodeToAdminView(saved, 0) };
+      return {
+        kind: "ok",
+        node: nodeToAdminView(saved, 0, undefined, currentPeriodMonth(services.now())),
+      };
     });
   } catch (err) {
     if (isUniqueViolation(err)) {
