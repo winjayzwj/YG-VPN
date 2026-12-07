@@ -112,7 +112,39 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private var menuBarLatency: Double?
     private let menuPanel = YGStatusPanel()
 
+    /// Installs standard App & Edit menus so Cmd+V/C/X/A/Z work in every TextField and SecureField
+    /// even when running with `.accessory` activation policy.
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "YG VPN")
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 YG VPN", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "删除", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApplication.shared.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         UserDefaults.standard.register(defaults: ["ygAutoReconnect": true])
         NotificationCenter.default.addObserver(self, selector: #selector(probeNow), name: .init("YGProbeNow"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reconnectNow), name: .init("YGReconnect"), object: nil)
@@ -123,17 +155,14 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             model: panelModel,
             onConnect: { [weak self] in self?.toggleConnection() },
             onImport: { [weak self] in self?.importConfiguration($0) },
-            onSelect: { [weak self] in self?.selectNode($0) },
             onMeasure: { [weak self] in self?.measureNodes($0) },
             onQuit: { NSApplication.shared.terminate(nil) },
             onSettings: { [weak self] in self?.showSettings() },
-            onDelete: { [weak self] in self?.deleteConfiguration($0) },
             onSetRouteMode: { [weak self] in self?.setRouteMode($0) },
             onOpenLogin: { [weak self] in self?.openLoginWindow() },
             onImportLocal: { [weak self] in self?.importLocalConfigOrSubscription() },
             onSyncAccount: { [weak self] in self?.refreshAccountFromPopover() },
             onSelectSubscription: { [weak self] in self?.selectSubscription($0) },
-            onSelectProxyInGroup: { [weak self] group, proxy in self?.selectProxyInGroup(group: group, proxy: proxy) },
             onOpenPage: { [weak self] page in self?.openSettingsPage(page) }
         ))
         menuPanel.onVisibilityChange = { [weak self] _ in self?.syncUIVisibility() }

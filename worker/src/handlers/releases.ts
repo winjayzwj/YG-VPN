@@ -27,6 +27,7 @@ import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const RELEASE_ID_RE = /^[a-z0-9][a-z0-9_-]{3,63}$/;
+const RELEASE_ASSET_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:dmg|zip)$/;
 const MAX_RELEASE_NOTES_LEN = 4000;
 
 function normalizePlatform(raw: string | undefined): AppReleasePlatform | null {
@@ -91,6 +92,53 @@ export async function handleClientGetRelease(
     return jsonOk(c, { platform, latestRelease: release }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "查询客户端最新版本失败");
+  }
+}
+
+export async function handleClientDownloadReleaseAsset(
+  c: Context<{ Bindings: WorkerEnv }>,
+  _services: RuntimeServices
+): Promise<Response> {
+  const filename = (c.req.param("filename") ?? "").trim();
+  if (
+    !filename ||
+    filename.includes("..") ||
+    !RELEASE_ASSET_FILENAME_RE.test(filename)
+  ) {
+    return jsonError(c, 400, "bad_request", "无效的安装包文件名");
+  }
+
+  const bucket = c.env.RELEASES_BUCKET;
+  if (!bucket) {
+    return jsonError(c, 404, "not_found", "未配置安装包分发存储");
+  }
+
+  try {
+    const isHead = c.req.method.toUpperCase() === "HEAD";
+    const obj = isHead ? await bucket.head(filename) : await bucket.get(filename);
+    if (!obj || (!isHead && !obj.body)) {
+      return jsonError(c, 404, "not_found", "安装包文件不存在");
+    }
+
+    const defaultContentType = filename.toLowerCase().endsWith(".dmg")
+      ? "application/x-apple-diskimage"
+      : "application/zip";
+    const headers = new Headers();
+    headers.set("Content-Type", obj.httpMetadata?.contentType || defaultContentType);
+    headers.set("Content-Length", String(obj.size));
+    if (obj.httpEtag || obj.etag) {
+      headers.set("ETag", obj.httpEtag || obj.etag || "");
+    }
+    headers.set("Content-Disposition", `attachment; filename="${filename}"`);
+    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    headers.set("X-Content-Type-Options", "nosniff");
+
+    return new Response(isHead ? null : obj.body, {
+      status: 200,
+      headers,
+    });
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取安装包失败");
   }
 }
 

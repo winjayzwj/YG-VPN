@@ -255,26 +255,49 @@ enum YGPalette {
 extension NSFont {
     static func yg(_ size: CGFloat, weight: Font.Weight = .regular, monospaced: Bool = false) -> NSFont {
         let latin: String
-        let chinese: String
+        let nsWeight: NSFont.Weight
         switch weight {
-        case .ultraLight, .thin, .light:
+        case .ultraLight:
             latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
-            chinese = "PingFangSC-Light"
+            nsWeight = .ultraLight
+        case .thin:
+            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
+            nsWeight = .thin
+        case .light:
+            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
+            nsWeight = .light
         case .medium:
             latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Medium"
-            chinese = "PingFangSC-Medium"
-        case .semibold, .bold, .heavy, .black:
+            nsWeight = .medium
+        case .semibold:
             latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
-            chinese = "PingFangSC-Semibold"
+            nsWeight = .semibold
+        case .bold:
+            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
+            nsWeight = .bold
+        case .heavy:
+            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
+            nsWeight = .heavy
+        case .black:
+            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
+            nsWeight = .black
         default:
             latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Regular"
-            chinese = "PingFangSC-Regular"
+            nsWeight = .regular
         }
-        // Keep Simplified Chinese glyph forms even on systems with another preferred language.
-        let descriptor = NSFontDescriptor(name: latin, size: size).addingAttributes([
-            .cascadeList: [NSFontDescriptor(name: chinese, size: 0)]
+
+        let fallbackFont: NSFont = monospaced
+            ? .monospacedSystemFont(ofSize: size, weight: nsWeight)
+            : .systemFont(ofSize: size, weight: nsWeight)
+
+        guard let ubuntuBase = NSFont(name: latin, size: size) else {
+            return fallbackFont
+        }
+        // Prefer Ubuntu for Latin/digits and cascade directly to the macOS default system font for missing glyphs.
+        let descriptor = ubuntuBase.fontDescriptor.addingAttributes([
+            .cascadeList: [fallbackFont.fontDescriptor]
         ])
-        return NSFont(descriptor: descriptor, size: size) ?? .systemFont(ofSize: size)
+        return NSFont(descriptor: descriptor, size: size) ?? fallbackFont
     }
 }
 

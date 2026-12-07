@@ -2,8 +2,25 @@ export interface AssetsFetcher {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
+export interface R2ReleaseObject {
+  key: string;
+  size: number;
+  etag?: string;
+  httpEtag?: string;
+  httpMetadata?: {
+    contentType?: string;
+  };
+  body?: ReadableStream<Uint8Array> | null;
+}
+
+export interface R2ReleaseBucket {
+  head(key: string): Promise<R2ReleaseObject | null>;
+  get(key: string): Promise<R2ReleaseObject | null>;
+}
+
 export interface WorkerEnv {
   ASSETS?: AssetsFetcher;
+  RELEASES_BUCKET?: R2ReleaseBucket;
   DATABASE_URL?: string;
   YG_TOKEN_SECRET?: string;
   JWT_SECRET?: string;

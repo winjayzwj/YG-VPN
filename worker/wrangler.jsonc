@@ -22,7 +22,13 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
-  }
+  },
+  "r2_buckets": [
+    {
+      "binding": "RELEASES_BUCKET",
+      "bucket_name": "yg-vpn-releases"
+    }
+  ]
   // 敏感配置请通过 `wrangler secret put` 注入，严禁硬编码在此文件：
   // - DATABASE_URL
   // - YG_TOKEN_SECRET (或兼容别名 JWT_SECRET)

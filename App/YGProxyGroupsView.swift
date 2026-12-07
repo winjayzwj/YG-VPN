@@ -186,7 +186,10 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(groupKey) && globalQuery.isEmpty && localQuery.isEmpty
         let isMeasuring = state.nodes.contains(where: \.measuring)
         let currentName = state.selectedNode?.displayName ?? "未选择"
-        let columns = [GridItem(.adaptive(minimum: 168, maximum: 260), spacing: 8)]
+        let columns = Array(
+            repeating: GridItem(.flexible(minimum: 0), spacing: 8),
+            count: 4
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -340,7 +343,7 @@ struct YGProxyGroupsView: View {
                         YGRegionFlag(regionCode: node.resolvedRegionCode, compact: true)
                             .frame(width: 15, height: 10.5)
                         Text(node.displayName)
-                            .font(.yg(12, weight: selected ? .semibold : .medium))
+                            .font(.yg(13, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? selectedInk : Color.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -354,30 +357,30 @@ struct YGProxyGroupsView: View {
 
                     HStack(spacing: 4) {
                         Text(protoTag)
-                            .font(.yg(10))
+                            .font(.yg(11))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
                         if isMaintenance {
                             Text("维护中")
-                                .font(.yg(10, weight: .semibold))
+                                .font(.yg(11, weight: .semibold))
                                 .foregroundStyle(YGAuthPalette.amber)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 0.5)
                                 .background(Capsule().fill(YGAuthPalette.amberSoft))
                         } else if switching {
                             Text("切换中")
-                                .font(.yg(10.5))
+                                .font(.yg(11.5))
                                 .foregroundStyle(.secondary)
                         } else if node.isConfigured {
                             Text(timing.value)
-                                .font(.ygMono(10.5, weight: .semibold))
+                                .font(.ygMono(11.5, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(timing.color)
                         } else {
                             Text("未配置")
-                                .font(.yg(10.5))
+                                .font(.yg(11.5))
                                 .foregroundStyle(.tertiary)
                         }
                     }
@@ -773,7 +776,10 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(group.name) && globalTerm.isEmpty && localQuery.isEmpty
         let isSelectable = group.type.lowercased() == "select"
         let isMeasuringGroup = state.measuringProxyGroups.contains(group.name)
-        let columns = [GridItem(.adaptive(minimum: 168, maximum: 260), spacing: 8)]
+        let columns = Array(
+            repeating: GridItem(.flexible(minimum: 0), spacing: 8),
+            count: 4
+        )
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -999,7 +1005,7 @@ struct YGProxyGroupsView: View {
                 HStack(spacing: 5) {
                     proxyLeadIcon(member: member, regionCode: regionCode, isNestedGroup: isNestedGroup)
                     Text(member)
-                        .font(.yg(12, weight: isSelected ? .semibold : .medium))
+                        .font(.yg(13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? selectedInk : Color.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -1013,36 +1019,36 @@ struct YGProxyGroupsView: View {
 
                 HStack(spacing: 4) {
                     Text(subtitle)
-                        .font(.yg(10))
+                        .font(.yg(11))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
                     if isBuiltin {
                         Text("—")
-                            .font(.yg(10.5))
+                            .font(.yg(11.5))
                             .foregroundStyle(.tertiary)
                     } else if measuring {
                         Text("测速中…")
-                            .font(.yg(10))
+                            .font(.yg(11))
                             .foregroundStyle(.secondary)
                     } else if let effectiveDelay {
                         switch effectiveDelay {
                         case .ms(let ms):
                             Text("\(ms) ms")
-                                .font(.ygMono(10.5, weight: .semibold))
+                                .font(.ygMono(11.5, weight: .semibold))
                                 .monospacedDigit()
                                 .foregroundStyle(YGPalette.latency(Double(ms)))
                                 .fixedSize()
                         case .timeout:
                             Text(isNestedGroup && nestedResolution?.leafName == nil ? "→ 超时" : "超时")
-                                .font(.yg(10.5, weight: .semibold))
+                                .font(.yg(11.5, weight: .semibold))
                                 .foregroundStyle(YGPalette.latency(nil, timedOut: true))
                                 .fixedSize()
                         }
                     } else {
                         Text("—")
-                            .font(.yg(10.5))
+                            .font(.yg(11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }

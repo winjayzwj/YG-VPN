@@ -432,7 +432,7 @@ struct YGLoginSheetView: View {
                     if showServerEditor {
                         TextField(YGAuthClient.defaultServerURL, text: $serverURL)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.ygMono(11))
                             .padding(.horizontal, 8)
                             .frame(height: 26)
                             .background(

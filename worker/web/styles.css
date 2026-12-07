@@ -1822,7 +1822,7 @@ html[data-booting="1"] #screen-login {
   font-size: var(--type-label);
   font-weight: 550;
   color: var(--lg-foreground);
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -1834,7 +1834,7 @@ html[data-booting="1"] #screen-login {
 .device-cell {
   font-size: var(--type-label);
   color: var(--lg-muted);
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -1926,52 +1926,39 @@ html[data-booting="1"] #screen-login {
 
 .node-summary {
   min-width: 0;
-  padding: 5px 0;
+  padding: 5px 6px;
+  margin-left: -6px;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   font: inherit;
   font-size: var(--type-meta);
   color: var(--lg-muted);
-  text-align: start;
+  text-align: left;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: help;
+  cursor: pointer;
+  transition: background-color 0.14s var(--lg-ease), color 0.14s var(--lg-ease);
 }
 
 .node-summary strong {
   color: var(--lg-foreground);
   font-size: var(--type-body);
+  transition: color 0.14s var(--lg-ease);
 }
 
-.node-info-tip {
-  display: none;
-  position: absolute;
-  z-index: 2;
-  inset: 100% auto auto 0;
-  width: max-content;
-  max-width: min(26rem, calc(100vw - 5rem));
-  gap: 3px;
-  padding: 10px 14px;
-  border: 1px solid var(--lg-edge);
-  border-radius: 12px;
-  background: #fff;
-  box-shadow: var(--menu-shadow);
-  color: var(--lg-foreground);
-  font-size: var(--type-meta);
-  overflow-wrap: anywhere;
+.node-summary:hover {
+  background: rgb(0 136 255 / 0.06);
 }
 
-.node-cell-main:is(:hover, :focus-within):not([data-tip-dismissed]) .node-info-tip {
-  display: grid;
+.node-summary:hover strong {
+  color: var(--lg-fill);
 }
 
-.node-cell-main[data-tip-above] .node-info-tip {
-  inset-block: auto 100%;
-}
-
-.node-row:has(.node-cell-main:is(:hover, :focus-within):not([data-tip-dismissed])) {
-  z-index: 2;
+.node-summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2.5px var(--lg-ring);
 }
 
 .node-status-cell {
@@ -2078,11 +2065,13 @@ html[data-booting="1"] #screen-login {
   opacity: 0.9;
 }
 
+.ms-badge.is-probing,
 .ms-badge-btn.is-probing {
   background: var(--lg-fill-soft);
   color: var(--lg-fill);
 }
 
+.ms-badge.is-probing::before,
 .ms-badge-btn.is-probing::before {
   display: none;
 }
@@ -2275,10 +2264,10 @@ html[data-booting="1"] #screen-login {
 
 .node-users-cell {
   min-width: 0;
-  text-align: right;
+  text-align: left;
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: 2px;
 }
 
@@ -2299,6 +2288,7 @@ html[data-booting="1"] #screen-login {
   border: 0;
   border-radius: 6px;
   padding: 5px 7px;
+  margin-left: -7px;
   color: var(--lg-fill-hover);
   cursor: pointer;
 }
@@ -2348,7 +2338,7 @@ html[data-booting="1"] #screen-login {
    TAB 2.5: Clash Subscriptions Management
    ================================================================ */
 #tab-subscriptions {
-  --sub-columns: minmax(200px, 2.2fr) minmax(136px, 1.05fr) minmax(144px, 1.15fr) 108px minmax(112px, 0.85fr) auto;
+  --sub-columns: minmax(160px, 2.1fr) minmax(112px, 1.05fr) minmax(116px, 1.1fr) 98px minmax(100px, 0.85fr) 128px;
 }
 
 .sub-list-head {
@@ -2399,12 +2389,37 @@ html[data-booting="1"] #screen-login {
   min-width: 0;
 }
 
-.sub-title {
+.sub-title,
+.sub-title-btn {
   font-size: var(--type-body);
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sub-title-btn {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--lg-foreground);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 0.14s var(--lg-ease);
+}
+
+.sub-title-btn:hover {
+  color: var(--lg-fill);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sub-title-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2.5px var(--lg-ring);
 }
 
 .sub-source-badge {
@@ -2477,7 +2492,7 @@ html[data-booting="1"] #screen-login {
 .sub-actions-cell {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 4px;
 }
 
@@ -2588,7 +2603,7 @@ html[data-booting="1"] #screen-login {
   font-size: var(--type-label);
   font-weight: 550;
   color: var(--lg-foreground);
-  text-align: right;
+  text-align: left;
   white-space: nowrap;
 }
 
@@ -3328,6 +3343,169 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   color: var(--lg-subtle);
 }
 
+/* Node Detail Dialog */
+.node-detail-head-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.node-detail-head-main h1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-detail-latency-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgb(255 255 255 / 0.82);
+  border: 0.5px solid var(--lg-edge);
+  margin-bottom: 14px;
+}
+
+.node-detail-latency-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.node-detail-latency-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.node-detail-latency-kicker {
+  font-size: var(--type-meta);
+  font-weight: 600;
+  color: var(--lg-muted);
+}
+
+.node-detail-latency-meta {
+  font-size: var(--type-caption);
+  color: var(--lg-subtle);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+
+.node-detail-latency-meta.is-error {
+  color: var(--lg-destructive);
+}
+
+.node-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.node-detail-item {
+  padding: 9px 11px;
+  border-radius: 13px;
+  background: rgb(255 255 255 / 0.72);
+  border: 0.5px solid var(--lg-edge);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.node-detail-item.is-wide {
+  grid-column: 1 / -1;
+}
+
+.node-detail-item-label {
+  font-size: var(--type-caption);
+  color: var(--lg-subtle);
+  font-weight: 550;
+}
+
+.node-detail-item-val {
+  font-size: var(--type-label);
+  font-weight: 600;
+  color: var(--lg-foreground);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.node-detail-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.node-detail-config-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: var(--type-caption);
+  font-weight: 600;
+  background: rgb(0 0 0 / 0.055);
+  color: var(--lg-muted);
+}
+
+.node-detail-config-pill.is-ready {
+  background: var(--lg-on-soft);
+  color: var(--lg-on-ink);
+}
+
+.node-detail-traffic-card {
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: rgb(255 255 255 / 0.74);
+  border: 0.5px solid var(--lg-edge);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 14px;
+}
+
+.node-detail-users-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.node-detail-user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 5px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.84);
+  border: 0.5px solid var(--lg-edge);
+  font-size: var(--type-meta);
+  font-weight: 550;
+  color: var(--lg-foreground);
+  max-width: 100%;
+}
+
+.node-detail-user-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-detail-foot {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 /* Native Manual Popover Toast */
 [popover="manual"].lg-toast {
   position: fixed;
@@ -3411,13 +3589,6 @@ dialog[open]:where(:not([data-closing]))::backdrop {
     max-width: 100%;
   }
 
-  .node-users-cell {
-    flex-direction: row;
-    align-items: baseline;
-    justify-content: flex-end;
-    gap: 6px;
-  }
-
   .audit-detail {
     margin-top: 0;
   }
@@ -3452,11 +3623,30 @@ dialog[open]:where(:not([data-closing]))::backdrop {
     display: none;
   }
 
+  #tab-subscriptions {
+    --sub-columns: minmax(120px, 1.75fr) minmax(92px, 0.95fr) minmax(96px, 1fr) 92px minmax(88px, 0.8fr) 118px;
+  }
+
+  .sub-list-head,
+  .sub-row {
+    padding-left: 14px;
+    padding-right: 14px;
+    gap: 8px;
+  }
+
   .device-list-head,
   .device-row {
     padding-left: 14px;
     padding-right: 14px;
     grid-template-columns: minmax(120px, 1.1fr) minmax(98px, 0.85fr) 104px 80px 84px 60px;
+    gap: 8px;
+  }
+
+  .release-list-head,
+  .release-row {
+    padding-left: 14px;
+    padding-right: 14px;
+    grid-template-columns: minmax(150px, 1.35fr) 82px minmax(150px, 1.35fr) 110px 36px;
     gap: 8px;
   }
 }
@@ -3601,7 +3791,7 @@ dialog[open]:where(:not([data-closing]))::backdrop {
 
   .device-cell {
     grid-column: 2 / 3;
-    text-align: right;
+    text-align: left;
     font-size: var(--type-meta);
   }
 
@@ -3679,8 +3869,9 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   }
 
   .sub-row .node-users-cell {
-    grid-column: 2 / 3;
-    align-items: flex-end;
+    grid-column: 1 / -1;
+    align-items: flex-start;
+    text-align: left;
   }
 
   .device-row {
@@ -3780,8 +3971,14 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   .field-grid-2,
   .field-grid-3,
   .node-pick-list,
+  .node-detail-grid,
   .ops-grid {
     grid-template-columns: 1fr;
+  }
+
+  .node-detail-latency-card {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
 

@@ -2010,6 +2010,52 @@ export class InMemoryControlPlaneDb implements DbPool {
       return { rows, rowCount: rows.length };
     }
 
+    if (
+      s ===
+      "SELECT id, name FROM subscriptions WHERE source_type = 'url' AND source_url = $1 LIMIT 1"
+    ) {
+      const url = String(params[0]);
+      const found = this.state.subscriptions.find(
+        (sub) => sub.source_type === "url" && sub.source_url === url
+      );
+      return {
+        rows: found ? [{ id: found.id, name: found.name }] : [],
+        rowCount: found ? 1 : 0,
+      };
+    }
+
+    if (
+      s ===
+      "SELECT id, name FROM subscriptions WHERE source_type = 'url' AND source_url = $2 AND id <> $1 LIMIT 1"
+    ) {
+      const id = String(params[0]);
+      const url = String(params[1]);
+      const found = this.state.subscriptions.find(
+        (sub) =>
+          sub.source_type === "url" && sub.source_url === url && sub.id !== id
+      );
+      return {
+        rows: found ? [{ id: found.id, name: found.name }] : [],
+        rowCount: found ? 1 : 0,
+      };
+    }
+
+    if (
+      s ===
+      "SELECT id, name FROM subscriptions WHERE LOWER(name) = LOWER($1) AND content_hash = $2 LIMIT 1"
+    ) {
+      const lowerName = String(params[0]).toLowerCase();
+      const hash = String(params[1]);
+      const found = this.state.subscriptions.find(
+        (sub) =>
+          sub.name.toLowerCase() === lowerName && sub.content_hash === hash
+      );
+      return {
+        rows: found ? [{ id: found.id, name: found.name }] : [],
+        rowCount: found ? 1 : 0,
+      };
+    }
+
     if (s === "SELECT name FROM subscriptions WHERE id = $1 FOR UPDATE") {
       const id = String(params[0]);
       const rows = this.state.subscriptions

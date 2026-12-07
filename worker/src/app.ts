@@ -59,6 +59,7 @@ import {
   handleAdminListReleases,
   handleAdminPublishRelease,
   handleAdminUpdateRelease,
+  handleClientDownloadReleaseAsset,
   handleClientGetRelease,
 } from "./handlers/releases.js";
 import { jsonError, scheduleBackground } from "./http.js";
@@ -86,6 +87,10 @@ const KNOWN_API_METHODS: ReadonlyArray<{
   { pattern: /^\/api\/v1\/auth\/logout$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/client\/sync$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/client\/release$/, methods: new Set(["GET"]) },
+  {
+    pattern: /^\/api\/v1\/client\/release\/download\/[^/]+$/,
+    methods: new Set(["GET", "HEAD"]),
+  },
   { pattern: /^\/api\/v1\/client\/profile$/, methods: new Set(["PATCH"]) },
   { pattern: /^\/api\/v1\/client\/password$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/client\/traffic$/, methods: new Set(["POST"]) },
@@ -301,6 +306,11 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
   app.post("/api/v1/auth/logout", withServices(handleLogout));
   app.get("/api/v1/client/sync", withServices(handleClientSync));
   app.get("/api/v1/client/release", withServices(handleClientGetRelease));
+  app.on(
+    ["GET", "HEAD"],
+    "/api/v1/client/release/download/:filename",
+    withServices(handleClientDownloadReleaseAsset, { skipSchemaInit: true })
+  );
   app.patch("/api/v1/client/profile", withServices(handleClientUpdateProfile));
   app.post("/api/v1/client/password", withServices(handleClientChangePassword));
   app.post("/api/v1/client/traffic", withServices(handleClientReportTraffic));

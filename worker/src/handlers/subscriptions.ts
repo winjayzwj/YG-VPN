@@ -715,7 +715,7 @@ export async function handleAdminCreateSubscription(
   const admin = auth.admin;
 
   type CreateOutcome =
-    | { kind: "error"; status: 400; code: string; message: string }
+    | { kind: "error"; status: 400 | 409; code: string; message: string }
     | { kind: "ok"; subscription: AdminSubscriptionView };
 
   let outcome: CreateOutcome;
@@ -729,6 +729,36 @@ export async function handleAdminCreateSubscription(
             status: 400,
             code: "bad_request",
             message: missingErr,
+          };
+        }
+      }
+
+      if (sourceType === "url" && sourceUrl) {
+        const dupRes = await tx.query<{ id: string; name: string }>(
+          `SELECT id, name FROM subscriptions WHERE source_type = 'url' AND source_url = $1 LIMIT 1`,
+          [sourceUrl]
+        );
+        const dup = dupRes.rows[0];
+        if (dup) {
+          return {
+            kind: "error",
+            status: 409,
+            code: "conflict",
+            message: `该远程订阅地址已存在（${dup.name}），请直接编辑或刷新原订阅`,
+          };
+        }
+      } else if (sourceType !== "url") {
+        const dupRes = await tx.query<{ id: string; name: string }>(
+          `SELECT id, name FROM subscriptions WHERE LOWER(name) = LOWER($1) AND content_hash = $2 LIMIT 1`,
+          [name, contentHash]
+        );
+        const dup = dupRes.rows[0];
+        if (dup) {
+          return {
+            kind: "error",
+            status: 409,
+            code: "conflict",
+            message: `已存在同名且内容相同的订阅（${dup.name}），请直接编辑原订阅`,
           };
         }
       }
@@ -1080,10 +1110,27 @@ export async function handleAdminUpdateSubscription(
             message: urlCheck.error,
           };
         }
-        if (targetUrl !== (latest.source_url ?? "")) {
+        const urlChanged = targetUrl !== (latest.source_url ?? "");
+        if (urlChanged) {
           changedFields.push("sourceUrl");
         }
         finalSourceUrl = targetUrl;
+
+        if (urlChanged || latest.source_type !== "url") {
+          const dupRes = await tx.query<{ id: string; name: string }>(
+            `SELECT id, name FROM subscriptions WHERE source_type = 'url' AND source_url = $2 AND id <> $1 LIMIT 1`,
+            [subId, finalSourceUrl]
+          );
+          const dup = dupRes.rows[0];
+          if (dup) {
+            return {
+              kind: "error",
+              status: 409,
+              code: "conflict",
+              message: `该远程订阅地址已被其他订阅使用（${dup.name}）`,
+            };
+          }
+        }
 
         if (manualYamlUpdate) {
           yamlUpdate = manualYamlUpdate;

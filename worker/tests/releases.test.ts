@@ -241,4 +241,92 @@ describe("Client App Release Push API", () => {
     });
     expect(delRes.status).toBe(200);
   });
+
+  it("streams release DMG assets from R2 via GET/HEAD and rejects invalid filenames", async () => {
+    const payload = new TextEncoder().encode("fake-dmg-binary-content");
+    const env: WorkerEnv = {
+      YG_TOKEN_SECRET: "yg-test-token-secret-at-least-32-chars!!",
+      RELEASES_BUCKET: {
+        async head(key: string) {
+          if (key !== "YG-VPN-1.0.3-macOS-arm64.dmg") return null;
+          return {
+            key,
+            size: payload.byteLength,
+            httpEtag: '"etag-103"',
+            httpMetadata: { contentType: "application/x-apple-diskimage" },
+          };
+        },
+        async get(key: string) {
+          if (key !== "YG-VPN-1.0.3-macOS-arm64.dmg") return null;
+          return {
+            key,
+            size: payload.byteLength,
+            httpEtag: '"etag-103"',
+            httpMetadata: { contentType: "application/x-apple-diskimage" },
+            body: new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(payload);
+                controller.close();
+              },
+            }),
+          };
+        },
+      },
+    };
+    const db = new InMemoryControlPlaneDb();
+    const app = createApp({
+      createDb: () => db,
+      closeDbPerRequest: false,
+      enableRequestLogs: false,
+    });
+
+    const headRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/YG-VPN-1.0.3-macOS-arm64.dmg`,
+        { method: "HEAD" }
+      ),
+      env
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-type")).toBe("application/x-apple-diskimage");
+    expect(headRes.headers.get("content-length")).toBe(String(payload.byteLength));
+    expect(headRes.headers.get("etag")).toBe('"etag-103"');
+
+    const getRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/YG-VPN-1.0.3-macOS-arm64.dmg`,
+        { method: "GET" }
+      ),
+      env
+    );
+    expect(getRes.status).toBe(200);
+    expect(await getRes.text()).toBe("fake-dmg-binary-content");
+
+    const missingRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/YG-VPN-9.9.9-macOS-arm64.dmg`,
+        { method: "GET" }
+      ),
+      env
+    );
+    expect(missingRes.status).toBe(404);
+
+    const badNameRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/secret.txt`,
+        { method: "GET" }
+      ),
+      env
+    );
+    expect(badNameRes.status).toBe(400);
+
+    const badMethodRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/YG-VPN-1.0.3-macOS-arm64.dmg`,
+        { method: "POST" }
+      ),
+      env
+    );
+    expect(badMethodRes.status).toBe(405);
+  });
 });

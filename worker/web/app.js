@@ -37,7 +37,7 @@
   const TAB_TITLES = {
     accounts: "用户管理",
     nodes: "公司节点",
-    subscriptions: "订阅",
+    subscriptions: "订阅管理",
     devices: "登录设备",
     admins: "管理员",
     releases: "版本推送",
@@ -634,6 +634,7 @@
     lastSyncedAt: null,
     busyKeys: new Set(),
     nodeProbeMeta: new Map(),
+    nodeDetailAutoProbedIds: new Set(),
     pendingConfirm: null
   };
 
@@ -775,7 +776,9 @@
 
   function clearSessionAndReturnToLogin(reason) {
     state.currentUser = null;
+    state.nodeDetailAutoProbedIds.clear();
     if (nodeMembersDialog.open) nodeMembersDialog.close();
+    if (nodeDetailDialog?.open) nodeDetailDialog.close();
     purgeLegacyBrowserTokens();
     delete document.documentElement.dataset.booting;
     showScreen("login");
@@ -1918,7 +1921,7 @@
           <div class="sub-row ${isDisabled ? "disabled-row" : ""}" role="row">
             <div class="sub-cell-main" role="cell">
               <div class="sub-title-row">
-                <span class="sub-title">${escapeHtml(sub.name)}</span>
+                <button type="button" class="sub-title-btn" data-edit-sub="${escapeHtml(sub.id)}" title="点击编辑或重命名「${escapeHtml(sub.name)}」">${escapeHtml(sub.name)}</button>
                 <span class="sub-source-badge ${escapeHtml(sub.sourceType || "upload")}">${escapeHtml(srcLabel)}</span>
                 ${sub.isDefault ? '<span class="sub-default-badge">新用户默认</span>' : ""}
               </div>
@@ -1945,7 +1948,7 @@
             </div>
 
             <div class="node-users-cell" role="cell" title="${escapeHtml(userNames || "暂未分配用户")}">
-              <div style="display:flex;align-items:center;gap:6px;justify-content:flex-end;">
+              <div style="display:flex;align-items:center;gap:6px;justify-content:flex-start;">
                 <span class="node-users-count mono ${assignedUsers.length === 0 ? "is-zero" : ""}">${assignedUsers.length} 人</span>
                 <div class="lg-menu-anchor">
                   <button type="button" class="assign-trigger sub-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
@@ -2234,29 +2237,33 @@
     const node = state.nodes.find((n) => n.id === nodeId);
     if (!node) return;
     const container = document.getElementById("nodes-list");
-    if (!container) return;
-    const rowEl = Array.from(container.querySelectorAll(".node-row")).find(
-      (el) => el.dataset.nodeId === nodeId
-    );
-    if (!rowEl) return;
+    const rowEl = container
+      ? Array.from(container.querySelectorAll(".node-row")).find((el) => el.dataset.nodeId === nodeId)
+      : null;
 
-    const cell = rowEl.querySelector(".node-latency-cell");
-    if (cell) {
-      cell.innerHTML = renderNodeLatencyButtonHTML(node);
-      const btn = cell.querySelector("[data-probe-node]");
-      if (btn) {
-        btn.addEventListener("click", () => probeSingleNode(node.id));
+    if (rowEl) {
+      const cell = rowEl.querySelector(".node-latency-cell");
+      if (cell) {
+        cell.innerHTML = renderNodeLatencyButtonHTML(node);
+        const btn = cell.querySelector("[data-probe-node]");
+        if (btn) {
+          btn.addEventListener("click", () => probeSingleNode(node.id));
+        }
+      }
+
+      const menuProbeBtn = rowEl.querySelector("[data-menu-probe-node]");
+      if (menuProbeBtn) {
+        const probing = state.busyKeys.has(`node-probe:${node.id}`);
+        menuProbeBtn.disabled = probing;
+        const labelEl = menuProbeBtn.querySelector(".lg-menu-item-left");
+        if (labelEl) {
+          labelEl.textContent = probing ? "测速中…" : "测试延迟";
+        }
       }
     }
 
-    const menuProbeBtn = rowEl.querySelector("[data-menu-probe-node]");
-    if (menuProbeBtn) {
-      const probing = state.busyKeys.has(`node-probe:${node.id}`);
-      menuProbeBtn.disabled = probing;
-      const labelEl = menuProbeBtn.querySelector(".lg-menu-item-left");
-      if (labelEl) {
-        labelEl.textContent = probing ? "测速中…" : "测试延迟";
-      }
+    if (nodeDetailDialog?.open && nodeDetailDialog.dataset.nodeId === nodeId) {
+      renderNodeDetailLatency(node);
     }
   }
 
@@ -2349,30 +2356,269 @@
     }
   });
 
-  // Reset Escape dismissal when the user returns to a node.
-  const nodeList = document.getElementById("nodes-list");
-  for (const type of ["pointerover", "focusin"]) {
-    nodeList.addEventListener(type, (event) => {
-      const cell = event.target.closest(".node-cell-main");
-      if (!cell || cell.contains(event.relatedTarget)) return;
-      delete cell.dataset.tipDismissed;
-      const box = cell.getBoundingClientRect();
-      const below = document.documentElement.clientHeight - box.bottom;
-      const tip = cell.querySelector(".node-info-tip");
-      cell.toggleAttribute("data-tip-above", tip.offsetHeight > below && box.top > below);
-    });
+  // ================================================================
+  // Dialog 2.5: Node Detail Modal & Auto First-Open Latency Probe
+  // ================================================================
+  const nodeDetailDialog = document.getElementById("node-detail-dialog");
+  const nodeDetailFlagEl = document.getElementById("node-detail-flag");
+  const nodeDetailTitleEl = document.getElementById("node-detail-title");
+  const nodeDetailStatusEl = document.getElementById("node-detail-status");
+  const nodeDetailLatencyBadgeEl = document.getElementById("node-detail-latency-badge");
+  const nodeDetailLatencyMetaEl = document.getElementById("node-detail-latency-meta");
+  const nodeDetailProbeBtn = document.getElementById("node-detail-probe-btn");
+  const nodeDetailInfoGridEl = document.getElementById("node-detail-info-grid");
+  const nodeDetailTrafficMonthEl = document.getElementById("node-detail-traffic-month");
+  const nodeDetailTrafficCardEl = document.getElementById("node-detail-traffic-card");
+  const nodeDetailUsersCountEl = document.getElementById("node-detail-users-count");
+  const nodeDetailUsersListEl = document.getElementById("node-detail-users-list");
+  const nodeDetailEditBtn = document.getElementById("node-detail-edit-btn");
+  const nodeDetailDeployBtn = document.getElementById("node-detail-deploy-btn");
+
+  function formatNodeEndpoint(node) {
+    const host = node.endpointHost || "";
+    if (host && node.endpointPort) {
+      return `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${node.endpointPort}`;
+    }
+    return host || node.exitIP || "未配置地址";
   }
-  nodeList.addEventListener("click", (event) => {
-    const summary = event.target.closest(".node-summary");
-    if (summary) {
-      delete summary.parentElement.dataset.tipDismissed;
-      summary.focus();
+
+  function getNodeProtocols(node) {
+    if (Array.isArray(node.protocols) && node.protocols.length) {
+      return [...node.protocols];
+    }
+    return [node.hasWireGuard ? "WG" : null, node.hasExtraProxies ? "Proxy" : null].filter(Boolean);
+  }
+
+  function renderNodeDetailLatency(node) {
+    if (!node || !nodeDetailDialog) return;
+    const probing = state.busyKeys.has(`node-probe:${node.id}`);
+
+    if (probing) {
+      if (nodeDetailLatencyBadgeEl) {
+        nodeDetailLatencyBadgeEl.className = "ms-badge is-probing mono";
+        nodeDetailLatencyBadgeEl.innerHTML = '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>测速中…</span>';
+      }
+      if (nodeDetailLatencyMetaEl) {
+        nodeDetailLatencyMetaEl.classList.remove("is-error");
+        nodeDetailLatencyMetaEl.textContent = "正在从控制面探测节点连通延迟…";
+      }
+      if (nodeDetailProbeBtn) {
+        nodeDetailProbeBtn.disabled = true;
+        nodeDetailProbeBtn.dataset.loading = "true";
+        nodeDetailProbeBtn.innerHTML = '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>测速中…</span>';
+      }
+      return;
+    }
+
+    const badge = getLatencyBadge(node, { preferLatency: true });
+    if (nodeDetailLatencyBadgeEl) {
+      nodeDetailLatencyBadgeEl.className = `ms-badge ${badge.cls} mono`;
+      nodeDetailLatencyBadgeEl.textContent = badge.text;
+    }
+
+    const meta = state.nodeProbeMeta.get(node.id);
+    if (nodeDetailLatencyMetaEl) {
+      if (meta) {
+        const parts = [];
+        if (meta.target) parts.push(`目标 ${meta.target}`);
+        const protoLabel = [
+          meta.protocol || "",
+          meta.method && !String(meta.protocol || "").toLowerCase().includes(String(meta.method).toLowerCase())
+            ? String(meta.method).toUpperCase()
+            : ""
+        ].filter(Boolean).join(" / ");
+        if (protoLabel) parts.push(`方式 ${protoLabel}`);
+        if (meta.probedAt) parts.push(`时间 ${formatLocalDateTime(meta.probedAt)}`);
+
+        if (!meta.ok && meta.error) {
+          nodeDetailLatencyMetaEl.classList.add("is-error");
+          nodeDetailLatencyMetaEl.textContent = [meta.error, ...parts].join(" · ");
+        } else {
+          nodeDetailLatencyMetaEl.classList.remove("is-error");
+          nodeDetailLatencyMetaEl.textContent = parts.join(" · ") || "已完成最近一次测速";
+        }
+      } else {
+        nodeDetailLatencyMetaEl.classList.remove("is-error");
+        if (node.latencyMs == null) {
+          nodeDetailLatencyMetaEl.textContent = "尚未测试延迟，点击右侧按钮立即发起控制面探测";
+        } else if (node.latencyMs < 0) {
+          nodeDetailLatencyMetaEl.textContent = "上次测速超时，可点击右侧按钮重新测试";
+        } else {
+          nodeDetailLatencyMetaEl.textContent = `当前为已保存参考延迟 ${Math.round(Number(node.latencyMs))} ms，可点击右侧按钮实时重测`;
+        }
+      }
+    }
+
+    if (nodeDetailProbeBtn) {
+      nodeDetailProbeBtn.disabled = false;
+      delete nodeDetailProbeBtn.dataset.loading;
+      nodeDetailProbeBtn.innerHTML = "<span>测试延迟</span>";
+    }
+  }
+
+  function renderNodeDetailDialog(nodeId) {
+    if (!nodeDetailDialog) return;
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) {
+      if (nodeDetailDialog.open) closeDialogSmooth(nodeDetailDialog);
+      return;
+    }
+
+    if (nodeDetailFlagEl) nodeDetailFlagEl.innerHTML = flagIcon(node.regionCode);
+    if (nodeDetailTitleEl) nodeDetailTitleEl.textContent = node.name || node.id;
+    if (nodeDetailStatusEl) {
+      const statusCls = node.status === "online" ? "green" : node.status === "maintenance" ? "orange" : "red";
+      nodeDetailStatusEl.className = `ms-badge ${statusCls}`;
+      nodeDetailStatusEl.textContent = NODE_STATUS_LABELS[node.status] || node.status || "未知";
+    }
+
+    renderNodeDetailLatency(node);
+
+    const endpointLabel = formatNodeEndpoint(node);
+    const protos = getNodeProtocols(node);
+    if (node.relay) protos.push("SSH Relay");
+    const relayText = node.relay && node.relay.host
+      ? `${node.relay.user ? `${node.relay.user}@` : ""}${node.relay.host}:${node.relay.port || 22}`
+      : "";
+    const hasWg = Boolean(node.hasWireGuard);
+    const hasExtra = Boolean(node.hasExtraProxies);
+
+    if (nodeDetailInfoGridEl) {
+      nodeDetailInfoGridEl.innerHTML = `
+        <div class="node-detail-item">
+          <span class="node-detail-item-label">节点 ID</span>
+          <span class="node-detail-item-val mono">${escapeHtml(node.id)}</span>
+        </div>
+        <div class="node-detail-item">
+          <span class="node-detail-item-label">服务器标签 / 地区</span>
+          <span class="node-detail-item-val">${escapeHtml(node.serverLabel || "—")} · ${escapeHtml(node.regionCode || "—")}</span>
+        </div>
+        <div class="node-detail-item">
+          <span class="node-detail-item-label">连接地址</span>
+          <span class="node-detail-item-val mono">${escapeHtml(endpointLabel)}</span>
+        </div>
+        <div class="node-detail-item">
+          <span class="node-detail-item-label">出口 IP</span>
+          <span class="node-detail-item-val mono">${escapeHtml(node.exitIP || "—")}</span>
+        </div>
+        <div class="node-detail-item is-wide">
+          <span class="node-detail-item-label">支持协议${relayText ? `（中继 ${escapeHtml(relayText)}）` : ""}</span>
+          <div class="node-detail-chips">
+            ${protos.length
+              ? protos.map((p) => `<span class="proto-chip mono">${escapeHtml(p)}</span>`).join("")
+              : '<span class="node-detail-item-val">—</span>'}
+          </div>
+        </div>
+        <div class="node-detail-item is-wide">
+          <span class="node-detail-item-label">配置完整度</span>
+          <div class="node-detail-chips">
+            <span class="node-detail-config-pill ${hasWg ? "is-ready" : ""}">WireGuard · ${hasWg ? "已配置" : "未配置"}</span>
+            <span class="node-detail-config-pill ${hasExtra ? "is-ready" : ""}">附加代理 YAML · ${hasExtra ? "已配置" : "未配置"}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const traffic = getNodeTrafficSummary(node);
+    const barWidth = traffic.totalBytes > 0 ? Math.max(2, Math.min(100, traffic.usagePercent)) : 0;
+    const warningBadgeHTML = traffic.warningLevel === "exceeded"
+      ? '<span class="quota-badge exceeded">超额</span>'
+      : traffic.warningLevel === "warning"
+        ? '<span class="quota-badge warning">预警</span>'
+        : '<span class="ms-badge green" style="font-size:var(--type-micro);padding:0 7px;">正常</span>';
+
+    if (nodeDetailTrafficMonthEl) {
+      nodeDetailTrafficMonthEl.textContent = traffic.periodMonth;
+    }
+    if (nodeDetailTrafficCardEl) {
+      nodeDetailTrafficCardEl.innerHTML = `
+        <div class="node-quota-head">
+          <span class="node-quota-figures mono">
+            <strong>${escapeHtml(formatBytes(traffic.totalBytes))}</strong>
+            <span class="node-quota-sep">/</span>
+            <span>${escapeHtml(formatBytes(traffic.monthlyQuotaBytes))}</span>
+          </span>
+          <span class="node-quota-right">
+            ${warningBadgeHTML}
+            <span class="node-quota-pct mono">${escapeHtml(formatUsagePercent(traffic.usagePercent))}</span>
+          </span>
+        </div>
+        <div class="node-quota-track" role="progressbar" aria-label="${escapeHtml(node.name)} 本月流量配额" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, Math.round(traffic.usagePercent))}">
+          <span class="node-quota-fill ${traffic.warningLevel}" style="width:${barWidth}%;"></span>
+        </div>
+        <div class="detail-node-traffic-sub mono">下行 ↓ ${escapeHtml(formatBytes(traffic.rxBytes))} · 上行 ↑ ${escapeHtml(formatBytes(traffic.txBytes))}</div>
+      `;
+    }
+
+    const users = state.accounts.filter((a) => (a.nodeIds || []).includes(node.id));
+    if (nodeDetailUsersCountEl) {
+      nodeDetailUsersCountEl.textContent = `${users.length} 人`;
+    }
+    if (nodeDetailUsersListEl) {
+      nodeDetailUsersListEl.innerHTML = users.length
+        ? users.map((acc) => `
+            <span class="node-detail-user-chip">
+              ${renderUserAvatar(acc.avatarId, acc.username, { size: "sm" })}
+              <span class="node-detail-user-name">${escapeHtml(acc.username)}</span>
+              ${acc.status === "disabled" ? '<span class="role-chip disabled">已停用</span>' : ""}
+            </span>
+          `).join("")
+        : '<div style="font-size:var(--type-meta);color:var(--lg-subtle);padding:4px 0;">暂未分配给任何用户（0 人）</div>';
+    }
+  }
+
+  function openNodeDetailDialog(nodeId) {
+    if (!nodeDetailDialog) return;
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    if (nodeDetailDialog.hasAttribute("data-closing")) {
+      nodeDetailDialog.removeAttribute("data-closing");
+      if (nodeDetailDialog.open) nodeDetailDialog.close();
+    }
+    nodeDetailDialog.dataset.nodeId = node.id;
+    renderNodeDetailDialog(node.id);
+    if (!nodeDetailDialog.open) nodeDetailDialog.showModal();
+
+    if (!state.nodeDetailAutoProbedIds.has(node.id)) {
+      state.nodeDetailAutoProbedIds.add(node.id);
+      probeSingleNode(node.id, { silent: true });
+    }
+  }
+
+  nodeDetailProbeBtn?.addEventListener("click", () => {
+    const nodeId = nodeDetailDialog?.dataset.nodeId;
+    if (nodeId) probeSingleNode(nodeId);
+  });
+
+  nodeDetailEditBtn?.addEventListener("click", async () => {
+    const nodeId = nodeDetailDialog?.dataset.nodeId;
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    await closeDialogSmooth(nodeDetailDialog);
+    openNodeDialog(node);
+  });
+
+  nodeDetailDeployBtn?.addEventListener("click", async () => {
+    const nodeId = nodeDetailDialog?.dataset.nodeId;
+    const node = state.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    await closeDialogSmooth(nodeDetailDialog);
+    openDeployDialog(node);
+  });
+
+  nodeDetailDialog?.addEventListener("close", () => {
+    const id = nodeDetailDialog.dataset.nodeId;
+    delete nodeDetailDialog.dataset.nodeId;
+    if (id && state.currentUser && state.activeTab === "nodes" && !document.querySelector("dialog[open]")) {
+      document.querySelector(`.node-summary[data-node-detail="${CSS.escape(id)}"]`)?.focus();
     }
   });
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    for (const cell of nodeList.querySelectorAll(".node-cell-main:is(:hover, :focus-within)")) {
-      cell.dataset.tipDismissed = "";
+
+  const nodeList = document.getElementById("nodes-list");
+  nodeList.addEventListener("click", (event) => {
+    const summary = event.target.closest(".node-summary[data-node-detail]");
+    if (summary) {
+      openNodeDetailDialog(summary.dataset.nodeDetail);
     }
   });
 
@@ -2420,13 +2666,8 @@
             : label;
           return `<button type="button" data-node-status="${st}" data-node-id="${escapeHtml(n.id)}" aria-pressed="${n.status === st}"${loading ? ' data-loading="true"' : ""}${switchBusy ? " disabled" : ""}>${content}</button>`;
         };
-        const protos = Array.isArray(n.protocols) && n.protocols.length
-          ? n.protocols
-          : [n.hasWireGuard ? "WG" : null, n.hasExtraProxies ? "Proxy" : null].filter(Boolean);
-        const host = n.endpointHost || "";
-        const endpointLabel = host && n.endpointPort
-          ? `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${n.endpointPort}`
-          : host || n.exitIP || "未配置地址";
+        const protos = getNodeProtocols(n);
+        const endpointLabel = formatNodeEndpoint(n);
         const trafficSummary = getNodeTrafficSummary(n);
         const barWidth = trafficSummary.totalBytes > 0
           ? Math.max(2, Math.min(100, trafficSummary.usagePercent))
@@ -2442,22 +2683,13 @@
           <div class="node-row ${n.status === "offline" ? "is-offline" : ""}" data-node-id="${escapeHtml(n.id)}" role="row">
             <div class="node-cell-main" role="cell">
               ${flagIcon(n.regionCode)}
-              <button type="button" class="node-summary" aria-label="查看 ${escapeHtml(n.name)} 的完整节点信息" aria-describedby="node-tip-${escapeHtml(n.id)}">
+              <button type="button" class="node-summary" data-node-detail="${escapeHtml(n.id)}" aria-haspopup="dialog" aria-controls="node-detail-dialog" aria-label="查看 ${escapeHtml(n.name)} 详情与测速" title="点击查看节点详情并测试延迟">
                 <strong>${escapeHtml(n.name)}</strong>
                 ${n.serverLabel ? `<span>· ${escapeHtml(n.serverLabel)}</span>` : ""}
                 <span class="mono">${escapeHtml(n.exitIP || endpointLabel)} · ${escapeHtml(n.id)}</span>
                 ${protos.map((p) => `<span class="proto-chip mono">${escapeHtml(p)}</span>`).join(" ")}
                 ${n.relay ? '<span class="proto-chip mono">SSH Relay</span>' : ""}
               </button>
-              <div class="node-info-tip" id="node-tip-${escapeHtml(n.id)}" role="tooltip">
-                <strong>${escapeHtml(n.name)}</strong>
-                <span>服务器　${escapeHtml(n.serverLabel || "—")}</span>
-                <span>地区　${escapeHtml(n.regionCode || "—")}</span>
-                <span>节点 ID　${escapeHtml(n.id)}</span>
-                <span>连接地址　${escapeHtml(endpointLabel)}</span>
-                <span>出口 IP　${escapeHtml(n.exitIP || "—")}</span>
-                <span>协议　${escapeHtml([...protos, ...(n.relay ? ["SSH Relay"] : [])].join("、") || "—")}</span>
-              </div>
             </div>
 
             <div class="node-status-cell" role="cell">
@@ -2850,7 +3082,7 @@
           <div><span class="device-ip-pill mono">${escapeHtml(d.tunnelIP || "待分配")}/32</span></div>
           <div class="device-traffic mono ${devTraffic.totalBytes === 0 ? "is-zero" : ""}" title="${escapeHtml(trafficTitle)}">${escapeHtml(formatBytes(devTraffic.totalBytes))}</div>
           <div class="device-seen" title="${escapeHtml(formatLocalDateTime(d.lastSeenAt))}">${escapeHtml(formatRelativeTime(d.lastSeenAt))}</div>
-          <div style="display:flex;justify-content:flex-end;">
+          <div style="display:flex;justify-content:flex-start;">
             <button type="button" class="lg-button" data-size="sm" data-destructive="true" data-revoke-device="${escapeHtml(d.accountId)}|${escapeHtml(d.id)}">撤销</button>
           </div>
         </div>
@@ -3233,6 +3465,9 @@
 
   function renderAll() {
     if (nodeMembersDialog.open) renderNodeMembers();
+    if (nodeDetailDialog?.open && nodeDetailDialog.dataset.nodeId) {
+      renderNodeDetailDialog(nodeDetailDialog.dataset.nodeId);
+    }
     renderSidebarMeta();
     renderFilterMenu();
     renderAccounts();
@@ -4579,6 +4814,8 @@
   let subDialogInitialRawYaml = "";
   let subDialogRawYamlLoaded = false;
   let subDialogRawYamlDirty = false;
+  let subFormSubmitting = false;
+  let activeEditingSubId = "";
 
   function stripInlineYamlComment(raw) {
     let inSingle = false;
@@ -4773,7 +5010,7 @@
 
   document.querySelectorAll("[data-sub-source]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const isEdit = Boolean(subEditingIdInput?.value.trim());
+      const isEdit = Boolean(activeEditingSubId || subEditingIdInput?.value.trim());
       applySubSourceMode(btn.dataset.subSource, isEdit);
     });
   });
@@ -4823,8 +5060,20 @@
     subUserPicks?.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
   });
 
+  subDialog?.addEventListener("close", () => {
+    activeEditingSubId = "";
+    if (subEditingIdInput) subEditingIdInput.value = "";
+    subDialogInitialRawYaml = "";
+    subDialogRawYamlLoaded = false;
+    subDialogRawYamlDirty = false;
+  });
+
   async function openSubscriptionDialog(existingSub) {
-    if (!subDialog || !subForm) return;
+    if (!subDialog || !subForm || subFormSubmitting) return;
+    if (subDialog.hasAttribute("data-closing")) {
+      subDialog.removeAttribute("data-closing");
+      if (subDialog.open) subDialog.close();
+    }
     const isEdit = Boolean(existingSub);
     subForm.reset();
     subFormError.textContent = "";
@@ -4833,7 +5082,8 @@
       ? `编辑订阅 · ${existingSub.name}`
       : "新增订阅";
     document.getElementById("subscription-submit-btn").textContent = isEdit ? "保存" : "导入并保存";
-    subEditingIdInput.value = isEdit ? existingSub.id : "";
+    activeEditingSubId = isEdit ? String(existingSub.id) : "";
+    subEditingIdInput.value = activeEditingSubId;
     subNameInput.value = isEdit ? existingSub.name : "";
     subStatusField.hidden = !isEdit;
     subStatusSelect.value = isEdit ? (existingSub.status || "active") : "active";
@@ -4867,7 +5117,7 @@
       subRawYamlInput.placeholder = "正在加载已保存的 Clash YAML…";
       try {
         const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(existingSub.id)}`);
-        if (subEditingIdInput.value === existingSub.id && res?.subscription) {
+        if ((activeEditingSubId || subEditingIdInput.value) === String(existingSub.id) && res?.subscription) {
           const loadedYaml = res.subscription.rawYaml || "";
           subDialogInitialRawYaml = loadedYaml;
           subDialogRawYamlLoaded = true;
@@ -4892,65 +5142,68 @@
 
   subForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    subFormError.textContent = "";
-    const fd = new FormData(subForm);
-    const editingId = String(fd.get("editingSubId") || "").trim();
-    const name = String(fd.get("name") || "").trim();
-    const sourceType = String(fd.get("sourceType") || "upload").trim();
-    const sourceUrl = String(fd.get("sourceUrl") || "").trim();
-    const rawYaml = String(fd.get("rawYaml") || "");
-    const status = String(fd.get("status") || "active").trim();
-    const isDefault = subIsDefaultInput.checked;
-    const assignedUserIds = fd.getAll("assignedUserIds").map(String);
-
-    if (!name) {
-      subFormError.textContent = "请填写订阅名称。";
-      return;
-    }
-    if (sourceType === "url") {
-      if (!/^https?:\/\/\S+$/i.test(sourceUrl)) {
-        subFormError.textContent = "请填写有效的 http:// 或 https:// 远程订阅地址。";
-        return;
-      }
-    } else if (!editingId && !rawYaml.trim()) {
-      subFormError.textContent = "请上传或粘贴 Clash YAML 订阅内容。";
-      return;
-    }
-
-    const rawYamlModified = editingId
-      ? Boolean(
-          rawYaml.trim() &&
-          subDialogRawYamlDirty &&
-          (!subDialogRawYamlLoaded || rawYaml !== subDialogInitialRawYaml)
-        )
-      : sourceType !== "url" && Boolean(rawYaml.trim());
-
-    if (rawYamlModified) {
-      const bytes = new TextEncoder().encode(rawYaml).byteLength;
-      if (bytes > MAX_SUBSCRIPTION_YAML_BYTES) {
-        subFormError.textContent = "Clash YAML 内容超过 4 MB 上限。";
-        return;
-      }
-    }
-
-    const existingTarget = editingId ? state.subscriptions.find((s) => s.id === editingId) : null;
-    const willFetchRemote = sourceType === "url" && (
-      !editingId ||
-      (!rawYamlModified && (
-        !existingTarget ||
-        existingTarget.sourceType !== "url" ||
-        (existingTarget.sourceUrl || "") !== sourceUrl
-      ))
-    );
-
+    if (subFormSubmitting) return;
+    subFormSubmitting = true;
     const submitBtn = document.getElementById("subscription-submit-btn");
-    setButtonLoading(
-      submitBtn,
-      true,
-      willFetchRemote ? "拉取保存中…" : editingId ? "保存中…" : "导入中…"
-    );
 
     try {
+      subFormError.textContent = "";
+      const fd = new FormData(subForm);
+      const editingId = activeEditingSubId || String(fd.get("editingSubId") || "").trim();
+      const name = String(fd.get("name") || "").trim();
+      const sourceType = String(fd.get("sourceType") || "upload").trim();
+      const sourceUrl = String(fd.get("sourceUrl") || "").trim();
+      const rawYaml = String(fd.get("rawYaml") || "");
+      const status = String(fd.get("status") || "active").trim();
+      const isDefault = subIsDefaultInput.checked;
+      const assignedUserIds = fd.getAll("assignedUserIds").map(String);
+
+      if (!name) {
+        subFormError.textContent = "请填写订阅名称。";
+        return;
+      }
+      if (sourceType === "url") {
+        if (!/^https?:\/\/\S+$/i.test(sourceUrl)) {
+          subFormError.textContent = "请填写有效的 http:// 或 https:// 远程订阅地址。";
+          return;
+        }
+      } else if (!editingId && !rawYaml.trim()) {
+        subFormError.textContent = "请上传或粘贴 Clash YAML 订阅内容。";
+        return;
+      }
+
+      const rawYamlModified = editingId
+        ? Boolean(
+            rawYaml.trim() &&
+            subDialogRawYamlDirty &&
+            (!subDialogRawYamlLoaded || rawYaml !== subDialogInitialRawYaml)
+          )
+        : sourceType !== "url" && Boolean(rawYaml.trim());
+
+      if (rawYamlModified) {
+        const bytes = new TextEncoder().encode(rawYaml).byteLength;
+        if (bytes > MAX_SUBSCRIPTION_YAML_BYTES) {
+          subFormError.textContent = "Clash YAML 内容超过 4 MB 上限。";
+          return;
+        }
+      }
+
+      const existingTarget = editingId ? state.subscriptions.find((s) => s.id === editingId) : null;
+      const willFetchRemote = sourceType === "url" && (
+        !editingId ||
+        (!rawYamlModified && (
+          !existingTarget ||
+          existingTarget.sourceType !== "url" ||
+          (existingTarget.sourceUrl || "") !== sourceUrl
+        ))
+      );
+
+      setButtonLoading(
+        submitBtn,
+        true,
+        willFetchRemote ? "拉取保存中…" : editingId ? "保存中…" : "导入中…"
+      );
+
       if (editingId) {
         const payload = {
           name,
@@ -4968,8 +5221,18 @@
 
         let affectedUsers = 0;
         if (state.mode === "demo") {
-          const target = state.subscriptions.find((s) => s.id === editingId);
-          if (target) {
+          const dupUrl = sourceType === "url"
+            ? state.subscriptions.find(
+                (s) => s.id !== editingId && s.sourceType === "url" && (s.sourceUrl || "").trim() === sourceUrl
+              )
+            : null;
+          if (dupUrl) {
+            subFormError.textContent = `该远程订阅地址已被其他订阅使用（${dupUrl.name}）`;
+            return;
+          }
+          const idx = state.subscriptions.findIndex((s) => s.id === editingId);
+          if (idx >= 0) {
+            const target = state.subscriptions[idx];
             const wasUrl = target.sourceType === "url";
             const counts = rawYamlModified ? estimateClashYamlCounts(rawYaml) : null;
             Object.assign(target, {
@@ -4995,6 +5258,7 @@
               target.groupCount = counts.groupCount;
               target.ruleCount = counts.ruleCount;
             }
+            state.subscriptions[idx] = target;
             syncLocalAccountBindingsFromSub(target);
             affectedUsers = assignedUserIds.length;
             pushDemoAudit("admin.subscription_updated", "subscription", target.id, {
@@ -5010,8 +5274,12 @@
             body: payload
           });
           if (res?.subscription) {
-            const idx = state.subscriptions.findIndex((s) => s.id === editingId);
-            if (idx >= 0) state.subscriptions[idx] = res.subscription;
+            const idx = state.subscriptions.findIndex(
+              (s) => s.id === editingId || s.id === res.subscription.id
+            );
+            if (idx >= 0) {
+              state.subscriptions[idx] = res.subscription;
+            }
             syncLocalAccountBindingsFromSub(res.subscription);
           }
           affectedUsers = Number(res?.affectedUsers || 0);
@@ -5037,6 +5305,19 @@
         }
 
         if (state.mode === "demo") {
+          const dup = sourceType === "url"
+            ? state.subscriptions.find(
+                (s) => s.sourceType === "url" && (s.sourceUrl || "").trim() === sourceUrl
+              )
+            : state.subscriptions.find(
+                (s) => (s.name || "").trim().toLowerCase() === name.toLowerCase() && (s.rawYaml || "") === rawYaml
+              );
+          if (dup) {
+            subFormError.textContent = sourceType === "url"
+              ? `该远程订阅地址已存在（${dup.name}），请直接编辑或刷新原订阅`
+              : `已存在同名且内容相同的订阅（${dup.name}），请直接编辑原订阅`;
+            return;
+          }
           const nowIso = new Date().toISOString();
           const demoYaml = rawYaml.trim() || "proxies:\n  - name: Remote-01\n    type: vless\n    server: 198.51.100.22\n    port: 443\nproxy-groups:\n  - name: Proxies\n    type: select\n    proxies: [Remote-01]\nrules:\n  - MATCH,Proxies\n";
           const counts = estimateClashYamlCounts(demoYaml);
@@ -5078,7 +5359,12 @@
             body: payload
           });
           if (res?.subscription) {
-            state.subscriptions.unshift(res.subscription);
+            const existingIdx = state.subscriptions.findIndex((s) => s.id === res.subscription.id);
+            if (existingIdx >= 0) {
+              state.subscriptions[existingIdx] = res.subscription;
+            } else {
+              state.subscriptions.unshift(res.subscription);
+            }
             syncLocalAccountBindingsFromSub(res.subscription);
           }
         }
@@ -5087,8 +5373,13 @@
         notify(`已新增订阅「${name}」`);
       }
     } catch (err) {
-      subFormError.textContent = err.message || "保存订阅失败";
+      if (err?.status === 409) {
+        subFormError.textContent = err.message || "订阅名称或来源已存在冲突，请更换名称或编辑现有订阅。";
+      } else {
+        subFormError.textContent = err?.message || "保存订阅失败";
+      }
     } finally {
+      subFormSubmitting = false;
       setButtonLoading(submitBtn, false);
     }
   });

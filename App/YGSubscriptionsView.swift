@@ -85,10 +85,10 @@ struct YGSubscriptionsView: View {
             }
 
             ScrollView(.vertical, showsIndicators: true) {
-                let columns = [
-                    GridItem(.flexible(minimum: 220), spacing: 10),
-                    GridItem(.flexible(minimum: 220), spacing: 10)
-                ]
+                let columns = Array(
+                    repeating: GridItem(.flexible(minimum: 150), spacing: 10),
+                    count: 3
+                )
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
                     ForEach(state.subscriptions) { record in
                         subscriptionCard(record)
@@ -274,6 +274,7 @@ struct YGSubscriptionsView: View {
                             .font(.yg(10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                     }
+                    .fixedSize()
                 } else if isActive {
                     HStack(spacing: 3) {
                         Image(systemName: "checkmark.circle.fill")
@@ -285,6 +286,7 @@ struct YGSubscriptionsView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(ygTheme.accent.opacity(0.14)))
+                    .fixedSize()
                 }
 
                 if record.source.isCompanyManaged || record.source == .localURL {
@@ -362,16 +364,16 @@ struct YGSubscriptionsView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 if record.isCompanyAssigned {
                     let onlineCount = state.nodes.filter { $0.isConfigured && !$0.isMaintenance }.count
-                    statChip(icon: "server.rack", text: "\(record.proxyCount) 个节点")
+                    statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
                     if onlineCount != record.proxyCount {
-                        statChip(icon: "checkmark.circle", text: "\(onlineCount) 个可用")
+                        statChip(icon: "checkmark.circle", text: "\(onlineCount) 可用")
                     }
                 } else {
                     statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
-                    statChip(icon: "square.grid.2x2", text: "\(record.groupCount) 代理组")
+                    statChip(icon: "square.grid.2x2", text: "\(record.groupCount) 组")
                     if record.ruleCount > 0 {
                         statChip(icon: "arrow.triangle.branch", text: "\(record.ruleCount) 规则")
                     }
@@ -382,11 +384,15 @@ struct YGSubscriptionsView: View {
                         .font(.yg(10.5))
                         .monospacedDigit()
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .fixedSize()
                 } else if record.isCompanyAssigned, let lastSync = state.account.lastSyncedAt {
                     Text(Self.updatedFormatter.string(from: lastSync))
                         .font(.yg(10.5))
                         .monospacedDigit()
                         .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
 

@@ -3888,6 +3888,271 @@ rules:
     expect(racingDb.extendedSchemaReady).toBe(true);
     expect(racingDb.failNextCreateTableWithUnique).toBe(false);
   });
+
+  it("prevents duplicate subscriptions on create/update while allowing in-place rename and metadata edits", async () => {
+    const yamlA = `proxies:
+  - name: "Tokyo-1"
+    type: vless
+    server: 198.51.100.10
+    port: 443
+`;
+    const yamlB = `proxies:
+  - name: "Singapore-2"
+    type: hysteria2
+    server: 198.51.100.11
+    port: 443
+`;
+    const urlA = "https://sub.example.com/primary";
+    const urlB = "https://sub.example.com/backup";
+
+    const h = makeHarness(
+      {},
+      {
+        subscriptionFetch: async (input) => {
+          const url = String(input);
+          if (url === urlA) {
+            return new Response(yamlA, { status: 200 });
+          }
+          if (url === urlB) {
+            return new Response(yamlB, { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      }
+    );
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    const accRes = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "alice",
+        email: "alice@ygvpn.example",
+        password: "AlicePassword!1",
+      },
+    });
+    expect(accRes.status).toBe(201);
+    const aliceId = String(
+      (accRes.json["account"] as Record<string, unknown>)["id"]
+    );
+
+    // 1. Create URL subscription A
+    const createA = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "主力远程订阅",
+        sourceType: "url",
+        sourceUrl: urlA,
+      },
+    });
+    expect(createA.status).toBe(201);
+    const subAId = String(
+      (createA.json["subscription"] as Record<string, unknown>)["id"]
+    );
+    expect(h.db.state.subscriptions).toHaveLength(1);
+
+    // Duplicate POST with exact same URL (even wrapped in whitespace & different name) -> 409 conflict
+    const dupUrlRes = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "重复提交的远程订阅",
+        sourceType: "url",
+        sourceUrl: `  ${urlA}  `,
+      },
+    });
+    expect(dupUrlRes.status).toBe(409);
+    const dupUrlErr = dupUrlRes.json["error"] as Record<string, unknown>;
+    expect(dupUrlErr["code"]).toBe("conflict");
+    expect(dupUrlErr["message"]).toBe(
+      "该远程订阅地址已存在（主力远程订阅），请直接编辑或刷新原订阅"
+    );
+    expect(h.db.state.subscriptions).toHaveLength(1);
+
+    // Distinct URL subscription B succeeds
+    const createB = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "备用远程订阅",
+        sourceType: "url",
+        sourceUrl: urlB,
+      },
+    });
+    expect(createB.status).toBe(201);
+    const subBId = String(
+      (createB.json["subscription"] as Record<string, unknown>)["id"]
+    );
+    expect(h.db.state.subscriptions).toHaveLength(2);
+
+    // 2. Non-URL (upload / paste) duplicate check: LOWER(name) + content_hash
+    const createLocal = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "Team-Sub",
+        sourceType: "upload",
+        rawYaml: yamlA,
+      },
+    });
+    expect(createLocal.status).toBe(201);
+    const localSubId = String(
+      (createLocal.json["subscription"] as Record<string, unknown>)["id"]
+    );
+    expect(h.db.state.subscriptions).toHaveLength(3);
+
+    // Same name (case-insensitive) + same YAML hash via paste -> 409 conflict
+    const dupLocalRes = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "team-sub",
+        sourceType: "paste",
+        rawYaml: yamlA,
+      },
+    });
+    expect(dupLocalRes.status).toBe(409);
+    const dupLocalErr = dupLocalRes.json["error"] as Record<string, unknown>;
+    expect(dupLocalErr["code"]).toBe("conflict");
+    expect(dupLocalErr["message"]).toBe(
+      "已存在同名且内容相同的订阅（Team-Sub），请直接编辑原订阅"
+    );
+    expect(h.db.state.subscriptions).toHaveLength(3);
+
+    // Same name + different YAML content -> allowed (201)
+    const sameNameDiffContent = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "Team-Sub",
+        sourceType: "paste",
+        rawYaml: yamlB,
+      },
+    });
+    expect(sameNameDiffContent.status).toBe(201);
+    expect(h.db.state.subscriptions).toHaveLength(4);
+
+    // Different name + same YAML content -> allowed (201)
+    const diffNameSameContent = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "Team-Sub-Copy",
+        sourceType: "upload",
+        rawYaml: yamlA,
+      },
+    });
+    expect(diffNameSameContent.status).toBe(201);
+    expect(h.db.state.subscriptions).toHaveLength(5);
+
+    // 3. PATCH URL subscription B to another subscription's URL (urlA) -> 409 conflict, no partial mutation
+    const patchBConflict = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${subBId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          name: "试图抢占地址",
+          sourceType: "url",
+          sourceUrl: `  ${urlA}  `,
+          assignedUserIds: [aliceId],
+        },
+      }
+    );
+    expect(patchBConflict.status).toBe(409);
+    const patchBErr = patchBConflict.json["error"] as Record<string, unknown>;
+    expect(patchBErr["code"]).toBe("conflict");
+    expect(patchBErr["message"]).toBe(
+      "该远程订阅地址已被其他订阅使用（主力远程订阅）"
+    );
+    expect(h.db.state.subscriptions).toHaveLength(5);
+    expect(h.db.state.subscriptions.find((s) => s.id === subBId)?.source_url).toBe(
+      urlB
+    );
+    expect(
+      h.db.state.userSubscriptions.filter((us) => us.subscription_id === subBId)
+    ).toHaveLength(0);
+
+    // PATCH paste/upload subscription switching to URL already used by A -> 409 conflict
+    const patchLocalToDupUrl = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${localSubId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          sourceType: "url",
+          sourceUrl: urlA,
+        },
+      }
+    );
+    expect(patchLocalToDupUrl.status).toBe(409);
+    expect(
+      (patchLocalToDupUrl.json["error"] as Record<string, unknown>)["code"]
+    ).toBe("conflict");
+    expect(
+      (patchLocalToDupUrl.json["error"] as Record<string, unknown>)["message"]
+    ).toBe("该远程订阅地址已被其他订阅使用（主力远程订阅）");
+    expect(
+      h.db.state.subscriptions.find((s) => s.id === localSubId)?.source_type
+    ).toBe("upload");
+
+    // 4. PATCH in-place rename / status / assignment / isDefault without changing URL -> 200, exact same count & ID
+    const countBeforeEdit = h.db.state.subscriptions.length;
+    const renameA = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${subAId}`,
+      {
+        headers: { Cookie: cookie },
+        body: {
+          name: "主力远程订阅-已改名",
+          sourceType: "url",
+          sourceUrl: ` ${urlA} `,
+          status: "disabled",
+          isDefault: true,
+          assignedUserIds: [aliceId],
+        },
+      }
+    );
+    expect(renameA.status).toBe(200);
+    const updatedA = renameA.json["subscription"] as Record<string, unknown>;
+    expect(updatedA["id"]).toBe(subAId);
+    expect(updatedA["name"]).toBe("主力远程订阅-已改名");
+    expect(updatedA["status"]).toBe("disabled");
+    expect(updatedA["isDefault"]).toBe(true);
+    expect(updatedA["assignedUserIds"]).toEqual([aliceId]);
+    expect(h.db.state.subscriptions).toHaveLength(countBeforeEdit);
+
+    // 5. Legacy duplicate rows already in DB: renaming one in-place without changing URL still succeeds
+    const legacyRow = h.db.state.subscriptions.find((s) => s.id === subAId)!;
+    h.db.state.subscriptions.push({
+      ...legacyRow,
+      id: "sub_legacy_dup_0001",
+      name: "历史重复订阅",
+    });
+    const countWithLegacy = h.db.state.subscriptions.length;
+    const renameWithLegacy = await h.req(
+      "PATCH",
+      `/api/v1/admin/subscriptions/${subAId}`,
+      {
+        headers: { Cookie: cookie },
+        body: { name: "主力远程订阅-再次改名" },
+      }
+    );
+    expect(renameWithLegacy.status).toBe(200);
+    expect(
+      (renameWithLegacy.json["subscription"] as Record<string, unknown>)["name"]
+    ).toBe("主力远程订阅-再次改名");
+    expect(h.db.state.subscriptions).toHaveLength(countWithLegacy);
+  });
 });
 
 function agentCallsCount(

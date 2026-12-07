@@ -677,6 +677,7 @@ struct YGAppUpdateSheet: View {
             }
         }
         .padding(20)
+        .font(.yg(12.5))
         .frame(width: 430)
         .background(YGGlassTokens.canvasBackground)
     }

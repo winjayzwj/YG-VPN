@@ -987,23 +987,20 @@ struct YGSettingsView: View {
                 .padding(.leading, 2)
                 .frame(height: 26, alignment: .center)
             } else if page == .proxies {
-                HStack(spacing: 8) {
-                    activeSubscriptionBadge
-                    segmentedControl(
-                        options: Self.routeModes,
-                        selection: Binding(
-                            get: { settings.mode },
-                            set: { newMode in
-                                guard settings.mode != newMode else { return }
-                                var updated = settings
-                                updated.mode = newMode
-                                commitImmediateSettings(updated)
-                            }
-                        ),
-                        id: \.id,
-                        title: \.title
-                    )
-                }
+                segmentedControl(
+                    options: Self.routeModes,
+                    selection: Binding(
+                        get: { settings.mode },
+                        set: { newMode in
+                            guard settings.mode != newMode else { return }
+                            var updated = settings
+                            updated.mode = newMode
+                            commitImmediateSettings(updated)
+                        }
+                    ),
+                    id: \.id,
+                    title: \.title
+                )
             } else if page == .account {
                 Text("账号与同步")
                     .font(.yg(12, weight: .semibold))
@@ -1051,7 +1048,7 @@ struct YGSettingsView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                            .frame(maxWidth: 110, alignment: .leading)
+                            .frame(maxWidth: 100, alignment: .leading)
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(.secondary)
@@ -1187,7 +1184,9 @@ struct YGSettingsView: View {
             let sortLatency = state.proxySortMode == "latency"
             HStack(spacing: 6) {
                 YGSearchField(text: $nodeQuery, placeholder: "搜索节点/组")
-                    .frame(width: 118, height: 26)
+                    .frame(width: 112, height: 26)
+
+                activeSubscriptionBadge
 
                 glassCapsule {
                     HStack(spacing: 0) {

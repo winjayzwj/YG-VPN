@@ -154,7 +154,7 @@
             <button type="button" class="sidebar-item" data-tab="subscriptions">
               <span class="sidebar-item-left">
                 <svg class="sidebar-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.5" fill="currentColor"/></svg>
-                <span>订阅</span>
+                <span>订阅管理</span>
               </span>
               <span class="sidebar-count mono" id="nav-count-subscriptions">0</span>
             </button>
@@ -256,8 +256,8 @@
             <div class="list-head" aria-hidden="true">
               <span>用户</span>
               <span>已分配节点与订阅</span>
-              <span class="text-right">本月流量</span>
-              <span class="text-right">设备</span>
+              <span>本月流量</span>
+              <span>设备</span>
               <span></span>
             </div>
             <div id="accounts-list"></div>
@@ -301,7 +301,7 @@
               <span role="columnheader">状态</span>
               <span role="columnheader" title="控制面到节点出口的 TCP 连通延迟，点击延迟徽章可单节点测速">延迟</span>
               <span role="columnheader">本月流量</span>
-              <span role="columnheader" class="text-right">已分配</span>
+              <span role="columnheader">已分配</span>
               <span role="columnheader"><span class="sr-only">操作</span></span>
             </div>
             <div id="nodes-list" role="rowgroup"></div>
@@ -316,7 +316,7 @@
         <section class="sub-tab" id="tab-subscriptions" aria-labelledby="subscriptions-heading">
           <div class="console-header">
             <div class="header-copy">
-              <h1 class="console-title" id="subscriptions-heading" tabindex="-1">订阅</h1>
+              <h1 class="console-title" id="subscriptions-heading" tabindex="-1">订阅管理</h1>
             </div>
             <div class="toolbar">
               <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-add-subscription">
@@ -337,8 +337,8 @@
               <span role="columnheader">内容统计</span>
               <span role="columnheader">流量与到期</span>
               <span role="columnheader">状态</span>
-              <span role="columnheader" class="text-right">已分配</span>
-              <span role="columnheader"><span class="sr-only">操作</span></span>
+              <span role="columnheader">已分配</span>
+              <span role="columnheader">操作</span>
             </div>
             <div id="subscriptions-list" role="rowgroup"></div>
             <div class="list-footer">
@@ -368,9 +368,9 @@
               <span>设备</span>
               <span>用户</span>
               <span>隧道 IP</span>
-              <span class="text-right">本月流量</span>
+              <span>本月流量</span>
               <span>最近活跃</span>
-              <span class="text-right">操作</span>
+              <span>操作</span>
             </div>
             <div id="devices-list"></div>
             <div class="list-footer">
@@ -600,6 +600,55 @@
       </form>
       <p id="node-members-error" class="form-error" role="alert"></p>
       <ul class="node-member-list" id="node-member-list" aria-label="已分配用户"></ul>
+    </div>
+  </dialog>
+
+  <!-- Native Modal Dialog 2.5: Node Details & Latency Probe -->
+  <dialog id="node-detail-dialog" class="dialog-wide" closedby="any" aria-labelledby="node-detail-title">
+    <div class="dlg-head">
+      <div class="node-detail-head-main">
+        <span id="node-detail-flag" aria-hidden="true"></span>
+        <h1 id="node-detail-title">节点详情</h1>
+        <span class="ms-badge muted" id="node-detail-status"></span>
+      </div>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="node-detail-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body" id="node-detail-body">
+      <div class="node-detail-latency-card" id="node-detail-latency-card">
+        <div class="node-detail-latency-info">
+          <div class="node-detail-latency-top">
+            <span class="node-detail-latency-kicker">连通延迟</span>
+            <span class="ms-badge muted mono" id="node-detail-latency-badge">未测试</span>
+          </div>
+          <div class="node-detail-latency-meta mono" id="node-detail-latency-meta">点击右侧按钮测试节点连通延迟</div>
+        </div>
+        <button type="button" class="lg-button" data-size="sm" data-variant="filled" id="node-detail-probe-btn">
+          <span>测试延迟</span>
+        </button>
+      </div>
+
+      <div class="node-detail-grid" id="node-detail-info-grid"></div>
+
+      <div class="detail-section-head">
+        <span>本月流量与配额</span>
+        <span class="mono" id="node-detail-traffic-month"></span>
+      </div>
+      <div class="node-detail-traffic-card" id="node-detail-traffic-card"></div>
+
+      <div class="detail-section-head">
+        <span>已分配用户</span>
+        <span class="mono" id="node-detail-users-count">0 人</span>
+      </div>
+      <div class="node-detail-users-list" id="node-detail-users-list"></div>
+    </div>
+    <div class="dlg-foot node-detail-foot">
+      <div class="field-actions">
+        <button type="button" class="lg-button" data-size="sm" id="node-detail-edit-btn">编辑配置</button>
+        <button type="button" class="lg-button" data-size="sm" id="node-detail-deploy-btn">部署脚本</button>
+      </div>
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-close-dialog="node-detail-dialog">关闭</button>
     </div>
   </dialog>
 
