@@ -328,7 +328,7 @@ struct YGSettingsView: View {
         case rules = "分流"
         case diagnostics = "诊断"
         case appearance = "主题"
-        case releases = "版本日志"
+        case releases = "版本"
         case settings = "设置"
         case account = "账号"
 
@@ -356,6 +356,9 @@ struct YGSettingsView: View {
             }
             if raw == "节点" {
                 return .proxies
+            }
+            if raw == "版本日志" {
+                return .releases
             }
             return .overview
         }
@@ -791,7 +794,7 @@ struct YGSettingsView: View {
         }
         .padding(.top, 4)
         .padding(.bottom, 2)
-        .frame(width: 96)
+        .frame(width: 86)
         .frame(maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("导航栏")
@@ -1016,7 +1019,7 @@ struct YGSettingsView: View {
                 )
             } else if page == .releases {
                 HStack(spacing: 6) {
-                    Text("版本日志")
+                    Text("版本")
                         .font(.yg(12, weight: .semibold))
                         .foregroundStyle(.secondary)
                     if !appUpdater.releaseHistory.isEmpty {
