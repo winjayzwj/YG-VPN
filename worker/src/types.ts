@@ -10,12 +10,31 @@ export interface R2ReleaseObject {
   httpMetadata?: {
     contentType?: string;
   };
+  customMetadata?: Record<string, string>;
   body?: ReadableStream<Uint8Array> | null;
+}
+
+export interface R2ReleasePutOptions {
+  httpMetadata?: {
+    contentType?: string;
+  };
+  customMetadata?: Record<string, string>;
 }
 
 export interface R2ReleaseBucket {
   head(key: string): Promise<R2ReleaseObject | null>;
   get(key: string): Promise<R2ReleaseObject | null>;
+  put(
+    key: string,
+    value:
+      | ReadableStream<Uint8Array>
+      | ArrayBuffer
+      | ArrayBufferView
+      | string
+      | Blob
+      | null,
+    options?: R2ReleasePutOptions
+  ): Promise<R2ReleaseObject | null>;
 }
 
 export interface WorkerEnv {
@@ -32,6 +51,8 @@ export interface WorkerEnv {
   ADMIN_BOOTSTRAP_PASSWORD?: string;
   NODE_AGENT_URL?: string;
   NODE_AGENT_SECRET?: string;
+  GITHUB_REPO?: string;
+  GITHUB_TOKEN?: string;
 }
 
 export interface RelayConfig {
@@ -370,6 +391,32 @@ export interface AdminSubscriptionView {
 
 export interface AdminSubscriptionDetailView extends AdminSubscriptionView {
   rawYaml: string;
+}
+
+export interface SubscriptionProxyNodeView {
+  index: number;
+  name: string;
+  type: string;
+  protocol: string;
+  server: string;
+  port: number | null;
+  target: string | null;
+  udpOnly: boolean;
+  probeable: boolean;
+  skipReason: string | null;
+}
+
+export interface SubscriptionProxyProbeResult {
+  index: number;
+  name: string;
+  ok: boolean;
+  skipped: boolean;
+  latencyMs: number | null;
+  target: string | null;
+  protocol: string;
+  method: "tcp";
+  error: string | null;
+  probedAt: string;
 }
 
 export interface ClientSubscriptionView {

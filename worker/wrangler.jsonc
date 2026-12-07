@@ -23,6 +23,9 @@
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
   },
+  "vars": {
+    "GITHUB_REPO": "winjayzwj/YG-VPN"
+  },
   "r2_buckets": [
     {
       "binding": "RELEASES_BUCKET",
@@ -32,6 +35,7 @@
   // 敏感配置请通过 `wrangler secret put` 注入，严禁硬编码在此文件：
   // - DATABASE_URL
   // - YG_TOKEN_SECRET (或兼容别名 JWT_SECRET)
+  // - GITHUB_TOKEN (私有仓库拉取 GitHub Releases 并自动同步安装包至 R2 所需，仅需 Contents: Read)
   // - ADMIN_BOOTSTRAP_TOKEN / ADMIN_BOOTSTRAP_PASSWORD (仅首次空库初始化可选)
   // - NODE_AGENT_URL / NODE_AGENT_SECRET (仅启用节点侧 yg-node-agent 推送时可选)
   // - YG_CORS_ORIGIN (可选，同源托管管理后台时无需配置)

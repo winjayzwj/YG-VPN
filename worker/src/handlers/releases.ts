@@ -1,10 +1,12 @@
 import type { Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { randomHex } from "../crypto.js";
 import {
   APP_RELEASE_SELECT_COLS,
   CACHE_NS_APP_RELEASE,
   appReleaseToView,
   getActiveAppRelease,
+  getCachedClientAppReleases,
   listAppReleases,
   pgCacheInvalidateNamespaces,
   writeAuditLog,
@@ -16,10 +18,13 @@ import {
   jsonError,
   jsonOk,
   readJsonObject,
+  readResponseTextLimited,
 } from "../http.js";
+import { validatePublicHttpUrl } from "../net-guard.js";
 import type {
   AppReleasePlatform,
   AppReleaseRow,
+  R2ReleaseBucket,
   WorkerEnv,
 } from "../types.js";
 import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
@@ -28,7 +33,71 @@ const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const RELEASE_ID_RE = /^[a-z0-9][a-z0-9_-]{3,63}$/;
 const RELEASE_ASSET_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:dmg|zip)$/;
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
+const GITHUB_TAG_RE = /^[A-Za-z0-9._+-]{1,80}$/;
+const DEFAULT_GITHUB_REPO = "winjayzwj/YG-VPN";
+const GITHUB_API_ORIGIN = "https://api.github.com";
+const GITHUB_USER_AGENT = "YG-VPN-Control-Plane/1.0";
+const GITHUB_API_TIMEOUT_MS = 15_000;
+const GITHUB_ASSET_DOWNLOAD_TIMEOUT_MS = 90_000;
+const MAX_GITHUB_CHECKSUM_BYTES = 64 * 1024;
+const MAX_GITHUB_ASSET_BYTES = 256 * 1024 * 1024;
+const MAX_GITHUB_REDIRECTS = 3;
 const MAX_RELEASE_NOTES_LEN = 4000;
+
+interface GithubReleaseAssetRaw {
+  id: number;
+  name: string;
+  size: number;
+  content_type?: string;
+  digest?: string | null;
+  url: string;
+  browser_download_url: string;
+}
+
+interface GithubReleaseRaw {
+  tag_name: string;
+  name?: string | null;
+  body?: string | null;
+  draft?: boolean;
+  prerelease?: boolean;
+  html_url?: string;
+  published_at?: string | null;
+  assets?: GithubReleaseAssetRaw[];
+}
+
+export interface GithubLatestReleaseCandidate {
+  repo: string;
+  tagName: string;
+  releaseName: string;
+  htmlUrl: string;
+  publishedAt: string | null;
+  prerelease: boolean;
+  version: string;
+  build: number;
+  downloadUrl: string;
+  browserDownloadUrl: string;
+  sha256: string;
+  sha256Source: "digest" | "checksum_file" | "release_body" | "none";
+  releaseNotes: string;
+  asset: {
+    id: number;
+    name: string;
+    size: number;
+    contentType: string;
+    apiUrl: string;
+    r2Filename: string;
+    r2Mirrored: boolean;
+  };
+  hasR2Bucket: boolean;
+  hasGithubToken: boolean;
+  alreadyPublished: boolean;
+  existingReleaseId: string | null;
+}
+
+interface FixedLengthStreamCtor {
+  new (expectedLength: number): TransformStream<Uint8Array, Uint8Array>;
+}
 
 function normalizePlatform(raw: string | undefined): AppReleasePlatform | null {
   const trimmed = (raw ?? "").trim().toLowerCase();
@@ -76,6 +145,740 @@ export function normalizeReleaseSha256(raw: string): string | null {
   return trimmed;
 }
 
+export function normalizeGithubRepo(raw: string | undefined): string | null {
+  const trimmed = (raw ?? "").trim() || DEFAULT_GITHUB_REPO;
+  if (!GITHUB_REPO_RE.test(trimmed) || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function buildMirroredAssetFilename(
+  originalName: string,
+  version: string
+): string {
+  const cleanName = originalName
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/-+/g, "-");
+  const lower = cleanName.toLowerCase();
+  const ext = lower.endsWith(".dmg") ? "dmg" : "zip";
+  const stem = cleanName.replace(/\.(?:dmg|zip)$/i, "") || "YG-VPN-macOS-arm64";
+
+  let candidate: string;
+  if (stem.includes(version)) {
+    candidate = `${stem}.${ext}`;
+  } else if (/^YG-VPN-/i.test(stem)) {
+    candidate = `YG-VPN-v${version}-${stem.slice("YG-VPN-".length)}.${ext}`;
+  } else {
+    candidate = `${stem}-v${version}.${ext}`;
+  }
+
+  candidate = candidate.replace(/-+/g, "-");
+  if (!RELEASE_ASSET_FILENAME_RE.test(candidate)) {
+    candidate = `YG-VPN-v${version}-macOS-arm64.${ext}`;
+  }
+  return candidate;
+}
+
+export function extractSha256FromDigest(
+  digest: string | null | undefined
+): string {
+  const trimmed = (digest ?? "").trim().toLowerCase();
+  const match = /^sha256:([0-9a-f]{64})$/.exec(trimmed);
+  return match?.[1] ?? "";
+}
+
+export function extractSha256FromText(
+  text: string | null | undefined,
+  assetName: string
+): string {
+  if (!text) {
+    return "";
+  }
+  const escapedName = assetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lines = text.split(/\r?\n/);
+  const nameRe = new RegExp(`(?:^|[\\s\`*|/])${escapedName}(?:[\\s\`*|]|$)`, "i");
+  for (const line of lines) {
+    if (!nameRe.test(line)) {
+      continue;
+    }
+    const hexMatch = /\b([0-9a-fA-F]{64})\b/.exec(line);
+    if (hexMatch?.[1]) {
+      return hexMatch[1].toLowerCase();
+    }
+  }
+  return "";
+}
+
+export function extractBuildNumberFromRelease(
+  releaseName: string,
+  releaseBody: string
+): number | null {
+  const sources = [releaseName, releaseBody];
+  for (const src of sources) {
+    if (!src) continue;
+    const match = /\bBuild\s*#?\s*(\d{1,6})\b/i.exec(src);
+    if (match?.[1]) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 999_999) {
+        return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractCleanReleaseNotes(
+  body: string | null | undefined,
+  fallbackTitle: string
+): string {
+  const raw = (body ?? "").replace(/\r\n/g, "\n").trim();
+  if (!raw) {
+    return fallbackTitle.trim().slice(0, MAX_RELEASE_NOTES_LEN);
+  }
+
+  // Strip noisy checksum tables / installation boilerplate sections if structured headings exist.
+  const lines = raw.split("\n");
+  const kept: string[] = [];
+  let skippingSection = false;
+  for (const line of lines) {
+    const headingMatch = /^#{2,4}\s+(.+?)\s*$/.exec(line.trim());
+    if (headingMatch?.[1]) {
+      const title = headingMatch[1].trim();
+      skippingSection =
+        /^(发版文件|完整性校验|安装与使用|校验|checksums?)/i.test(title);
+      if (skippingSection) {
+        continue;
+      }
+    }
+    if (!skippingSection) {
+      kept.push(line);
+    }
+  }
+
+  const cleaned = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  const finalText = cleaned || raw;
+  return finalText.length > MAX_RELEASE_NOTES_LEN
+    ? `${finalText.slice(0, MAX_RELEASE_NOTES_LEN - 1).trimEnd()}…`
+    : finalText;
+}
+
+function selectMacOSReleaseAsset(
+  assets: readonly GithubReleaseAssetRaw[]
+): GithubReleaseAssetRaw | null {
+  const valid = assets.filter(
+    (a) =>
+      a &&
+      typeof a.name === "string" &&
+      typeof a.url === "string" &&
+      typeof a.browser_download_url === "string" &&
+      /\.(?:dmg|zip)$/i.test(a.name) &&
+      !a.name.toLowerCase().endsWith(".dSYM.zip".toLowerCase())
+  );
+  if (valid.length === 0) {
+    return null;
+  }
+
+  const score = (asset: GithubReleaseAssetRaw): number => {
+    const lower = asset.name.toLowerCase();
+    let s = 0;
+    if (lower.endsWith(".dmg")) s += 100;
+    else if (lower.endsWith(".app.zip")) s += 60;
+    else if (lower.endsWith(".zip")) s += 40;
+    if (lower.includes("arm64") || lower.includes("apple")) s += 20;
+    if (lower.includes("macos") || lower.includes("darwin")) s += 10;
+    if (lower.includes("yg-vpn")) s += 5;
+    return s;
+  };
+
+  return [...valid].sort((a, b) => score(b) - score(a))[0] ?? null;
+}
+
+function buildGithubHeaders(
+  token: string | undefined,
+  accept: string
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: accept,
+    "User-Agent": GITHUB_USER_AGENT,
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const cleanToken = (token ?? "").trim();
+  if (cleanToken) {
+    headers["Authorization"] = `Bearer ${cleanToken}`;
+  }
+  return headers;
+}
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getRequestOrigin(c: Context<{ Bindings: WorkerEnv }>): string {
+  try {
+    const url = new URL(c.req.url);
+    const proto =
+      (c.req.header("X-Forwarded-Proto") ?? "").trim().toLowerCase() === "https"
+        ? "https:"
+        : url.protocol === "https:"
+          ? "https:"
+          : "https:";
+    return `${proto}//${url.host}`;
+  } catch {
+    return "https://yg-vpn.juvymark1.workers.dev";
+  }
+}
+
+async function fetchGithubAssetFollowingRedirects(
+  fetchFn: typeof fetch,
+  assetApiUrl: string,
+  token: string | undefined,
+  timeoutMs: number
+): Promise<
+  { ok: true; response: Response } | { ok: false; status: ContentfulStatusCode; error: string }
+> {
+  let parsedStart: URL;
+  try {
+    parsedStart = new URL(assetApiUrl);
+  } catch {
+    return { ok: false, status: 502, error: "GitHub 资产下载地址无效" };
+  }
+  if (
+    parsedStart.protocol !== "https:" ||
+    parsedStart.hostname.toLowerCase() !== "api.github.com"
+  ) {
+    return { ok: false, status: 502, error: "GitHub 资产 API 域名不受信任" };
+  }
+
+  let currentUrl = parsedStart.toString();
+  let sendAuth = true;
+
+  for (let hop = 0; hop <= MAX_GITHUB_REDIRECTS; hop++) {
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(
+        fetchFn,
+        currentUrl,
+        {
+          method: "GET",
+          headers: sendAuth
+            ? buildGithubHeaders(token, "application/octet-stream")
+            : { "User-Agent": GITHUB_USER_AGENT },
+          redirect: "manual",
+        },
+        timeoutMs
+      );
+    } catch {
+      return { ok: false, status: 502, error: "下载 GitHub 安装包超时或连接失败" };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location")?.trim() ?? "";
+      await res.body?.cancel().catch(() => {});
+      if (!location || hop === MAX_GITHUB_REDIRECTS) {
+        return { ok: false, status: 502, error: "GitHub 安装包跳转地址异常" };
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        return { ok: false, status: 502, error: "GitHub 安装包跳转链接无效" };
+      }
+      if (nextUrl.protocol !== "https:") {
+        return { ok: false, status: 502, error: "GitHub 安装包跳转仅允许 HTTPS" };
+      }
+      const checked = validatePublicHttpUrl(nextUrl.toString());
+      if (!checked.ok) {
+        return { ok: false, status: 502, error: "GitHub 安装包跳转目标地址不安全" };
+      }
+      currentUrl = checked.url.toString();
+      // Never forward GitHub Authorization header to signed S3/CDN download URLs.
+      sendAuth = false;
+      continue;
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return {
+        ok: false,
+        status: 502,
+        error: `下载 GitHub 资产失败（HTTP ${res.status}）`,
+      };
+    }
+
+    return { ok: true, response: res };
+  }
+
+  return { ok: false, status: 502, error: "GitHub 资产重定向次数过多" };
+}
+
+async function fetchGithubReleaseCandidate(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices,
+  requestedTag?: string
+): Promise<
+  | { ok: true; candidate: GithubLatestReleaseCandidate }
+  | { ok: false; status: ContentfulStatusCode; code: string; error: string }
+> {
+  const repo = normalizeGithubRepo(c.env.GITHUB_REPO);
+  if (!repo) {
+    return {
+      ok: false,
+      status: 500,
+      code: "internal_error",
+      error: "GITHUB_REPO 环境变量格式无效（应为 owner/repo）",
+    };
+  }
+
+  const cleanTag = (requestedTag ?? "").trim();
+  if (cleanTag && !GITHUB_TAG_RE.test(cleanTag)) {
+    return {
+      ok: false,
+      status: 400,
+      code: "bad_request",
+      error: "无效的 GitHub Release Tag 格式",
+    };
+  }
+
+  const token = (c.env.GITHUB_TOKEN ?? "").trim();
+  const headers = buildGithubHeaders(token, "application/vnd.github+json");
+  const fetchFn = services.fetchGithub;
+
+  let release: GithubReleaseRaw | null = null;
+  const primaryUrl = cleanTag
+    ? `${GITHUB_API_ORIGIN}/repos/${repo}/releases/tags/${encodeURIComponent(cleanTag)}`
+    : `${GITHUB_API_ORIGIN}/repos/${repo}/releases/latest`;
+
+  let primaryRes: Response;
+  try {
+    primaryRes = await fetchWithTimeout(
+      fetchFn,
+      primaryUrl,
+      { method: "GET", headers },
+      GITHUB_API_TIMEOUT_MS
+    );
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      code: "bad_gateway",
+      error: "连接 GitHub Releases API 超时，请稍后重试",
+    };
+  }
+
+  if (primaryRes.ok) {
+    try {
+      release = (await primaryRes.json()) as GithubReleaseRaw;
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: "bad_gateway",
+        error: "解析 GitHub Release 响应失败",
+      };
+    }
+  } else {
+    const status = primaryRes.status;
+    await primaryRes.body?.cancel().catch(() => {});
+
+    // When /releases/latest returns 404 (e.g. only prereleases exist or private repo without token),
+    // try listing recent releases if no explicit tag was requested.
+    if (!cleanTag && status === 404) {
+      try {
+        const listRes = await fetchWithTimeout(
+          fetchFn,
+          `${GITHUB_API_ORIGIN}/repos/${repo}/releases?per_page=5`,
+          { method: "GET", headers },
+          GITHUB_API_TIMEOUT_MS
+        );
+        if (listRes.ok) {
+          const list = (await listRes.json()) as GithubReleaseRaw[];
+          release =
+            Array.isArray(list)
+              ? (list.find((r) => r && !r.draft) ?? null)
+              : null;
+        } else {
+          await listRes.body?.cancel().catch(() => {});
+        }
+      } catch {
+        // Fall through to error message below
+      }
+    }
+
+    if (!release) {
+      if ((status === 404 || status === 401 || status === 403) && !token) {
+        return {
+          ok: false,
+          status: 400,
+          code: "github_token_required",
+          error: `无法访问 ${repo} 的 GitHub Releases（HTTP ${status}）。私有仓库请先执行 wrangler secret put GITHUB_TOKEN 配置只读 Token（Contents: Read）。`,
+        };
+      }
+      if (status === 401 || status === 403) {
+        return {
+          ok: false,
+          status: 502,
+          code: "github_auth_failed",
+          error: `GitHub Token 鉴权失败或额度受限（HTTP ${status}），请检查 GITHUB_TOKEN 是否具有 ${repo} 的 Contents 只读权限。`,
+        };
+      }
+      if (status === 404) {
+        return {
+          ok: false,
+          status: 404,
+          code: "not_found",
+          error: cleanTag
+            ? `GitHub 仓库 ${repo} 中未找到标签 ${cleanTag} 对应的 Release`
+            : `GitHub 仓库 ${repo} 暂无已发布的 Release`,
+        };
+      }
+      return {
+        ok: false,
+        status: 502,
+        code: "bad_gateway",
+        error: `拉取 GitHub Releases 失败（HTTP ${status}）`,
+      };
+    }
+  }
+
+  if (!release || typeof release.tag_name !== "string") {
+    return {
+      ok: false,
+      status: 502,
+      code: "bad_gateway",
+      error: "GitHub Release 数据缺少版本号标签",
+    };
+  }
+
+  const version =
+    normalizeReleaseVersion(release.tag_name) ??
+    normalizeReleaseVersion(release.name ?? "");
+  if (!version) {
+    return {
+      ok: false,
+      status: 400,
+      code: "bad_request",
+      error: `GitHub 最新标签「${release.tag_name}」不是有效的语义化版本号（例如 v1.0.3）`,
+    };
+  }
+
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const pkgAsset = selectMacOSReleaseAsset(assets);
+  if (!pkgAsset) {
+    return {
+      ok: false,
+      status: 400,
+      code: "bad_request",
+      error: `GitHub Release ${release.tag_name} 中未找到 macOS 安装包（.dmg 或 .zip）`,
+    };
+  }
+
+  let sha256 = extractSha256FromDigest(pkgAsset.digest);
+  let sha256Source: GithubLatestReleaseCandidate["sha256Source"] = sha256
+    ? "digest"
+    : "none";
+
+  if (!sha256) {
+    const checksumAsset = assets.find(
+      (a) =>
+        a &&
+        typeof a.name === "string" &&
+        /(?:sha256sums|checksums|\.sha256)/i.test(a.name) &&
+        Number(a.size || 0) <= MAX_GITHUB_CHECKSUM_BYTES
+    );
+    if (checksumAsset?.url) {
+      const sumFetch = await fetchGithubAssetFollowingRedirects(
+        fetchFn,
+        checksumAsset.url,
+        token,
+        GITHUB_API_TIMEOUT_MS
+      );
+      if (sumFetch.ok) {
+        const readRes = await readResponseTextLimited(
+          sumFetch.response,
+          MAX_GITHUB_CHECKSUM_BYTES,
+          { tooLarge: "校验文件过大", ioError: "读取校验文件失败" }
+        );
+        if (readRes.ok) {
+          const parsedSum = extractSha256FromText(readRes.text, pkgAsset.name);
+          if (parsedSum) {
+            sha256 = parsedSum;
+            sha256Source = "checksum_file";
+          }
+        }
+      }
+    }
+  }
+
+  if (!sha256) {
+    const bodySum = extractSha256FromText(release.body, pkgAsset.name);
+    if (bodySum) {
+      sha256 = bodySum;
+      sha256Source = "release_body";
+    }
+  }
+
+  const db = services.getDb();
+  const existingReleases = await listAppReleases(db, "macos", 30);
+  const existingSameVersion =
+    existingReleases.find((r) => r.version === version) ?? null;
+  const maxExistingBuild = existingReleases.reduce(
+    (max, r) => Math.max(max, Number(r.build) || 0),
+    0
+  );
+
+  const parsedBuild = extractBuildNumberFromRelease(
+    release.name ?? "",
+    release.body ?? ""
+  );
+  const recommendedBuild =
+    parsedBuild ??
+    (existingSameVersion
+      ? Math.max(1, Number(existingSameVersion.build) || 1)
+      : Math.max(1, maxExistingBuild + 1));
+
+  const r2Filename = buildMirroredAssetFilename(pkgAsset.name, version);
+  const bucket = c.env.RELEASES_BUCKET;
+  let r2Mirrored = false;
+  if (bucket) {
+    try {
+      const headObj = await bucket.head(r2Filename);
+      if (headObj && headObj.size > 0) {
+        const metaSha = (headObj.customMetadata?.sha256 ?? "").toLowerCase();
+        const sizeMatches =
+          !pkgAsset.size || headObj.size === Number(pkgAsset.size);
+        const shaMatches = !sha256 || !metaSha || metaSha === sha256;
+        r2Mirrored = sizeMatches && shaMatches;
+      }
+    } catch {
+      r2Mirrored = false;
+    }
+  }
+
+  const origin = getRequestOrigin(c);
+  const downloadUrl = bucket
+    ? `${origin}/api/v1/client/release/download/${r2Filename}`
+    : pkgAsset.browser_download_url;
+
+  const contentType = pkgAsset.name.toLowerCase().endsWith(".dmg")
+    ? "application/x-apple-diskimage"
+    : pkgAsset.content_type || "application/zip";
+
+  return {
+    ok: true,
+    candidate: {
+      repo,
+      tagName: release.tag_name,
+      releaseName: (release.name ?? "").trim() || `YG VPN ${release.tag_name}`,
+      htmlUrl:
+        release.html_url ||
+        `https://github.com/${repo}/releases/tag/${encodeURIComponent(release.tag_name)}`,
+      publishedAt: release.published_at ?? null,
+      prerelease: Boolean(release.prerelease),
+      version,
+      build: recommendedBuild,
+      downloadUrl,
+      browserDownloadUrl: pkgAsset.browser_download_url,
+      sha256,
+      sha256Source,
+      releaseNotes: extractCleanReleaseNotes(
+        release.body,
+        (release.name ?? "").trim() || `YG VPN v${version}`
+      ),
+      asset: {
+        id: Number(pkgAsset.id) || 0,
+        name: pkgAsset.name,
+        size: Math.max(0, Number(pkgAsset.size) || 0),
+        contentType,
+        apiUrl: pkgAsset.url,
+        r2Filename,
+        r2Mirrored,
+      },
+      hasR2Bucket: Boolean(bucket),
+      hasGithubToken: Boolean(token),
+      alreadyPublished: Boolean(existingSameVersion),
+      existingReleaseId: existingSameVersion?.id ?? null,
+    },
+  };
+}
+
+async function mirrorGithubAssetToR2(
+  bucket: R2ReleaseBucket,
+  fetchFn: typeof fetch,
+  candidate: GithubLatestReleaseCandidate,
+  token: string | undefined,
+  forceMirror: boolean
+): Promise<
+  | { ok: true; reusedR2Cache: boolean; r2Key: string }
+  | { ok: false; status: ContentfulStatusCode; error: string }
+> {
+  const { asset, sha256, version, tagName } = candidate;
+  if (asset.size > MAX_GITHUB_ASSET_BYTES) {
+    return {
+      ok: false,
+      status: 400,
+      error: "GitHub 安装包体积超过 256 MB 上限",
+    };
+  }
+
+  if (!forceMirror && asset.r2Mirrored) {
+    return { ok: true, reusedR2Cache: true, r2Key: asset.r2Filename };
+  }
+
+  const dl = await fetchGithubAssetFollowingRedirects(
+    fetchFn,
+    asset.apiUrl,
+    token,
+    GITHUB_ASSET_DOWNLOAD_TIMEOUT_MS
+  );
+  if (!dl.ok) {
+    return dl;
+  }
+
+  const res = dl.response;
+  const contentLengthRaw = Number(res.headers.get("content-length") ?? "");
+  const headerLength =
+    Number.isSafeInteger(contentLengthRaw) && contentLengthRaw > 0
+      ? contentLengthRaw
+      : null;
+
+  if (headerLength !== null && headerLength > MAX_GITHUB_ASSET_BYTES) {
+    await res.body?.cancel().catch(() => {});
+    return {
+      ok: false,
+      status: 400,
+      error: "GitHub 安装包响应体积超过 256 MB 上限",
+    };
+  }
+
+  if (!res.body) {
+    return { ok: false, status: 502, error: "GitHub 安装包响应体为空" };
+  }
+
+  const putOptions = {
+    httpMetadata: { contentType: asset.contentType },
+    customMetadata: {
+      sha256,
+      version,
+      tagName,
+      assetName: asset.name,
+    },
+  };
+
+  try {
+    const FixedLengthStreamImpl = (
+      globalThis as unknown as { FixedLengthStream?: FixedLengthStreamCtor }
+    ).FixedLengthStream;
+
+    if (
+      headerLength === null &&
+      asset.size > 0 &&
+      typeof FixedLengthStreamImpl === "function"
+    ) {
+      const fixed = new FixedLengthStreamImpl(asset.size);
+      await Promise.all([
+        res.body.pipeTo(fixed.writable),
+        bucket.put(asset.r2Filename, fixed.readable, putOptions),
+      ]);
+    } else {
+      await bucket.put(asset.r2Filename, res.body, putOptions);
+    }
+    return { ok: true, reusedR2Cache: false, r2Key: asset.r2Filename };
+  } catch {
+    await res.body.cancel().catch(() => {});
+    return {
+      ok: false,
+      status: 502,
+      error: "将 GitHub 安装包同步至 R2 分发存储失败",
+    };
+  }
+}
+
+async function insertAppReleaseRecord(
+  services: RuntimeServices,
+  admin: { id: string; username: string },
+  params: {
+    platform: AppReleasePlatform;
+    version: string;
+    build: number;
+    downloadUrl: string;
+    sha256: string;
+    releaseNotes: string;
+    forceUpdate: boolean;
+    isActive: boolean;
+    auditExtra?: Record<string, unknown>;
+  }
+): Promise<AppReleaseRow> {
+  const id = `rel_${randomHex(8)}`;
+  const db = services.getDb();
+
+  const inserted = await db.withTransaction(async (tx) => {
+    if (params.isActive) {
+      await tx.query(
+        `UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE`,
+        [params.platform]
+      );
+    }
+
+    const res = await tx.query<AppReleaseRow>(
+      `INSERT INTO app_releases (id, platform, version, build, download_url, sha256, release_notes, force_update, is_active, published_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING ${APP_RELEASE_SELECT_COLS}`,
+      [
+        id,
+        params.platform,
+        params.version,
+        params.build,
+        params.downloadUrl,
+        params.sha256,
+        params.releaseNotes,
+        params.forceUpdate,
+        params.isActive,
+        admin.username,
+      ]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new Error("insert app_release failed");
+    }
+
+    await writeAuditLog(tx, {
+      actorUserId: admin.id,
+      actorType: "admin",
+      actorName: admin.username,
+      action: "admin.release_published",
+      targetType: "release",
+      targetId: row.id,
+      detail: {
+        platform: params.platform,
+        version: params.version,
+        build: params.build,
+        forceUpdate: params.forceUpdate,
+        isActive: params.isActive,
+        hasSha256: params.sha256.length === 64,
+        ...(params.auditExtra ?? {}),
+      },
+    });
+
+    return row;
+  });
+
+  await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
+  return inserted;
+}
+
 export async function handleClientGetRelease(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
@@ -92,6 +895,36 @@ export async function handleClientGetRelease(
     return jsonOk(c, { platform, latestRelease: release }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "查询客户端最新版本失败");
+  }
+}
+
+export async function handleClientListReleases(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const platform = normalizePlatform(c.req.query("platform"));
+  if (!platform) {
+    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台版本日志查询");
+  }
+
+  const rawLimit = (c.req.query("limit") ?? "").trim();
+  let limit = 30;
+  if (rawLimit) {
+    const parsed = Number.parseInt(rawLimit, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      return jsonError(c, 400, "bad_request", "limit 参数无效");
+    }
+    limit = Math.min(50, parsed);
+  }
+
+  const db = services.getDb();
+  try {
+    const { latestRelease, releases, cacheHit } =
+      await getCachedClientAppReleases(db, platform, limit);
+    c.header("X-YG-Cache", cacheHit ? "HIT" : "MISS");
+    return jsonOk(c, { platform, latestRelease, releases }, 200);
+  } catch {
+    return jsonError(c, 500, "internal_error", "查询客户端版本日志失败");
   }
 }
 
@@ -236,64 +1069,221 @@ export async function handleAdminPublishRelease(
 
   const forceUpdate = getBooleanField(req, "forceUpdate") ?? false;
   const isActive = getBooleanField(req, "isActive") ?? true;
-  const id = `rel_${randomHex(8)}`;
-  const db = services.getDb();
 
   try {
-    const inserted = await db.withTransaction(async (tx) => {
-      if (isActive) {
-        await tx.query(
-          `UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE`,
-          [platform]
-        );
-      }
-
-      const res = await tx.query<AppReleaseRow>(
-        `INSERT INTO app_releases (id, platform, version, build, download_url, sha256, release_notes, force_update, is_active, published_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         RETURNING ${APP_RELEASE_SELECT_COLS}`,
-        [
-          id,
-          platform,
-          version,
-          build,
-          downloadUrl,
-          sha256,
-          releaseNotes,
-          forceUpdate,
-          isActive,
-          auth.admin.username,
-        ]
-      );
-      const row = res.rows[0];
-      if (!row) {
-        throw new Error("insert app_release failed");
-      }
-
-      await writeAuditLog(tx, {
-        actorUserId: auth.admin.id,
-        actorType: "admin",
-        actorName: auth.admin.username,
-        action: "admin.release_published",
-        targetType: "release",
-        targetId: row.id,
-        detail: {
-          platform,
-          version,
-          build,
-          forceUpdate,
-          isActive,
-          hasSha256: sha256.length === 64,
-        },
-      });
-
-      return row;
+    const inserted = await insertAppReleaseRecord(services, auth.admin, {
+      platform,
+      version,
+      build,
+      downloadUrl,
+      sha256,
+      releaseNotes,
+      forceUpdate,
+      isActive,
     });
-
-    await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
     return jsonOk(c, { release: appReleaseToView(inserted) }, 201);
   } catch {
     return jsonError(c, 500, "internal_error", "发布客户端更新失败");
+  }
+}
+
+export async function handleAdminFetchGithubLatestRelease(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const tag = c.req.query("tag");
+  const result = await fetchGithubReleaseCandidate(c, services, tag);
+  if (!result.ok) {
+    return jsonError(c, result.status, result.code, result.error);
+  }
+
+  const { asset, ...rest } = result.candidate;
+  return jsonOk(
+    c,
+    {
+      github: {
+        ...rest,
+        asset: {
+          id: asset.id,
+          name: asset.name,
+          size: asset.size,
+          contentType: asset.contentType,
+          r2Filename: asset.r2Filename,
+          r2Mirrored: asset.r2Mirrored,
+        },
+      },
+    },
+    200
+  );
+}
+
+export async function handleAdminPublishGithubRelease(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readJsonObject(c, true);
+  if (!parsed.ok) {
+    return jsonError(c, 400, "bad_request", parsed.error);
+  }
+  const req = parsed.data;
+
+  const platform = normalizePlatform(getStringField(req, "platform") ?? "macos");
+  if (!platform) {
+    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台");
+  }
+
+  const requestedTag = getStringField(req, "tagName");
+  const candidateRes = await fetchGithubReleaseCandidate(
+    c,
+    services,
+    requestedTag
+  );
+  if (!candidateRes.ok) {
+    return jsonError(
+      c,
+      candidateRes.status,
+      candidateRes.code,
+      candidateRes.error
+    );
+  }
+  const candidate = candidateRes.candidate;
+
+  let version = candidate.version;
+  if (req["version"] !== undefined) {
+    const normalized = normalizeReleaseVersion(
+      getStringField(req, "version") ?? ""
+    );
+    if (!normalized) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
+      );
+    }
+    version = normalized;
+  }
+
+  let build = candidate.build;
+  if (req["build"] !== undefined) {
+    const b = getIntField(req, "build");
+    if (b === undefined || b < 1 || b > 999_999) {
+      return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
+    }
+    build = b;
+  }
+
+  let sha256 = candidate.sha256;
+  if (req["sha256"] !== undefined) {
+    const normalized = normalizeReleaseSha256(
+      getStringField(req, "sha256") ?? ""
+    );
+    if (normalized === null) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
+      );
+    }
+    if (normalized) {
+      sha256 = normalized;
+    }
+  }
+
+  let releaseNotes = candidate.releaseNotes;
+  if (req["releaseNotes"] !== undefined) {
+    const notes = (getStringField(req, "releaseNotes") ?? "").trim();
+    if (notes.length > MAX_RELEASE_NOTES_LEN) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
+      );
+    }
+    releaseNotes = notes;
+  }
+
+  const forceUpdate = getBooleanField(req, "forceUpdate") ?? false;
+  const isActive = getBooleanField(req, "isActive") ?? true;
+  const forceMirror = getBooleanField(req, "forceMirror") ?? false;
+
+  const bucket = c.env.RELEASES_BUCKET;
+  let finalDownloadUrl = candidate.downloadUrl;
+  let r2Mirrored = false;
+  let reusedR2Cache = false;
+  let r2Key: string | null = null;
+
+  if (bucket) {
+    const mirrorRes = await mirrorGithubAssetToR2(
+      bucket,
+      services.fetchGithub,
+      candidate,
+      c.env.GITHUB_TOKEN,
+      forceMirror
+    );
+    if (!mirrorRes.ok) {
+      return jsonError(c, mirrorRes.status, "bad_gateway", mirrorRes.error);
+    }
+    r2Mirrored = true;
+    reusedR2Cache = mirrorRes.reusedR2Cache;
+    r2Key = mirrorRes.r2Key;
+    finalDownloadUrl = `${getRequestOrigin(c)}/api/v1/client/release/download/${mirrorRes.r2Key}`;
+  } else {
+    const validated = validateReleaseDownloadUrl(candidate.browserDownloadUrl);
+    if (!validated) {
+      return jsonError(c, 502, "bad_gateway", "GitHub 安装包下载地址无效");
+    }
+    finalDownloadUrl = validated;
+  }
+
+  try {
+    const inserted = await insertAppReleaseRecord(services, auth.admin, {
+      platform,
+      version,
+      build,
+      downloadUrl: finalDownloadUrl,
+      sha256,
+      releaseNotes,
+      forceUpdate,
+      isActive,
+      auditExtra: {
+        source: "github",
+        repo: candidate.repo,
+        tagName: candidate.tagName,
+        r2Mirrored,
+        reusedR2Cache,
+        r2Key,
+      },
+    });
+    return jsonOk(
+      c,
+      {
+        release: appReleaseToView(inserted),
+        github: {
+          repo: candidate.repo,
+          tagName: candidate.tagName,
+          assetName: candidate.asset.name,
+          r2Mirrored,
+          reusedR2Cache,
+          r2Key,
+        },
+      },
+      201
+    );
+  } catch {
+    return jsonError(c, 500, "internal_error", "发布 GitHub 客户端更新失败");
   }
 }
 

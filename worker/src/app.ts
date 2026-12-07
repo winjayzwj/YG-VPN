@@ -37,7 +37,9 @@ import {
   handleAdminDeleteSubscription,
   handleAdminGetSubscription,
   handleAdminGrantAccountSubscription,
+  handleAdminListSubscriptionNodes,
   handleAdminListSubscriptions,
+  handleAdminProbeSubscriptionNodes,
   handleAdminRefreshSubscription,
   handleAdminRevokeAccountSubscription,
   handleAdminUpdateSubscription,
@@ -56,11 +58,14 @@ import {
 } from "./handlers/auth-client.js";
 import {
   handleAdminDeleteRelease,
+  handleAdminFetchGithubLatestRelease,
   handleAdminListReleases,
+  handleAdminPublishGithubRelease,
   handleAdminPublishRelease,
   handleAdminUpdateRelease,
   handleClientDownloadReleaseAsset,
   handleClientGetRelease,
+  handleClientListReleases,
 } from "./handlers/releases.js";
 import { jsonError, scheduleBackground } from "./http.js";
 import { createNodeAgentClient, type NodeAgentClient } from "./node-agent.js";
@@ -72,6 +77,7 @@ export interface AppOptions {
   closeDbPerRequest?: boolean;
   createAgent?: (env: WorkerEnv) => NodeAgentClient;
   subscriptionFetch?: typeof fetch;
+  githubFetch?: typeof fetch;
   probeTcp?: TcpProbeFn;
   now?: () => Date;
   enableRequestLogs?: boolean;
@@ -87,6 +93,7 @@ const KNOWN_API_METHODS: ReadonlyArray<{
   { pattern: /^\/api\/v1\/auth\/logout$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/client\/sync$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/client\/release$/, methods: new Set(["GET"]) },
+  { pattern: /^\/api\/v1\/client\/releases$/, methods: new Set(["GET"]) },
   {
     pattern: /^\/api\/v1\/client\/release\/download\/[^/]+$/,
     methods: new Set(["GET", "HEAD"]),
@@ -122,6 +129,14 @@ const KNOWN_API_METHODS: ReadonlyArray<{
     pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/refresh$/,
     methods: new Set(["POST"]),
   },
+  {
+    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/nodes$/,
+    methods: new Set(["GET"]),
+  },
+  {
+    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/probe$/,
+    methods: new Set(["POST"]),
+  },
   { pattern: /^\/api\/v1\/nodes\/register$/, methods: new Set(["POST"]) },
   { pattern: /^\/api\/v1\/admin\/nodes$/, methods: new Set(["GET", "POST"]) },
   {
@@ -150,6 +165,14 @@ const KNOWN_API_METHODS: ReadonlyArray<{
   { pattern: /^\/api\/v1\/admin\/cache\/stats$/, methods: new Set(["GET"]) },
   { pattern: /^\/api\/v1\/admin\/cache$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/api\/v1\/admin\/releases$/, methods: new Set(["GET", "POST"]) },
+  {
+    pattern: /^\/api\/v1\/admin\/releases\/github-latest$/,
+    methods: new Set(["GET"]),
+  },
+  {
+    pattern: /^\/api\/v1\/admin\/releases\/github-publish$/,
+    methods: new Set(["POST"]),
+  },
   {
     pattern: /^\/api\/v1\/admin\/releases\/[^/]+$/,
     methods: new Set(["PATCH", "DELETE"]),
@@ -210,6 +233,8 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
       },
       fetchSubscription:
         options.subscriptionFetch ?? ((input, init) => fetch(input, init)),
+      fetchGithub:
+        options.githubFetch ?? ((input, init) => fetch(input, init)),
       probeTcp: options.probeTcp ?? defaultTcpProbe,
       now: nowFn,
     };
@@ -306,6 +331,7 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
   app.post("/api/v1/auth/logout", withServices(handleLogout));
   app.get("/api/v1/client/sync", withServices(handleClientSync));
   app.get("/api/v1/client/release", withServices(handleClientGetRelease));
+  app.get("/api/v1/client/releases", withServices(handleClientListReleases));
   app.on(
     ["GET", "HEAD"],
     "/api/v1/client/release/download/:filename",
@@ -362,6 +388,14 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
     "/api/v1/admin/subscriptions/:id/refresh",
     withServices(handleAdminRefreshSubscription)
   );
+  app.get(
+    "/api/v1/admin/subscriptions/:id/nodes",
+    withServices(handleAdminListSubscriptionNodes)
+  );
+  app.post(
+    "/api/v1/admin/subscriptions/:id/probe",
+    withServices(handleAdminProbeSubscriptionNodes)
+  );
   app.delete(
     "/api/v1/admin/subscriptions/:id",
     withServices(handleAdminDeleteSubscription)
@@ -398,6 +432,14 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
   app.get("/api/v1/admin/cache/stats", withServices(handleAdminCacheStats));
   app.delete("/api/v1/admin/cache", withServices(handleAdminPurgeCache));
   app.get("/api/v1/admin/releases", withServices(handleAdminListReleases));
+  app.get(
+    "/api/v1/admin/releases/github-latest",
+    withServices(handleAdminFetchGithubLatestRelease)
+  );
+  app.post(
+    "/api/v1/admin/releases/github-publish",
+    withServices(handleAdminPublishGithubRelease)
+  );
   app.post("/api/v1/admin/releases", withServices(handleAdminPublishRelease));
   app.patch("/api/v1/admin/releases/:id", withServices(handleAdminUpdateRelease));
   app.delete("/api/v1/admin/releases/:id", withServices(handleAdminDeleteRelease));

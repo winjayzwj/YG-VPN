@@ -635,6 +635,12 @@
     busyKeys: new Set(),
     nodeProbeMeta: new Map(),
     nodeDetailAutoProbedIds: new Set(),
+    subNodesCache: new Map(),
+    subProbeResults: new Map(),
+    subNodesDialogFilter: "all",
+    subNodesDialogSort: "default",
+    subNodesDialogSearch: "",
+    subNodesProbeRunId: 0,
     pendingConfirm: null
   };
 
@@ -1916,6 +1922,7 @@
           ? `拉取于 ${formatRelativeTime(sub.lastFetchedAt)}`
           : `更新于 ${formatRelativeTime(sub.updatedAt)}`;
         const metaTitle = formatSubscriptionUrlHost(sub.sourceUrl) || sub.id;
+        const subProbeSummary = summarizeSubscriptionProbeState(sub.id);
 
         return `
           <div class="sub-row ${isDisabled ? "disabled-row" : ""}" role="row">
@@ -1931,9 +1938,10 @@
             </div>
 
             <div class="sub-stats-cell" role="cell">
-              <span class="proto-chip mono">${Number(sub.proxyCount || 0)} 节点</span>
+              <button type="button" class="proto-chip sub-nodes-chip-btn mono" data-open-sub-nodes="${escapeHtml(sub.id)}" title="点击查看全部节点并测试延迟">${Number(sub.proxyCount || 0)} 节点</button>
               <span class="proto-chip mono">${Number(sub.groupCount || 0)} 组</span>
               <span class="proto-chip mono">${Number(sub.ruleCount || 0)} 规则</span>
+              ${subProbeSummary ? `<button type="button" class="sub-latency-summary-chip ${subProbeSummary.cls} mono" data-open-sub-nodes="${escapeHtml(sub.id)}" title="${escapeHtml(subProbeSummary.title)}">${escapeHtml(subProbeSummary.text)}</button>` : ""}
             </div>
 
             <div class="sub-usage-cell" role="cell">
@@ -1977,12 +1985,16 @@
             </div>
 
             <div class="sub-actions-cell" role="cell">
+              <button type="button" class="lg-button" data-size="sm" data-open-sub-nodes="${escapeHtml(sub.id)}" title="查看订阅节点列表并测试延迟">节点延迟</button>
               ${sub.sourceType === "url" ? `<button type="button" class="lg-button" data-size="sm" data-refresh-sub="${escapeHtml(sub.id)}" ${refreshBusy ? 'data-loading="true" disabled' : ""}>${refreshBusy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>拉取中…</span>' : "拉取更新"}</button>` : ""}
               <div class="lg-menu-anchor">
                 <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(moreMenuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(sub.name)} 更多操作">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(moreMenuId)}" role="menu" aria-label="${escapeHtml(sub.name)} 操作菜单">
+                  <button type="button" class="lg-menu-item" role="menuitem" data-open-sub-nodes="${escapeHtml(sub.id)}">
+                    <span class="lg-menu-item-left">查看节点与延迟</span>
+                  </button>
                   <button type="button" class="lg-menu-item" role="menuitem" data-edit-sub="${escapeHtml(sub.id)}">
                     <span class="lg-menu-item-left">编辑 / 查看 YAML</span>
                   </button>
@@ -2026,6 +2038,13 @@
         e.stopPropagation();
         const [accId, subId, menuId] = btn.dataset.subToggleUser.split("|");
         await handleToggleAccountSubscription(accId, subId, menuId);
+      });
+    });
+
+    container.querySelectorAll("[data-open-sub-nodes]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllMenus();
+        openSubscriptionNodesDialog(btn.dataset.openSubNodes);
       });
     });
 
@@ -2139,6 +2158,8 @@
         }
         affectedUsers = Number(res?.affectedUsers || 0);
       }
+      state.subNodesCache.delete(sub.id);
+      state.subProbeResults.delete(sub.id);
       state.busyKeys.delete(key);
       renderAll();
       notify(
@@ -2173,9 +2194,719 @@
         }
       }
     }
+    state.subNodesCache.delete(sub.id);
+    state.subProbeResults.delete(sub.id);
     renderAll();
     notify(`已删除订阅「${sub.name}」`);
   }
+
+  // ================================================================
+  // Dialog 3.6: Subscription Proxy Nodes & Latency Probe
+  // ================================================================
+  const subNodesDialog = document.getElementById("sub-nodes-dialog");
+  const subNodesTitleEl = document.getElementById("sub-nodes-dialog-title");
+  const subNodesSourceBadgeEl = document.getElementById("sub-nodes-source-badge");
+  const subNodesCountBadgeEl = document.getElementById("sub-nodes-count-badge");
+  const subNodesBestBadgeEl = document.getElementById("sub-nodes-best-badge");
+  const subNodesSummaryMetaEl = document.getElementById("sub-nodes-summary-meta");
+  const subNodesProgressTrackEl = document.getElementById("sub-nodes-progress-track");
+  const subNodesProgressFillEl = document.getElementById("sub-nodes-progress-fill");
+  const subNodesProbeAllBtn = document.getElementById("sub-nodes-probe-all-btn");
+  const subNodesSearchInput = document.getElementById("sub-nodes-search");
+  const subNodesFilterSeg = document.getElementById("sub-nodes-filter-seg");
+  const subNodesSortSeg = document.getElementById("sub-nodes-sort-seg");
+  const subNodesListEl = document.getElementById("sub-nodes-list");
+
+  const SUB_NODE_UDP_PROTOCOLS = new Set(["hysteria", "hysteria2", "hy2", "tuic", "wireguard", "wg"]);
+
+  function parseDemoSubscriptionProxies(rawYaml) {
+    const text = String(rawYaml || "").replace(/\r\n/g, "\n");
+    const lines = text.split("\n");
+    const items = [];
+    let inProxies = false;
+    let current = null;
+    const flush = () => {
+      if (current && (current.name || current.server)) {
+        const typeLower = (current.type || "").toLowerCase();
+        if (typeLower !== "direct" && typeLower !== "reject") {
+          const udpOnly = SUB_NODE_UDP_PROTOCOLS.has(typeLower) || current.network === "udp";
+          const port = Number.isInteger(current.port) ? current.port : null;
+          const server = current.server || "";
+          const probeable = !udpOnly && Boolean(server) && port !== null;
+          items.push({
+            index: items.length,
+            name: current.name || server || `节点 #${items.length + 1}`,
+            type: typeLower || "unknown",
+            protocol: (typeLower || "PROXY").toUpperCase(),
+            server,
+            port,
+            target: server && port !== null ? `${server}:${port}` : server || null,
+            udpOnly,
+            probeable,
+            skipReason: udpOnly
+              ? "UDP 协议暂不支持控制面 TCP 测速"
+              : probeable
+                ? null
+                : "未配置有效的服务器地址或端口"
+          });
+        }
+      }
+      current = null;
+    };
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (!rawLine.startsWith(" ") && !rawLine.startsWith("\t") && !trimmed.startsWith("-")) {
+        flush();
+        inProxies = /^proxies\s*:/i.test(trimmed);
+        continue;
+      }
+      if (!inProxies) continue;
+      if (/^-\s*\{.*\}$/.test(trimmed)) {
+        flush();
+        const inner = trimmed.slice(trimmed.indexOf("{") + 1, trimmed.lastIndexOf("}"));
+        const draft = { name: "", type: "", server: "", port: null, network: "" };
+        for (const pair of inner.split(",")) {
+          const idx = pair.indexOf(":");
+          if (idx <= 0) continue;
+          const k = pair.slice(0, idx).trim().toLowerCase().replace(/^["']|["']$/g, "");
+          const v = pair.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+          if (k === "name") draft.name = v;
+          else if (k === "type") draft.type = v.toLowerCase();
+          else if (k === "server") draft.server = v;
+          else if (k === "port" && /^\d+$/.test(v)) draft.port = Number(v);
+          else if (k === "network") draft.network = v.toLowerCase();
+        }
+        current = draft;
+        flush();
+        continue;
+      }
+      if (/^-\s+/.test(trimmed)) {
+        flush();
+        current = { name: "", type: "", server: "", port: null, network: "" };
+        const body = trimmed.replace(/^-\s+/, "");
+        const idx = body.indexOf(":");
+        if (idx > 0) {
+          const k = body.slice(0, idx).trim().toLowerCase();
+          const v = body.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+          if (k === "name") current.name = v;
+        }
+        continue;
+      }
+      if (current) {
+        const idx = trimmed.indexOf(":");
+        if (idx > 0) {
+          const k = trimmed.slice(0, idx).trim().toLowerCase();
+          const v = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+          if (k === "name" && !current.name) current.name = v;
+          else if (k === "type" && !current.type) current.type = v.toLowerCase();
+          else if (k === "server" && !current.server) current.server = v;
+          else if (k === "port" && current.port === null && /^\d+$/.test(v)) current.port = Number(v);
+          else if (k === "network" && !current.network) current.network = v.toLowerCase();
+        }
+      }
+    }
+    flush();
+    return items;
+  }
+
+  function summarizeSubscriptionProbeState(subId) {
+    const resultMap = state.subProbeResults.get(subId);
+    if (!resultMap || resultMap.size === 0) return null;
+    let okCount = 0;
+    let timeoutCount = 0;
+    let bestMs = null;
+    for (const r of resultMap.values()) {
+      if (r.skipped) continue;
+      if (r.ok && r.latencyMs != null && r.latencyMs >= 0) {
+        okCount += 1;
+        if (bestMs === null || r.latencyMs < bestMs) {
+          bestMs = r.latencyMs;
+        }
+      } else if (r.latencyMs === -1) {
+        timeoutCount += 1;
+      }
+    }
+    const testedCount = okCount + timeoutCount;
+    if (testedCount === 0) return null;
+    if (bestMs !== null) {
+      const cls = bestMs <= 1000 ? "" : "is-warn";
+      return {
+        text: `最快 ${bestMs} ms · ${okCount}/${testedCount} 可用`,
+        cls,
+        title: `本次会话已测试 ${testedCount} 个节点：${okCount} 个可用，${timeoutCount} 个超时，最低延迟 ${bestMs} ms。点击查看详情`
+      };
+    }
+    return {
+      text: `0/${testedCount} 可用`,
+      cls: "is-bad",
+      title: `本次会话已测试 ${testedCount} 个节点，全部超时。点击查看详情`
+    };
+  }
+
+  function getActiveSubNodesEntry(subId) {
+    return state.subNodesCache.get(subId) || null;
+  }
+
+  function getFilteredSubNodes(subId) {
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry) return [];
+    const results = state.subProbeResults.get(subId) || new Map();
+    const q = state.subNodesDialogSearch.trim().toLowerCase();
+    const filter = state.subNodesDialogFilter;
+
+    let list = entry.nodes.filter((n) => {
+      if (q) {
+        const hay = `${n.name} ${n.protocol} ${n.type} ${n.target || n.server || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      const res = results.get(n.index);
+      if (filter === "ok") {
+        return Boolean(res && res.ok && res.latencyMs != null && res.latencyMs >= 0);
+      }
+      if (filter === "timeout") {
+        return Boolean(res && !res.skipped && !res.ok);
+      }
+      if (filter === "untested") {
+        return n.probeable && !res;
+      }
+      return true;
+    });
+
+    if (state.subNodesDialogSort === "latency") {
+      list = [...list].sort((a, b) => {
+        const ra = results.get(a.index);
+        const rb = results.get(b.index);
+        const rank = (node, r) => {
+          if (r && r.ok && r.latencyMs != null && r.latencyMs >= 0) return r.latencyMs;
+          if (!node.probeable) return 900_000;
+          if (r && !r.ok) return 800_000;
+          return 700_000;
+        };
+        const diff = rank(a, ra) - rank(b, rb);
+        return diff !== 0 ? diff : a.index - b.index;
+      });
+    }
+    return list;
+  }
+
+  function renderSubNodeLatencyButtonHTML(subId, node) {
+    const probing = state.busyKeys.has(`sub-node-probe:${subId}:${node.index}`);
+    if (probing) {
+      return `
+        <button type="button" class="ms-badge ms-badge-btn is-probing mono" data-probe-sub-node="${node.index}" disabled aria-busy="true" title="正在测试节点延迟…">
+          <span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>
+          <span>测速中</span>
+        </button>
+      `;
+    }
+    if (!node.probeable) {
+      const label = node.udpOnly ? "仅 UDP" : "不可测";
+      const tip = node.skipReason || "该节点不支持控制面 TCP 测速";
+      return `<span class="ms-badge muted mono" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+    }
+    const results = state.subProbeResults.get(subId);
+    const res = results ? results.get(node.index) : null;
+    if (!res) {
+      return `
+        <button type="button" class="ms-badge ms-badge-btn muted mono" data-probe-sub-node="${node.index}" title="点击发起控制面 TCP 测速">
+          <span>未测试</span>
+          ${PROBE_ICON_SVG}
+        </button>
+      `;
+    }
+    const badge = getLatencyBadge({ latencyMs: res.latencyMs }, { preferLatency: true });
+    const timePart = res.probedAt ? formatLocalDateTime(res.probedAt) : "";
+    const tip = res.ok && res.latencyMs != null
+      ? `最近测速：${res.latencyMs} ms · TCP ${res.target || node.target || ""}${timePart ? `\n时间：${timePart}` : ""}\n点击重新测试`
+      : `最近测速：${res.error || "连接超时"} · TCP ${res.target || node.target || ""}${timePart ? `\n时间：${timePart}` : ""}\n点击重新测试`;
+    return `
+      <button type="button" class="ms-badge ms-badge-btn ${badge.cls} mono" data-probe-sub-node="${node.index}" title="${escapeHtml(tip)}">
+        <span>${escapeHtml(badge.text)}</span>
+        ${PROBE_ICON_SVG}
+      </button>
+    `;
+  }
+
+  function updateSubNodesDialogSummary(subId, progress) {
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry) return;
+    const results = state.subProbeResults.get(subId) || new Map();
+    let okCount = 0;
+    let timeoutCount = 0;
+    let bestMs = null;
+    let bestName = "";
+
+    for (const node of entry.nodes) {
+      const r = results.get(node.index);
+      if (!r || r.skipped) continue;
+      if (r.ok && r.latencyMs != null && r.latencyMs >= 0) {
+        okCount += 1;
+        if (bestMs === null || r.latencyMs < bestMs) {
+          bestMs = r.latencyMs;
+          bestName = node.name;
+        }
+      } else if (!r.ok) {
+        timeoutCount += 1;
+      }
+    }
+
+    const testedCount = okCount + timeoutCount;
+    const isProbingAll = state.busyKeys.has(`sub-probe-all:${subId}`);
+
+    if (subNodesBestBadgeEl) {
+      if (isProbingAll && bestMs === null) {
+        subNodesBestBadgeEl.className = "ms-badge is-probing mono";
+        subNodesBestBadgeEl.innerHTML = '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>测速中…</span>';
+      } else if (bestMs !== null) {
+        const badge = getLatencyBadge({ latencyMs: bestMs }, { preferLatency: true });
+        subNodesBestBadgeEl.className = `ms-badge ${badge.cls} mono`;
+        subNodesBestBadgeEl.textContent = `最快 ${bestMs} ms`;
+      } else if (testedCount > 0) {
+        subNodesBestBadgeEl.className = "ms-badge red mono";
+        subNodesBestBadgeEl.textContent = "全部超时";
+      } else {
+        subNodesBestBadgeEl.className = "ms-badge muted mono";
+        subNodesBestBadgeEl.textContent = "未测试";
+      }
+    }
+
+    if (subNodesSummaryMetaEl) {
+      const baseParts = [`共 ${entry.nodes.length} 个节点`, `可测 ${entry.probeableCount}`];
+      if (entry.udpOnlyCount > 0) {
+        baseParts.push(`仅 UDP ${entry.udpOnlyCount}`);
+      }
+      if (isProbingAll && progress) {
+        baseParts.push(`正在测速 ${progress.done} / ${progress.total}`);
+      }
+      if (testedCount > 0) {
+        baseParts.push(`可用 ${okCount}`);
+        if (timeoutCount > 0) baseParts.push(`超时 ${timeoutCount}`);
+        if (bestName) baseParts.push(`最优：${bestName}`);
+      } else if (!isProbingAll) {
+        baseParts.push("点击单节点延迟徽章或右侧按钮开始测速");
+      }
+      subNodesSummaryMetaEl.textContent = baseParts.join(" · ");
+    }
+
+    if (subNodesProgressTrackEl && subNodesProgressFillEl) {
+      if (isProbingAll && progress && progress.total > 0) {
+        subNodesProgressTrackEl.hidden = false;
+        const pct = Math.min(100, Math.round((progress.done / progress.total) * 100));
+        subNodesProgressFillEl.style.width = `${pct}%`;
+      } else {
+        subNodesProgressTrackEl.hidden = true;
+        subNodesProgressFillEl.style.width = "0%";
+      }
+    }
+
+    if (subNodesProbeAllBtn) {
+      if (isProbingAll) {
+        subNodesProbeAllBtn.disabled = false;
+        subNodesProbeAllBtn.dataset.variant = "ghost";
+        subNodesProbeAllBtn.innerHTML = '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>停止测速</span>';
+      } else {
+        subNodesProbeAllBtn.disabled = entry.probeableCount === 0;
+        subNodesProbeAllBtn.dataset.variant = "filled";
+        subNodesProbeAllBtn.innerHTML = "<span>测试全部延迟</span>";
+      }
+    }
+  }
+
+  function renderSubNodesList(subId) {
+    if (!subNodesListEl) return;
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry) {
+      subNodesListEl.innerHTML = '<div class="empty-state">正在加载订阅节点…</div>';
+      return;
+    }
+    if (entry.nodes.length === 0) {
+      subNodesListEl.innerHTML = '<div class="empty-state">该订阅未解析到代理节点（可能仅包含远程 proxy-providers）</div>';
+      return;
+    }
+    const rows = getFilteredSubNodes(subId);
+    if (rows.length === 0) {
+      subNodesListEl.innerHTML = '<div class="empty-state">没有匹配的节点</div>';
+      return;
+    }
+    subNodesListEl.innerHTML = rows.map((node) => `
+      <div class="sub-node-row" data-sub-node-index="${node.index}" role="row">
+        <div class="sub-node-name-cell" role="cell" title="${escapeHtml(node.name)}">
+          <span class="sub-node-idx mono">${node.index + 1}</span>
+          <span class="sub-node-name">${escapeHtml(node.name)}</span>
+        </div>
+        <div class="sub-node-proto-cell" role="cell">
+          <span class="proto-chip mono">${escapeHtml(node.protocol)}</span>
+        </div>
+        <div class="sub-node-target-cell mono" role="cell" title="${escapeHtml(node.target || "—")}">
+          ${escapeHtml(node.target || "—")}
+        </div>
+        <div class="sub-node-latency-cell" role="cell">
+          ${renderSubNodeLatencyButtonHTML(subId, node)}
+        </div>
+      </div>
+    `).join("");
+  }
+
+  function updateSubNodeLatencyCells(subId, indices) {
+    if (!subNodesDialog?.open || subNodesDialog.dataset.subId !== subId) return;
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry) return;
+    if (state.subNodesDialogSort === "latency" || state.subNodesDialogFilter !== "all") {
+      renderSubNodesList(subId);
+      return;
+    }
+    for (const idx of indices) {
+      const node = entry.nodes[idx];
+      if (!node) continue;
+      const row = subNodesListEl?.querySelector(`.sub-node-row[data-sub-node-index="${idx}"]`);
+      const cell = row?.querySelector(".sub-node-latency-cell");
+      if (cell) {
+        cell.innerHTML = renderSubNodeLatencyButtonHTML(subId, node);
+      }
+    }
+  }
+
+  async function loadSubscriptionNodes(sub) {
+    const cached = state.subNodesCache.get(sub.id);
+    if (cached && cached.contentHash === (sub.contentHash || "")) {
+      return cached;
+    }
+
+    let entry;
+    if (state.mode === "demo") {
+      const nodes = parseDemoSubscriptionProxies(sub.rawYaml || "");
+      entry = {
+        contentHash: sub.contentHash || "",
+        nodes,
+        totalParsed: nodes.length,
+        probeableCount: nodes.filter((n) => n.probeable).length,
+        udpOnlyCount: nodes.filter((n) => n.udpOnly).length,
+        maxBatchSize: 10
+      };
+    } else {
+      const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(sub.id)}/nodes`);
+      const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+      entry = {
+        contentHash: sub.contentHash || "",
+        nodes,
+        totalParsed: Number(res?.totalParsed ?? nodes.length),
+        probeableCount: Number(res?.probeableCount ?? nodes.filter((n) => n.probeable).length),
+        udpOnlyCount: Number(res?.udpOnlyCount ?? nodes.filter((n) => n.udpOnly).length),
+        maxBatchSize: Math.max(1, Math.min(10, Number(res?.maxBatchSize ?? 10)))
+      };
+    }
+
+    state.subNodesCache.set(sub.id, entry);
+    return entry;
+  }
+
+  async function probeSubNodesBatch(subId, indices, peerIndexGroupsByTarget) {
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry || indices.length === 0) return [];
+
+    const touchedIndices = [];
+    for (const idx of indices) {
+      const node = entry.nodes[idx];
+      if (!node) continue;
+      const group = peerIndexGroupsByTarget && node.target
+        ? (peerIndexGroupsByTarget.get(node.target.toLowerCase()) || [idx])
+        : [idx];
+      for (const memberIdx of group) {
+        state.busyKeys.add(`sub-node-probe:${subId}:${memberIdx}`);
+        touchedIndices.push(memberIdx);
+      }
+    }
+    updateSubNodeLatencyCells(subId, touchedIndices);
+
+    try {
+      let results;
+      if (state.mode === "demo") {
+        await new Promise((resolve) => setTimeout(resolve, 220 + Math.floor(Math.random() * 220)));
+        const nowIso = new Date().toISOString();
+        results = indices.map((idx) => {
+          const node = entry.nodes[idx];
+          if (!node || !node.probeable) {
+            return {
+              index: idx,
+              name: node?.name || "",
+              ok: false,
+              skipped: true,
+              latencyMs: null,
+              target: node?.target || null,
+              protocol: node?.protocol || "PROXY",
+              method: "tcp",
+              error: node?.skipReason || "不支持 TCP 测速",
+              probedAt: nowIso
+            };
+          }
+          const ms = 38 + ((idx * 37) % 180) + Math.floor(Math.random() * 25);
+          return {
+            index: idx,
+            name: node.name,
+            ok: true,
+            skipped: false,
+            latencyMs: ms,
+            target: node.target,
+            protocol: node.protocol,
+            method: "tcp",
+            error: null,
+            probedAt: nowIso
+          };
+        });
+      } else {
+        const res = await apiRequest(`/api/v1/admin/subscriptions/${encodeURIComponent(subId)}/probe`, {
+          method: "POST",
+          body: { indices }
+        });
+        results = Array.isArray(res?.results) ? res.results : [];
+      }
+
+      let map = state.subProbeResults.get(subId);
+      if (!map) {
+        map = new Map();
+        state.subProbeResults.set(subId, map);
+      }
+
+      for (const r of results) {
+        map.set(r.index, r);
+        const node = entry.nodes[r.index];
+        if (peerIndexGroupsByTarget && node?.target) {
+          const peers = peerIndexGroupsByTarget.get(node.target.toLowerCase()) || [];
+          for (const peerIdx of peers) {
+            if (peerIdx === r.index) continue;
+            const peerNode = entry.nodes[peerIdx];
+            if (!peerNode || !peerNode.probeable) continue;
+            map.set(peerIdx, {
+              ...r,
+              index: peerIdx,
+              name: peerNode.name,
+              protocol: peerNode.protocol
+            });
+          }
+        }
+      }
+      return results;
+    } finally {
+      for (const memberIdx of touchedIndices) {
+        state.busyKeys.delete(`sub-node-probe:${subId}:${memberIdx}`);
+      }
+      updateSubNodeLatencyCells(subId, touchedIndices);
+    }
+  }
+
+  async function probeSingleSubNode(subId, index) {
+    if (state.busyKeys.has(`sub-node-probe:${subId}:${index}`)) return;
+    try {
+      await probeSubNodesBatch(subId, [index], null);
+      if (subNodesDialog?.open && subNodesDialog.dataset.subId === subId) {
+        updateSubNodesDialogSummary(subId, null);
+      }
+      renderSubscriptionsTable();
+    } catch (err) {
+      if (err?.status !== 401 && subNodesSummaryMetaEl && subNodesDialog?.open && subNodesDialog.dataset.subId === subId) {
+        subNodesSummaryMetaEl.textContent = err?.message || "测试节点延迟失败";
+      }
+    }
+  }
+
+  async function toggleProbeAllSubNodes(subId) {
+    const busyKey = `sub-probe-all:${subId}`;
+    if (state.busyKeys.has(busyKey)) {
+      state.subNodesProbeRunId += 1;
+      state.busyKeys.delete(busyKey);
+      updateSubNodesDialogSummary(subId, null);
+      return;
+    }
+
+    const entry = getActiveSubNodesEntry(subId);
+    if (!entry) return;
+    const probeableNodes = entry.nodes.filter((n) => n.probeable);
+    if (probeableNodes.length === 0) return;
+
+    // Group probeable nodes by target host:port to avoid redundant probes.
+    const groupsByTarget = new Map();
+    const representativeIndices = [];
+    for (const node of probeableNodes) {
+      const targetKey = (node.target || `${node.server}:${node.port}`).toLowerCase();
+      let group = groupsByTarget.get(targetKey);
+      if (!group) {
+        group = [];
+        groupsByTarget.set(targetKey, group);
+        representativeIndices.push(node.index);
+      }
+      group.push(node.index);
+    }
+
+    const batchSize = Math.min(8, entry.maxBatchSize || 8);
+    const batches = [];
+    for (let i = 0; i < representativeIndices.length; i += batchSize) {
+      batches.push(representativeIndices.slice(i, i + batchSize));
+    }
+
+    const runId = ++state.subNodesProbeRunId;
+    state.busyKeys.add(busyKey);
+    let doneNodes = 0;
+    const totalNodes = probeableNodes.length;
+    updateSubNodesDialogSummary(subId, { done: 0, total: totalNodes });
+
+    const CONCURRENCY = 2;
+    let cursor = 0;
+
+    async function runWorker() {
+      while (cursor < batches.length) {
+        if (state.subNodesProbeRunId !== runId) break;
+        const batch = batches[cursor++];
+        if (!batch) continue;
+        try {
+          await probeSubNodesBatch(subId, batch, groupsByTarget);
+        } catch (err) {
+          if (err?.status === 401) {
+            state.subNodesProbeRunId += 1;
+            break;
+          }
+        }
+        let batchCovered = 0;
+        for (const repIdx of batch) {
+          const node = entry.nodes[repIdx];
+          const targetKey = node?.target ? node.target.toLowerCase() : "";
+          batchCovered += targetKey ? (groupsByTarget.get(targetKey)?.length || 1) : 1;
+        }
+        doneNodes = Math.min(totalNodes, doneNodes + batchCovered);
+        if (subNodesDialog?.open && subNodesDialog.dataset.subId === subId) {
+          updateSubNodesDialogSummary(subId, { done: doneNodes, total: totalNodes });
+        }
+      }
+    }
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, batches.length) }, () => runWorker())
+      );
+    } finally {
+      if (state.subNodesProbeRunId === runId) {
+        state.busyKeys.delete(busyKey);
+      }
+      if (subNodesDialog?.open && subNodesDialog.dataset.subId === subId) {
+        updateSubNodesDialogSummary(subId, null);
+        renderSubNodesList(subId);
+      }
+      renderSubscriptionsTable();
+    }
+  }
+
+  async function openSubscriptionNodesDialog(subId) {
+    if (!subNodesDialog) return;
+    const sub = state.subscriptions.find((s) => s.id === subId);
+    if (!sub) return;
+    if (subNodesDialog.hasAttribute("data-closing")) {
+      subNodesDialog.removeAttribute("data-closing");
+      if (subNodesDialog.open) subNodesDialog.close();
+    }
+
+    // Cancel any previous subscription probe loop if switching subscriptions.
+    if (subNodesDialog.dataset.subId && subNodesDialog.dataset.subId !== sub.id) {
+      state.subNodesProbeRunId += 1;
+      state.busyKeys.delete(`sub-probe-all:${subNodesDialog.dataset.subId}`);
+    }
+
+    subNodesDialog.dataset.subId = sub.id;
+    state.subNodesDialogFilter = "all";
+    state.subNodesDialogSort = "default";
+    state.subNodesDialogSearch = "";
+    if (subNodesSearchInput) subNodesSearchInput.value = "";
+    subNodesFilterSeg?.querySelectorAll("[data-sub-node-filter]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.subNodeFilter === "all"));
+    });
+    subNodesSortSeg?.querySelectorAll("[data-sub-node-sort]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.subNodeSort === "default"));
+    });
+
+    if (subNodesTitleEl) subNodesTitleEl.textContent = sub.name || sub.id;
+    if (subNodesSourceBadgeEl) {
+      subNodesSourceBadgeEl.className = `sub-source-badge ${sub.sourceType || "upload"}`;
+      subNodesSourceBadgeEl.textContent = SUB_SOURCE_LABELS[sub.sourceType] || sub.sourceType || "上传文件";
+    }
+    if (subNodesCountBadgeEl) subNodesCountBadgeEl.textContent = `${Number(sub.proxyCount || 0)} 节点`;
+    if (subNodesBestBadgeEl) {
+      subNodesBestBadgeEl.className = "ms-badge muted mono";
+      subNodesBestBadgeEl.textContent = "加载中";
+    }
+    if (subNodesSummaryMetaEl) subNodesSummaryMetaEl.textContent = "正在读取订阅节点列表…";
+    if (subNodesProgressTrackEl) subNodesProgressTrackEl.hidden = true;
+    if (subNodesProbeAllBtn) {
+      subNodesProbeAllBtn.disabled = true;
+      subNodesProbeAllBtn.dataset.variant = "filled";
+      subNodesProbeAllBtn.innerHTML = "<span>测试全部延迟</span>";
+    }
+    if (subNodesListEl) subNodesListEl.innerHTML = '<div class="empty-state">正在解析订阅节点…</div>';
+
+    if (!subNodesDialog.open) subNodesDialog.showModal();
+
+    try {
+      const entry = await loadSubscriptionNodes(sub);
+      if (!subNodesDialog.open || subNodesDialog.dataset.subId !== sub.id) return;
+      if (subNodesCountBadgeEl) subNodesCountBadgeEl.textContent = `${entry.nodes.length} 节点`;
+      updateSubNodesDialogSummary(sub.id, null);
+      renderSubNodesList(sub.id);
+    } catch (err) {
+      if (!subNodesDialog.open || subNodesDialog.dataset.subId !== sub.id) return;
+      if (subNodesSummaryMetaEl) subNodesSummaryMetaEl.textContent = err?.message || "读取订阅节点失败";
+      if (subNodesListEl) subNodesListEl.innerHTML = `<div class="empty-state">${escapeHtml(err?.message || "读取订阅节点失败")}</div>`;
+    }
+  }
+
+  subNodesProbeAllBtn?.addEventListener("click", () => {
+    const subId = subNodesDialog?.dataset.subId;
+    if (subId) toggleProbeAllSubNodes(subId);
+  });
+
+  subNodesSearchInput?.addEventListener("input", () => {
+    state.subNodesDialogSearch = subNodesSearchInput.value || "";
+    const subId = subNodesDialog?.dataset.subId;
+    if (subId) renderSubNodesList(subId);
+  });
+
+  subNodesFilterSeg?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sub-node-filter]");
+    if (!btn) return;
+    state.subNodesDialogFilter = btn.dataset.subNodeFilter || "all";
+    subNodesFilterSeg.querySelectorAll("[data-sub-node-filter]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b === btn));
+    });
+    const subId = subNodesDialog?.dataset.subId;
+    if (subId) renderSubNodesList(subId);
+  });
+
+  subNodesSortSeg?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sub-node-sort]");
+    if (!btn) return;
+    state.subNodesDialogSort = btn.dataset.subNodeSort || "default";
+    subNodesSortSeg.querySelectorAll("[data-sub-node-sort]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b === btn));
+    });
+    const subId = subNodesDialog?.dataset.subId;
+    if (subId) renderSubNodesList(subId);
+  });
+
+  subNodesListEl?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-probe-sub-node]");
+    if (!btn) return;
+    const subId = subNodesDialog?.dataset.subId;
+    const idx = Number(btn.dataset.probeSubNode);
+    if (subId && Number.isInteger(idx)) {
+      probeSingleSubNode(subId, idx);
+    }
+  });
+
+  subNodesDialog?.addEventListener("close", () => {
+    const subId = subNodesDialog.dataset.subId;
+    if (subId) {
+      state.subNodesProbeRunId += 1;
+      state.busyKeys.delete(`sub-probe-all:${subId}`);
+    }
+    delete subNodesDialog.dataset.subId;
+  });
 
   const PROBE_ICON_SVG = '<svg class="ms-probe-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
 
@@ -3680,12 +4411,128 @@
   const releaseDialog = document.getElementById("release-dialog");
   const releaseForm = document.getElementById("release-form");
   const releaseFormError = document.getElementById("release-form-error");
+  const releaseGithubBanner = document.getElementById("rel-github-banner");
+  const releaseGithubTitle = document.getElementById("rel-github-title");
+  const releaseGithubSub = document.getElementById("rel-github-sub");
+  const releaseGithubRefetchBtn = document.getElementById("btn-rel-github-refetch");
+  let releaseGithubDraft = null;
+  let releaseGithubFetchSeq = 0;
+
+  function formatAssetSizeMB(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return "";
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function setReleaseGithubBannerState(kind, title, sub) {
+    if (!releaseGithubBanner) return;
+    releaseGithubBanner.hidden = false;
+    releaseGithubBanner.classList.remove("ok", "warn");
+    if (kind === "ok" || kind === "warn") {
+      releaseGithubBanner.classList.add(kind);
+    }
+    if (releaseGithubTitle) releaseGithubTitle.textContent = title || "";
+    if (releaseGithubSub) {
+      releaseGithubSub.textContent = sub || "";
+      releaseGithubSub.hidden = !sub;
+    }
+  }
+
+  function applyGithubCandidateToForm(gh) {
+    releaseGithubDraft = gh;
+    document.getElementById("rel-version").value = gh.version || "";
+    document.getElementById("rel-build").value = String(gh.build || 1);
+    document.getElementById("rel-download-url").value = gh.downloadUrl || "";
+    document.getElementById("rel-sha256").value = gh.sha256 || "";
+    document.getElementById("rel-notes").value = gh.releaseNotes || "";
+
+    const submitBtn = document.getElementById("release-submit-btn");
+    if (submitBtn && !document.getElementById("rel-id").value.trim()) {
+      submitBtn.textContent = `一键发布 v${gh.version}`;
+    }
+
+    const sizeLabel = formatAssetSizeMB(gh.asset?.size);
+    const titleParts = [`GitHub 最新 ${gh.tagName || `v${gh.version}`}`];
+    if (gh.asset?.name) {
+      titleParts.push(sizeLabel ? `${gh.asset.name} (${sizeLabel})` : gh.asset.name);
+    }
+    const subParts = ["已自动填充版本、校验与说明"];
+    if (gh.hasR2Bucket) {
+      subParts.push(gh.asset?.r2Mirrored ? "安装包已在 R2 缓存（可直接秒发）" : "点击发布时自动同步安装包至 R2");
+    }
+    if (gh.alreadyPublished) {
+      subParts.push("该版本号已发布过，再次发布将覆盖为最新推送");
+    }
+    setReleaseGithubBannerState("ok", titleParts.join(" · "), subParts.join(" · "));
+  }
+
+  async function fetchGithubLatestIntoReleaseDialog() {
+    const seq = ++releaseGithubFetchSeq;
+    releaseGithubDraft = null;
+    releaseFormError.textContent = "";
+    setReleaseGithubBannerState("loading", "正在自动拉取 GitHub 最新版本与配置…", "拉取完成后将自动填充版本号、安装包链接、SHA-256 与更新说明");
+    if (releaseGithubRefetchBtn) {
+      setButtonLoading(releaseGithubRefetchBtn, true, "拉取中…");
+    }
+    try {
+      let gh;
+      if (state.mode === "demo") {
+        await new Promise((r) => setTimeout(r, 220));
+        const nextBuild = Math.max(1, ...state.releases.map((r) => Number(r.build) || 0)) + 1;
+        gh = {
+          repo: "winjayzwj/YG-VPN",
+          tagName: "v1.0.3",
+          version: "1.0.3",
+          build: nextBuild,
+          downloadUrl: `${window.location.origin}/api/v1/client/release/download/YG-VPN-v1.0.3-macOS-arm64.dmg`,
+          sha256: "9c56bf89b8f2923cb5b89556cbef3cb8141bb75f4ade961ac58f0e8c5fbd624e",
+          releaseNotes: "- 新增订阅管理与公司导入按人下发\n- 新增代理组业务分类、测速与热切换\n- 全量配置持久化与重启记忆",
+          hasR2Bucket: true,
+          alreadyPublished: state.releases.some((r) => r.version === "1.0.3"),
+          asset: {
+            name: "YG-VPN-macOS-arm64.dmg",
+            size: 34766955,
+            r2Filename: "YG-VPN-v1.0.3-macOS-arm64.dmg",
+            r2Mirrored: false
+          }
+        };
+      } else {
+        const data = await apiRequest("/api/v1/admin/releases/github-latest");
+        gh = data.github;
+      }
+
+      if (seq !== releaseGithubFetchSeq || !releaseDialog.open || document.getElementById("rel-id").value.trim()) {
+        return;
+      }
+      if (!gh || !gh.version) {
+        throw new Error("未获取到有效的 GitHub Release 配置");
+      }
+      applyGithubCandidateToForm(gh);
+    } catch (err) {
+      if (seq !== releaseGithubFetchSeq || !releaseDialog.open || document.getElementById("rel-id").value.trim()) {
+        return;
+      }
+      releaseGithubDraft = null;
+      setReleaseGithubBannerState(
+        "warn",
+        "自动拉取 GitHub 失败（仍可手工填写发布）",
+        err?.message || "请检查网络或确认 Worker 已配置 GITHUB_TOKEN"
+      );
+    } finally {
+      if (releaseGithubRefetchBtn) {
+        setButtonLoading(releaseGithubRefetchBtn, false);
+      }
+    }
+  }
 
   function openReleaseDialog(rel) {
     releaseFormError.textContent = "";
+    releaseGithubFetchSeq++;
+    releaseGithubDraft = null;
     const isEdit = Boolean(rel);
     document.getElementById("release-dialog-title").textContent = isEdit ? `编辑版本 v${rel.version}` : "推送客户端新版本";
-    document.getElementById("release-submit-btn").textContent = isEdit ? "保存修改" : "推送更新";
+    document.getElementById("release-submit-btn").textContent = isEdit ? "保存修改" : "一键发布";
     document.getElementById("rel-id").value = isEdit ? rel.id : "";
     document.getElementById("rel-version").value = isEdit ? rel.version : "";
     const nextBuild = isEdit
@@ -3697,12 +4544,73 @@
     document.getElementById("rel-notes").value = isEdit ? (rel.releaseNotes || "") : "";
     document.getElementById("rel-active").checked = isEdit ? Boolean(rel.isActive) : true;
     document.getElementById("rel-force").checked = isEdit ? Boolean(rel.forceUpdate) : false;
+    if (releaseGithubBanner) {
+      releaseGithubBanner.hidden = isEdit;
+    }
     releaseDialog.showModal();
-    document.getElementById("rel-version").focus();
+    if (isEdit) {
+      document.getElementById("rel-version").focus();
+    } else {
+      fetchGithubLatestIntoReleaseDialog();
+    }
+  }
+
+  async function quickPublishGithubLatest() {
+    const btn = document.getElementById("btn-github-quick-publish");
+    if (!btn || btn.disabled) return;
+    setButtonLoading(btn, true, "正在同步 GitHub…");
+    try {
+      if (state.mode === "demo") {
+        await new Promise((r) => setTimeout(r, 350));
+        const list = demoStore.releases || (demoStore.releases = []);
+        list.forEach((r) => { r.isActive = false; });
+        const nextBuild = Math.max(1, ...list.map((r) => Number(r.build) || 0)) + 1;
+        const created = {
+          id: `rel_demo_${Date.now().toString(36)}`,
+          platform: "macos",
+          version: "1.0.3",
+          build: nextBuild,
+          downloadUrl: `${window.location.origin}/api/v1/client/release/download/YG-VPN-v1.0.3-macOS-arm64.dmg`,
+          sha256: "9c56bf89b8f2923cb5b89556cbef3cb8141bb75f4ade961ac58f0e8c5fbd624e",
+          releaseNotes: "- 新增订阅管理与公司导入按人下发\n- 新增代理组业务分类、测速与热切换",
+          forceUpdate: false,
+          isActive: true,
+          publishedBy: state.currentUser?.username || "winjay",
+          publishedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+        list.unshift(created);
+        state.releases = [...list];
+        renderReleases();
+        notify(`已从 GitHub 一键发布 v${created.version}（Build ${created.build}）`);
+        return;
+      }
+
+      const data = await apiRequest("/api/v1/admin/releases/github-publish", {
+        method: "POST",
+        body: { platform: "macos", isActive: true, forceUpdate: false }
+      });
+      await loadReleases(true);
+      renderReleases();
+      const rel = data.release;
+      const gh = data.github;
+      const mirrorTip = gh?.r2Mirrored
+        ? (gh.reusedR2Cache ? " · R2 命中缓存" : " · 安装包已同步至 R2")
+        : "";
+      notify(`已从 GitHub 一键发布 v${rel?.version || ""}（Build ${rel?.build || 1}）${mirrorTip}`);
+    } catch (err) {
+      if (err?.status !== 401) {
+        notify(err?.message || "从 GitHub 一键发布失败");
+      }
+    } finally {
+      setButtonLoading(btn, false);
+    }
   }
 
   document.getElementById("btn-add-release")?.addEventListener("click", () => openReleaseDialog(null));
+  document.getElementById("btn-github-quick-publish")?.addEventListener("click", () => quickPublishGithubLatest());
   document.getElementById("btn-refresh-releases")?.addEventListener("click", () => loadReleases(false));
+  releaseGithubRefetchBtn?.addEventListener("click", () => fetchGithubLatestIntoReleaseDialog());
 
   releaseForm?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -3729,10 +4637,21 @@
       return;
     }
 
+    const useGithubMirrorPublish =
+      !id &&
+      Boolean(releaseGithubDraft) &&
+      downloadUrl === releaseGithubDraft.downloadUrl;
+
     const submitBtn = document.getElementById("release-submit-btn");
-    setButtonLoading(submitBtn, true, id ? "保存中…" : "推送中…");
+    const loadingText = id
+      ? "保存中…"
+      : useGithubMirrorPublish && releaseGithubDraft?.hasR2Bucket && !releaseGithubDraft?.asset?.r2Mirrored
+        ? "同步安装包并发布…"
+        : "发布中…";
+    setButtonLoading(submitBtn, true, loadingText);
     try {
       const payload = { platform: "macos", version, build, downloadUrl, sha256, releaseNotes, forceUpdate, isActive };
+      let mirrorTip = "";
       if (state.mode === "demo") {
         const list = demoStore.releases || (demoStore.releases = []);
         if (isActive) list.forEach((r) => { r.isActive = false; });
@@ -3752,13 +4671,31 @@
       } else if (id) {
         await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(id)}`, { method: "PATCH", body: payload });
         await loadReleases(true);
+      } else if (useGithubMirrorPublish) {
+        const res = await apiRequest("/api/v1/admin/releases/github-publish", {
+          method: "POST",
+          body: {
+            platform: "macos",
+            tagName: releaseGithubDraft.tagName,
+            version,
+            build,
+            sha256,
+            releaseNotes,
+            forceUpdate,
+            isActive
+          }
+        });
+        if (res?.github?.r2Mirrored) {
+          mirrorTip = res.github.reusedR2Cache ? "（R2 命中缓存）" : "（安装包已同步至 R2）";
+        }
+        await loadReleases(true);
       } else {
         await apiRequest("/api/v1/admin/releases", { method: "POST", body: payload });
         await loadReleases(true);
       }
       renderReleases();
       releaseDialog.close();
-      notify(isActive ? `已向客户端推送 v${version}` : `已保存版本 v${version}`);
+      notify(isActive ? `已向客户端推送 v${version}${mirrorTip}` : `已保存版本 v${version}${mirrorTip}`);
     } catch (err) {
       releaseFormError.textContent = err.message || "提交版本信息失败";
     } finally {
@@ -5284,6 +6221,8 @@
           }
           affectedUsers = Number(res?.affectedUsers || 0);
         }
+        state.subNodesCache.delete(editingId);
+        state.subProbeResults.delete(editingId);
         closeDialogSmooth(subDialog);
         renderAll();
         notify(

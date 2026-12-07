@@ -28,6 +28,11 @@ import {
   validatePublicHttpUrl,
   type PublicHttpUrlValidationResult,
 } from "../net-guard.js";
+import {
+  MAX_SUBSCRIPTION_PROBE_BATCH,
+  extractSubscriptionProxies,
+  probeSubscriptionProxies,
+} from "../node-probe.js";
 import type {
   AdminSubscriptionDetailView,
   AdminSubscriptionView,
@@ -38,6 +43,7 @@ import type {
 } from "../types.js";
 import {
   dedupeStrings,
+  formatRFC3339,
   isValidUUID,
   stripBom,
 } from "../validation.js";
@@ -612,6 +618,168 @@ export async function handleAdminGetSubscription(
   } catch {
     return jsonError(c, 500, "internal_error", "查询订阅详情失败");
   }
+}
+
+// GET /api/v1/admin/subscriptions/:id/nodes
+export async function handleAdminListSubscriptionNodes(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const subId = (c.req.param("id") ?? "").trim();
+  const idErr = validateSubscriptionId(subId);
+  if (idErr) {
+    return jsonError(c, 400, "bad_request", idErr);
+  }
+
+  const db = services.getDb();
+  let row: SubscriptionRow | undefined;
+  try {
+    const res = await db.query<SubscriptionRow>(
+      `SELECT ${SUBSCRIPTION_FULL_COLS} FROM subscriptions WHERE id = $1`,
+      [subId]
+    );
+    row = res.rows[0];
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取订阅节点失败");
+  }
+  if (!row) {
+    return jsonError(c, 404, "not_found", "订阅不存在");
+  }
+
+  const nodes = extractSubscriptionProxies(row.raw_yaml);
+  const probeableCount = nodes.filter((n) => n.probeable).length;
+  const udpOnlyCount = nodes.filter((n) => n.udpOnly).length;
+
+  return jsonOk(
+    c,
+    {
+      subscription: {
+        id: row.id,
+        name: row.name,
+        sourceType: row.source_type,
+        status: row.status,
+        proxyCount: Number(row.proxy_count ?? 0),
+        groupCount: Number(row.group_count ?? 0),
+        ruleCount: Number(row.rule_count ?? 0),
+        updatedAt: formatRFC3339(row.updated_at),
+      },
+      nodes,
+      totalParsed: nodes.length,
+      probeableCount,
+      udpOnlyCount,
+      maxBatchSize: MAX_SUBSCRIPTION_PROBE_BATCH,
+    },
+    200
+  );
+}
+
+// POST /api/v1/admin/subscriptions/:id/probe
+export async function handleAdminProbeSubscriptionNodes(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const subId = (c.req.param("id") ?? "").trim();
+  const idErr = validateSubscriptionId(subId);
+  if (idErr) {
+    return jsonError(c, 400, "bad_request", idErr);
+  }
+
+  const parsedBody = await readJsonObject(c, true);
+  if (!parsedBody.ok) {
+    return jsonError(c, 400, "bad_request", parsedBody.error);
+  }
+  const req = parsedBody.data;
+
+  let requestedIndices: number[] | undefined;
+  if (req["indices"] !== undefined) {
+    if (!Array.isArray(req["indices"])) {
+      return jsonError(c, 400, "bad_request", "indices 须为非负整数数组");
+    }
+    const cleanIndices: number[] = [];
+    const seen = new Set<number>();
+    for (const item of req["indices"]) {
+      if (
+        typeof item !== "number" ||
+        !Number.isInteger(item) ||
+        item < 0
+      ) {
+        return jsonError(c, 400, "bad_request", "indices 中的节点索引须为非负整数");
+      }
+      if (!seen.has(item)) {
+        seen.add(item);
+        cleanIndices.push(item);
+      }
+    }
+    if (cleanIndices.length === 0) {
+      return jsonError(c, 400, "bad_request", "请至少指定一个待探测的节点索引");
+    }
+    if (cleanIndices.length > MAX_SUBSCRIPTION_PROBE_BATCH) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        `单次最多探测 ${MAX_SUBSCRIPTION_PROBE_BATCH} 个节点`
+      );
+    }
+    requestedIndices = cleanIndices;
+  }
+
+  const db = services.getDb();
+  let row: SubscriptionRow | undefined;
+  try {
+    const res = await db.query<SubscriptionRow>(
+      `SELECT ${SUBSCRIPTION_FULL_COLS} FROM subscriptions WHERE id = $1`,
+      [subId]
+    );
+    row = res.rows[0];
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取订阅节点失败");
+  }
+  if (!row) {
+    return jsonError(c, 404, "not_found", "订阅不存在");
+  }
+
+  const nodes = extractSubscriptionProxies(row.raw_yaml);
+  const indicesToProbe =
+    requestedIndices !== undefined
+      ? requestedIndices
+      : nodes
+          .filter((n) => n.probeable)
+          .slice(0, MAX_SUBSCRIPTION_PROBE_BATCH)
+          .map((n) => n.index);
+
+  if (requestedIndices !== undefined) {
+    for (const idx of requestedIndices) {
+      if (idx >= nodes.length) {
+        return jsonError(c, 400, "bad_request", `节点索引 ${idx} 超出订阅节点范围`);
+      }
+    }
+  }
+
+  const results = await probeSubscriptionProxies(nodes, indicesToProbe, {
+    probeTcp: services.probeTcp,
+    now: services.now,
+  });
+
+  return jsonOk(
+    c,
+    {
+      subscriptionId: row.id,
+      results,
+      probedAt: formatRFC3339(services.now()),
+    },
+    200
+  );
 }
 
 // POST /api/v1/admin/subscriptions

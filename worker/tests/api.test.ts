@@ -17,6 +17,7 @@ import {
 import { createNodeAgentClient } from "../src/node-agent.js";
 import {
   extractNodeProbeTargets,
+  extractSubscriptionProxies,
   isPublicProbeHost,
   type TcpProbeFn,
 } from "../src/node-probe.js";
@@ -4152,6 +4153,178 @@ rules:
       (renameWithLegacy.json["subscription"] as Record<string, unknown>)["name"]
     ).toBe("主力远程订阅-再次改名");
     expect(h.db.state.subscriptions).toHaveLength(countWithLegacy);
+  });
+
+  it("extracts subscription proxies safely (block + flow YAML) and supports batched admin latency probing with host:port dedupe, UDP/SSRF skips, and method guards", async () => {
+    const sampleSubYaml = `
+proxies:
+  - name: "🇭🇰 香港 01"
+    type: vless
+    server: 198.51.100.10
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    ws-opts:
+      path: /ws
+      headers:
+        Host: inner.should.not.override
+  - {name: "🇭🇰 香港 02 (复用入口)", type: trojan, server: 198.51.100.10, port: 443, password: "super-secret-password"}
+  - {name: "🇯🇵 日本 HY2", type: hysteria2, server: 198.51.100.20, port: 443, password: "hy2-secret"}
+  - name: "内网 SSRF 测试"
+    type: vmess
+    server: 127.0.0.1
+    port: 8080
+    uuid: 99999999-8888-7777-6666-555555555555
+  - name: "直连忽略"
+    type: direct
+  - {name: "🇺🇸 美国 超时", type: ss, server: 203.0.113.55, port: 8388, password: "ss-secret"}
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies: ["🇭🇰 香港 01", "🇭🇰 香港 02 (复用入口)"]
+rules:
+  - MATCH,Proxies
+`;
+
+    // Pure extraction checks: never exposes secrets, filters direct/reject, marks UDP & private IP unprobeable
+    const extracted = extractSubscriptionProxies(sampleSubYaml);
+    expect(extracted).toHaveLength(5);
+    expect(JSON.stringify(extracted)).not.toContain("super-secret-password");
+    expect(JSON.stringify(extracted)).not.toContain("11111111-2222-3333");
+    expect(extracted[0]).toMatchObject({
+      index: 0,
+      name: "🇭🇰 香港 01",
+      protocol: "VLESS",
+      server: "198.51.100.10",
+      port: 443,
+      target: "198.51.100.10:443",
+      udpOnly: false,
+      probeable: true,
+    });
+    expect(extracted[2]).toMatchObject({
+      index: 2,
+      name: "🇯🇵 日本 HY2",
+      udpOnly: true,
+      probeable: false,
+    });
+    expect(extracted[3]).toMatchObject({
+      index: 3,
+      name: "内网 SSRF 测试",
+      udpOnly: false,
+      probeable: false,
+    });
+
+    const probeCalls: string[] = [];
+    const h = makeHarness(
+      {},
+      {
+        probeTcp: async (hostname, port) => {
+          probeCalls.push(`${hostname}:${port}`);
+          if (hostname === "198.51.100.10" && port === 443) {
+            return { ok: true, latencyMs: 42 };
+          }
+          return { ok: false, latencyMs: null, error: "连接超时" };
+        },
+      }
+    );
+
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    const createSub = await h.req("POST", "/api/v1/admin/subscriptions", {
+      headers: { Cookie: cookie },
+      body: {
+        name: "测速测试订阅",
+        sourceType: "paste",
+        rawYaml: sampleSubYaml,
+      },
+    });
+    expect(createSub.status).toBe(201);
+    const subId = String(
+      (createSub.json["subscription"] as Record<string, unknown>)["id"]
+    );
+
+    // 405 method guard checks
+    const badNodesMethod = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${subId}/nodes`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(badNodesMethod.status).toBe(405);
+    const badProbeMethod = await h.req(
+      "GET",
+      `/api/v1/admin/subscriptions/${subId}/probe`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(badProbeMethod.status).toBe(405);
+
+    // GET /nodes returns parsed sanitized nodes
+    const nodesRes = await h.req(
+      "GET",
+      `/api/v1/admin/subscriptions/${subId}/nodes`,
+      { headers: { Cookie: cookie } }
+    );
+    expect(nodesRes.status).toBe(200);
+    expect(nodesRes.json["totalParsed"]).toBe(5);
+    expect(nodesRes.json["probeableCount"]).toBe(3);
+    expect(nodesRes.json["udpOnlyCount"]).toBe(1);
+
+    // POST /probe deduplicates identical server:port within batch and skips UDP & private IP
+    const probeRes = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${subId}/probe`,
+      {
+        headers: { Cookie: cookie },
+        body: { indices: [0, 1, 2, 3, 4] },
+      }
+    );
+    expect(probeRes.status).toBe(200);
+    // Only 2 real TCP probes fired: 198.51.100.10:443 (shared by 0 & 1) and 203.0.113.55:8388 (index 4)
+    expect(probeCalls.sort()).toEqual([
+      "198.51.100.10:443",
+      "203.0.113.55:8388",
+    ]);
+    const results = probeRes.json["results"] as Array<Record<string, unknown>>;
+    expect(results).toHaveLength(5);
+    expect(results[0]).toMatchObject({ index: 0, ok: true, skipped: false, latencyMs: 42 });
+    expect(results[1]).toMatchObject({ index: 1, ok: true, skipped: false, latencyMs: 42 });
+    expect(results[2]).toMatchObject({ index: 2, ok: false, skipped: true, latencyMs: null });
+    expect(results[3]).toMatchObject({ index: 3, ok: false, skipped: true, latencyMs: null });
+    expect(results[4]).toMatchObject({ index: 4, ok: false, skipped: false, latencyMs: -1 });
+
+    // Batch limit & out-of-range index validation
+    const tooManyRes = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${subId}/probe`,
+      {
+        headers: { Cookie: cookie },
+        body: { indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
+      }
+    );
+    expect(tooManyRes.status).toBe(400);
+
+    const outOfRangeRes = await h.req(
+      "POST",
+      `/api/v1/admin/subscriptions/${subId}/probe`,
+      {
+        headers: { Cookie: cookie },
+        body: { indices: [99] },
+      }
+    );
+    expect(outOfRangeRes.status).toBe(400);
   });
 });
 

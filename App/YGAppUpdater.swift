@@ -79,6 +79,12 @@ private struct YGClientReleaseResponse: Decodable {
     let latestRelease: YGAppReleasePayload?
 }
 
+private struct YGClientReleaseListResponse: Decodable {
+    let platform: String?
+    let latestRelease: YGAppReleasePayload?
+    let releases: [YGAppReleasePayload]?
+}
+
 enum YGAppUpdateError: LocalizedError {
     case invalidDownloadURL
     case downloadFailed(String)
@@ -200,6 +206,10 @@ final class YGAppUpdater: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var isChecking = false
     @Published private(set) var lastCheckedAt: Date?
+    @Published private(set) var releaseHistory: [YGAppReleasePayload] = []
+    @Published private(set) var isLoadingHistory = false
+    @Published private(set) var historyError: String?
+    @Published private(set) var lastHistoryFetchedAt: Date?
 
     var onRequestTerminate: (() -> Void)?
 
@@ -292,6 +302,79 @@ final class YGAppUpdater: ObservableObject {
             phase = .available(release)
         } else {
             phase = .idle
+        }
+    }
+
+    func isInstalledVersion(_ release: YGAppReleasePayload) -> Bool {
+        YGAppVersionComparator.ParsedVersion(release.version)
+            == YGAppVersionComparator.ParsedVersion(currentVersion)
+    }
+
+    func isNewerThanInstalled(_ release: YGAppReleasePayload) -> Bool {
+        YGAppVersionComparator.isNewer(
+            remoteVersion: release.version,
+            remoteBuild: release.build,
+            localVersion: currentVersion,
+            localBuild: currentBuild
+        )
+    }
+
+    func fetchReleaseHistory(serverURL: String) async {
+        guard !isLoadingHistory else { return }
+        isLoadingHistory = true
+        defer {
+            isLoadingHistory = false
+            lastCheckedAt = Date()
+        }
+
+        guard let normalized = try? YGAuthClient.normalizeServerURL(serverURL),
+              let listURL = URL(string: "\(normalized)/api/v1/client/releases?platform=macos&limit=30") else {
+            historyError = "控制面服务器地址无效，无法拉取版本日志。"
+            return
+        }
+
+        var request = URLRequest(url: listURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 12
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                historyError = "无法连接控制面服务器。"
+                return
+            }
+
+            if (200...299).contains(http.statusCode) {
+                let decoded = try JSONDecoder().decode(YGClientReleaseListResponse.self, from: data)
+                releaseHistory = decoded.releases ?? (decoded.latestRelease.map { [$0] } ?? [])
+                historyError = nil
+                lastHistoryFetchedAt = Date()
+                applyServerRelease(decoded.latestRelease)
+                return
+            }
+
+            // Backward-compatible fallback for older control planes that only expose /api/v1/client/release.
+            if http.statusCode == 404,
+               let fallbackURL = URL(string: "\(normalized)/api/v1/client/release?platform=macos") {
+                var fallbackReq = URLRequest(url: fallbackURL)
+                fallbackReq.httpMethod = "GET"
+                fallbackReq.timeoutInterval = 12
+                fallbackReq.cachePolicy = .reloadIgnoringLocalCacheData
+                let (fbData, fbResp) = try await URLSession.shared.data(for: fallbackReq)
+                if let fbHTTP = fbResp as? HTTPURLResponse, (200...299).contains(fbHTTP.statusCode) {
+                    let decoded = try JSONDecoder().decode(YGClientReleaseResponse.self, from: fbData)
+                    releaseHistory = decoded.latestRelease.map { [$0] } ?? []
+                    historyError = nil
+                    lastHistoryFetchedAt = Date()
+                    applyServerRelease(decoded.latestRelease)
+                    return
+                }
+            }
+
+            historyError = "拉取版本日志失败（HTTP \(http.statusCode)）。"
+        } catch {
+            historyError = "拉取版本日志失败：\(error.localizedDescription)"
         }
     }
 
@@ -897,5 +980,321 @@ struct YGAppUpdateSheet: View {
             return "\(r) / \(t) (\(Int((progress * 100).rounded()))%)"
         }
         return r
+    }
+}
+
+// MARK: - Release Notes / Version Changelog View
+
+struct YGReleaseNotesView: View {
+    @ObservedObject var updater: YGAppUpdater
+    let serverURL: String
+    let onOpenUpdateSheet: () -> Void
+
+    @Environment(\.ygTheme) private var ygTheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let publishDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .autoupdatingCurrent
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let syncTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.timeZone = .autoupdatingCurrent
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            currentVersionBanner
+
+            if let error = updater.historyError {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.yg(11.5))
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("重试") {
+                        Task { await updater.fetchReleaseHistory(serverURL: serverURL) }
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(YGAuthPalette.redSoft)
+                )
+            }
+
+            if updater.isLoadingHistory && updater.releaseHistory.isEmpty {
+                VStack(spacing: 10) {
+                    if !reduceMotion {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text("正在拉取版本日志…")
+                        .font(.yg(12.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 40)
+            } else if updater.releaseHistory.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    Text("暂无版本日志")
+                        .font(.yg(13.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("管理后台在「版本推送」中发布新版本后，版本号与更新说明会同步展示在这里。")
+                        .font(.yg(12))
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 36)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(updater.releaseHistory) { release in
+                            releaseCard(release)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            let needsInitialLoad = updater.releaseHistory.isEmpty
+            let isStale = updater.lastHistoryFetchedAt.map { Date().timeIntervalSince($0) > 30 } ?? true
+            if needsInitialLoad || isStale {
+                Task { await updater.fetchReleaseHistory(serverURL: serverURL) }
+            }
+        }
+    }
+
+    private var currentVersionBanner: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill((updater.activeRelease != nil ? ygTheme.accent : YGPalette.connected).opacity(0.13))
+                    .frame(width: 32, height: 32)
+                Image(systemName: updater.activeRelease != nil ? "arrow.down.circle.fill" : "checkmark.seal.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(updater.activeRelease != nil ? ygTheme.accent : YGPalette.connected)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("当前版本 v\(updater.currentVersion)")
+                        .font(.yg(13, weight: .semibold))
+                        .monospacedDigit()
+                    Text("Build \(updater.currentBuild)")
+                        .font(.ygMono(10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(YGGlassTokens.wellBackground))
+                }
+                if let latest = updater.activeRelease {
+                    Text("检测到新版本 v\(latest.version) (Build \(latest.build))，可立即升级")
+                        .font(.yg(11.5))
+                        .foregroundStyle(ygTheme.accentInk)
+                } else if let fetchedAt = updater.lastHistoryFetchedAt {
+                    Text("已是最新版本 · 同步于 \(Self.syncTimeFormatter.string(from: fetchedAt))")
+                        .font(.yg(11.5))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("与管理后台「版本推送」记录保持同步")
+                        .font(.yg(11.5))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if updater.activeRelease != nil {
+                Button(updateActionTitle) {
+                    onOpenUpdateSheet()
+                }
+                .buttonStyle(YGProminentButtonStyle(compact: true))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .modifier(YGCard(radius: 12))
+    }
+
+    private var updateActionTitle: String {
+        switch updater.phase {
+        case .downloading(_, let progress, _, let total):
+            return total > 0 ? "下载中 \(Int((progress * 100).rounded()))%" : "下载中…"
+        case .verifying:
+            return "校验中…"
+        case .installing:
+            return "安装中…"
+        case .failed:
+            return "重试更新"
+        case .available, .idle:
+            return "立即更新"
+        }
+    }
+
+    private func releaseCard(_ release: YGAppReleasePayload) -> some View {
+        let isCurrent = updater.isInstalledVersion(release)
+        let isNewerActive = release.isActive && updater.isNewerThanInstalled(release)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Text("v\(release.version)")
+                    .font(.yg(14, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isNewerActive ? ygTheme.accentInk : Color.primary)
+
+                Text("Build \(release.build)")
+                    .font(.ygMono(10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(YGGlassTokens.wellBackground))
+
+                if isCurrent {
+                    badgePill("当前版本", fg: YGPalette.connected, bg: YGAuthPalette.greenSoft)
+                }
+
+                if release.isActive {
+                    badgePill("最新推送", fg: ygTheme.accentInk, bg: ygTheme.accent.opacity(0.13))
+                }
+
+                if release.forceUpdate {
+                    badgePill("重要更新", fg: YGAuthPalette.amber, bg: YGAuthPalette.amberSoft)
+                }
+
+                Spacer(minLength: 6)
+
+                if let formattedDate = Self.formatPublishDate(release.publishedAt) {
+                    Text(formattedDate)
+                        .font(.yg(11))
+                        .monospacedDigit()
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Rectangle()
+                .fill(YGGlassTokens.hairline)
+                .frame(height: 1)
+
+            releaseNotesBody(release.releaseNotes)
+
+            if isNewerActive {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("更新至 v\(release.version)") {
+                        updater.applyServerRelease(release)
+                        onOpenUpdateSheet()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(YGCard(radius: 12, selected: isNewerActive))
+    }
+
+    private func badgePill(_ text: String, fg: Color, bg: Color) -> some View {
+        Text(text)
+            .font(.yg(10, weight: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(bg))
+            .fixedSize()
+    }
+
+    @ViewBuilder
+    private func releaseNotesBody(_ raw: String) -> some View {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            Text("暂无更新说明")
+                .font(.yg(12))
+                .foregroundStyle(.tertiary)
+        } else {
+            let lines = trimmed
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .components(separatedBy: "\n")
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    let clean = line.trimmingCharacters(in: .whitespaces)
+                    if clean.isEmpty {
+                        Spacer().frame(height: 3)
+                    } else if let heading = Self.stripHeadingPrefix(clean) {
+                        Text(heading)
+                            .font(.yg(12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.top, 2)
+                            .textSelection(.enabled)
+                    } else if let bullet = Self.stripBulletPrefix(clean) {
+                        HStack(alignment: .top, spacing: 7) {
+                            Circle()
+                                .fill(ygTheme.accent.opacity(0.75))
+                                .frame(width: 4.5, height: 4.5)
+                                .padding(.top, 6)
+                            Text(bullet)
+                                .font(.yg(12.5))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        Text(clean)
+                            .font(.yg(12.5))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private static func stripHeadingPrefix(_ line: String) -> String? {
+        for prefix in ["### ", "## ", "# "] {
+            if line.hasPrefix(prefix) {
+                let text = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : text
+            }
+        }
+        return nil
+    }
+
+    private static func stripBulletPrefix(_ line: String) -> String? {
+        for prefix in ["- ", "* ", "• "] {
+            if line.hasPrefix(prefix) {
+                let text = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : text
+            }
+        }
+        return nil
+    }
+
+    private static func formatPublishDate(_ raw: String?) -> String? {
+        guard let raw, let date = YGAuthClient.parseISO8601(raw) else { return nil }
+        return publishDateFormatter.string(from: date)
     }
 }

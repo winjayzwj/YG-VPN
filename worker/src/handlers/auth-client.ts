@@ -170,6 +170,7 @@ export interface RuntimeServices {
   getTokens(): TokenManager;
   getAgent(): NodeAgentClient;
   fetchSubscription: typeof fetch;
+  fetchGithub: typeof fetch;
   probeTcp: TcpProbeFn;
   now(): Date;
 }

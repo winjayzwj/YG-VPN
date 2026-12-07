@@ -353,10 +353,12 @@ struct YGAppReleasePayload: Codable, Equatable, Identifiable, Sendable {
     let sha256: String
     let releaseNotes: String
     let forceUpdate: Bool
+    let isActive: Bool
     let publishedAt: String?
+    let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, platform, version, build, downloadUrl, sha256, releaseNotes, forceUpdate, publishedAt
+        case id, platform, version, build, downloadUrl, sha256, releaseNotes, forceUpdate, isActive, publishedAt, updatedAt
     }
 
     init(
@@ -368,7 +370,9 @@ struct YGAppReleasePayload: Codable, Equatable, Identifiable, Sendable {
         sha256: String = "",
         releaseNotes: String = "",
         forceUpdate: Bool = false,
-        publishedAt: String? = nil
+        isActive: Bool = true,
+        publishedAt: String? = nil,
+        updatedAt: String? = nil
     ) {
         self.id = id
         self.platform = platform
@@ -378,7 +382,9 @@ struct YGAppReleasePayload: Codable, Equatable, Identifiable, Sendable {
         self.sha256 = sha256
         self.releaseNotes = releaseNotes
         self.forceUpdate = forceUpdate
+        self.isActive = isActive
         self.publishedAt = publishedAt
+        self.updatedAt = updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -391,7 +397,9 @@ struct YGAppReleasePayload: Codable, Equatable, Identifiable, Sendable {
         self.sha256 = try container.decodeIfPresent(String.self, forKey: .sha256) ?? ""
         self.releaseNotes = try container.decodeIfPresent(String.self, forKey: .releaseNotes) ?? ""
         self.forceUpdate = try container.decodeIfPresent(Bool.self, forKey: .forceUpdate) ?? false
+        self.isActive = try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? true
         self.publishedAt = try container.decodeIfPresent(String.self, forKey: .publishedAt)
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 }
 

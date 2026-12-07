@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { hashPassword } from "../src/crypto.js";
-import type { WorkerEnv } from "../src/types.js";
+import type { R2ReleaseBucket, R2ReleaseObject, WorkerEnv } from "../src/types.js";
 import { InMemoryControlPlaneDb } from "./mock-db.js";
 
 const BASE_URL = "https://vpn-control.example.com";
@@ -271,6 +271,9 @@ describe("Client App Release Push API", () => {
             }),
           };
         },
+        async put() {
+          return null;
+        },
       },
     };
     const db = new InMemoryControlPlaneDb();
@@ -328,5 +331,479 @@ describe("Client App Release Push API", () => {
       env
     );
     expect(badMethodRes.status).toBe(405);
+  });
+
+  it("auto-fetches latest GitHub release metadata, mirrors DMG to R2 stripping auth on redirect, and one-click publishes", async () => {
+    const dmgBytes = new TextEncoder().encode("real-macos-arm64-dmg-payload-v1.0.3");
+    const r2Store = new Map<
+      string,
+      {
+        bytes: Uint8Array;
+        contentType?: string;
+        customMetadata?: Record<string, string>;
+      }
+    >();
+
+    const bucket: R2ReleaseBucket = {
+      async head(key: string): Promise<R2ReleaseObject | null> {
+        const item = r2Store.get(key);
+        if (!item) return null;
+        return {
+          key,
+          size: item.bytes.byteLength,
+          httpEtag: `"etag-${key}"`,
+          httpMetadata: { contentType: item.contentType },
+          customMetadata: item.customMetadata,
+        };
+      },
+      async get(key: string): Promise<R2ReleaseObject | null> {
+        const item = r2Store.get(key);
+        if (!item) return null;
+        return {
+          key,
+          size: item.bytes.byteLength,
+          httpEtag: `"etag-${key}"`,
+          httpMetadata: { contentType: item.contentType },
+          customMetadata: item.customMetadata,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(item.bytes);
+              controller.close();
+            },
+          }),
+        };
+      },
+      async put(key, value, options): Promise<R2ReleaseObject | null> {
+        let bytes: Uint8Array = new Uint8Array(0);
+        if (value instanceof ReadableStream) {
+          const reader = value.getReader();
+          const chunks: Uint8Array[] = [];
+          let total = 0;
+          while (true) {
+            const { done, value: chunk } = await reader.read();
+            if (done) break;
+            chunks.push(chunk);
+            total += chunk.byteLength;
+          }
+          bytes = new Uint8Array(total);
+          let offset = 0;
+          for (const c of chunks) {
+            bytes.set(c, offset);
+            offset += c.byteLength;
+          }
+        } else if (typeof value === "string") {
+          bytes = new TextEncoder().encode(value);
+        }
+        r2Store.set(key, {
+          bytes,
+          contentType: options?.httpMetadata?.contentType,
+          customMetadata: options?.customMetadata,
+        });
+        return {
+          key,
+          size: bytes.byteLength,
+          httpMetadata: options?.httpMetadata,
+          customMetadata: options?.customMetadata,
+        };
+      },
+    };
+
+    let s3DownloadCount = 0;
+    let sawAuthOnS3 = false;
+    const digestSha =
+      "9c56bf89b8f2923cb5b89556cbef3cb8141bb75f4ade961ac58f0e8c5fbd624e";
+
+    const githubFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      if (url === "https://api.github.com/repos/winjayzwj/YG-VPN/releases/latest") {
+        expect(headers.get("authorization")).toBe("Bearer ghp_test_readonly_token");
+        return new Response(
+          JSON.stringify({
+            tag_name: "v1.0.3",
+            name: "YG VPN v1.0.3 (Build 7)",
+            body: "## 更新内容\n- 新增订阅与代理组\n- 自动拉取 GitHub 一键发布\n\n### 发版文件\n| 文件 | SHA-256 |\n|---|---|\n| `YG-VPN-macOS-arm64.dmg` | `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` |",
+            draft: false,
+            prerelease: false,
+            html_url: "https://github.com/winjayzwj/YG-VPN/releases/tag/v1.0.3",
+            published_at: "2026-12-07T08:00:00Z",
+            assets: [
+              {
+                id: 9001,
+                name: "YG-VPN-macOS-arm64.app.zip",
+                size: 31_000_000,
+                content_type: "application/zip",
+                digest: `sha256:${"b".repeat(64)}`,
+                url: "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/9001",
+                browser_download_url: "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.3/YG-VPN-macOS-arm64.app.zip",
+              },
+              {
+                id: 9002,
+                name: "YG-VPN-macOS-arm64.dmg",
+                size: dmgBytes.byteLength,
+                content_type: "application/x-apple-diskimage",
+                digest: `sha256:${digestSha}`,
+                url: "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/9002",
+                browser_download_url: "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.3/YG-VPN-macOS-arm64.dmg",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url === "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/9002") {
+        expect(headers.get("authorization")).toBe("Bearer ghp_test_readonly_token");
+        expect(headers.get("accept")).toBe("application/octet-stream");
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "https://objects.githubusercontent.com/signed/v1.0.3/YG-VPN-macOS-arm64.dmg?sig=ok",
+          },
+        });
+      }
+
+      if (url === "https://objects.githubusercontent.com/signed/v1.0.3/YG-VPN-macOS-arm64.dmg?sig=ok") {
+        s3DownloadCount += 1;
+        if (headers.has("authorization")) {
+          sawAuthOnS3 = true;
+        }
+        return new Response(dmgBytes, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/x-apple-diskimage",
+            "Content-Length": String(dmgBytes.byteLength),
+          },
+        });
+      }
+
+      return new Response("not found", { status: 404 });
+    };
+
+    const db = new InMemoryControlPlaneDb();
+    const env: WorkerEnv = {
+      YG_TOKEN_SECRET: "yg-test-token-secret-at-least-32-chars!!",
+      ADMIN_BOOTSTRAP_TOKEN: "bootstrap-one-time-token-123456",
+      GITHUB_REPO: "winjayzwj/YG-VPN",
+      GITHUB_TOKEN: "ghp_test_readonly_token",
+      RELEASES_BUCKET: bucket,
+    };
+    const app = createApp({
+      createDb: () => db,
+      closeDbPerRequest: false,
+      githubFetch,
+      enableRequestLogs: false,
+    });
+
+    const initRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/bootstrap-init`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Token": env.ADMIN_BOOTSTRAP_TOKEN!,
+        },
+        body: JSON.stringify({
+          username: "admin",
+          email: "admin@example.com",
+          password: "AdminPassword123!",
+        }),
+      }),
+      env
+    );
+    expect(initRes.status).toBe(201);
+
+    const loginRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          identifier: "admin",
+          password: "AdminPassword123!",
+          clientType: "web-admin",
+        }),
+      }),
+      env
+    );
+    const adminCookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+    // 1. Auto-fetch latest GitHub release config
+    const latestRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-latest`, {
+        method: "GET",
+        headers: { Cookie: adminCookie },
+      }),
+      env
+    );
+    expect(latestRes.status).toBe(200);
+    const latestJson = (await latestRes.json()) as {
+      github: Record<string, unknown>;
+    };
+    expect(latestJson.github["version"]).toBe("1.0.3");
+    expect(latestJson.github["build"]).toBe(7);
+    // Must prefer native asset.digest over stale body table hash
+    expect(latestJson.github["sha256"]).toBe(digestSha);
+    expect(latestJson.github["sha256Source"]).toBe("digest");
+    expect(latestJson.github["downloadUrl"]).toBe(
+      `${BASE_URL}/api/v1/client/release/download/YG-VPN-v1.0.3-macOS-arm64.dmg`
+    );
+    expect(String(latestJson.github["releaseNotes"])).toContain("新增订阅与代理组");
+    expect(String(latestJson.github["releaseNotes"])).not.toContain("发版文件");
+    expect((latestJson.github["asset"] as Record<string, unknown>)["r2Mirrored"]).toBe(false);
+
+    // 2. One-click publish from GitHub (mirrors DMG into R2 + publishes release)
+    const pub1Res = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-publish`, {
+        method: "POST",
+        headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env
+    );
+    expect(pub1Res.status).toBe(201);
+    const pub1Json = (await pub1Res.json()) as {
+      release: Record<string, unknown>;
+      github: Record<string, unknown>;
+    };
+    expect(pub1Json.release["version"]).toBe("1.0.3");
+    expect(pub1Json.release["build"]).toBe(7);
+    expect(pub1Json.release["sha256"]).toBe(digestSha);
+    expect(pub1Json.release["downloadUrl"]).toBe(
+      `${BASE_URL}/api/v1/client/release/download/YG-VPN-v1.0.3-macOS-arm64.dmg`
+    );
+    expect(pub1Json.github["r2Mirrored"]).toBe(true);
+    expect(pub1Json.github["reusedR2Cache"]).toBe(false);
+    expect(s3DownloadCount).toBe(1);
+    expect(sawAuthOnS3).toBe(false);
+
+    // 3. Client can immediately fetch latest release and download DMG from R2 without GitHub auth
+    const clientRelRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/client/release?platform=macos`, { method: "GET" }),
+      env
+    );
+    expect(clientRelRes.status).toBe(200);
+    const clientRelJson = (await clientRelRes.json()) as {
+      latestRelease: Record<string, unknown>;
+    };
+    expect(clientRelJson.latestRelease["version"]).toBe("1.0.3");
+
+    const clientDlRes = await app.fetch(
+      new Request(String(clientRelJson.latestRelease["downloadUrl"]), { method: "GET" }),
+      env
+    );
+    expect(clientDlRes.status).toBe(200);
+    expect(await clientDlRes.text()).toBe("real-macos-arm64-dmg-payload-v1.0.3");
+
+    // 4. Subsequent publish reuses R2 cache without re-downloading from GitHub
+    const pub2Res = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-publish`, {
+        method: "POST",
+        headers: { Cookie: adminCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ forceUpdate: true }),
+      }),
+      env
+    );
+    expect(pub2Res.status).toBe(201);
+    const pub2Json = (await pub2Res.json()) as {
+      release: Record<string, unknown>;
+      github: Record<string, unknown>;
+    };
+    expect(pub2Json.release["forceUpdate"]).toBe(true);
+    expect(pub2Json.github["reusedR2Cache"]).toBe(true);
+    expect(s3DownloadCount).toBe(1);
+  });
+
+  it("reports actionable token guidance for private repo 404 without GITHUB_TOKEN and falls back to SHA256SUMS.txt", async () => {
+    const db = new InMemoryControlPlaneDb();
+    const envNoToken: WorkerEnv = {
+      YG_TOKEN_SECRET: "yg-test-token-secret-at-least-32-chars!!",
+      ADMIN_BOOTSTRAP_TOKEN: "bootstrap-one-time-token-123456",
+      GITHUB_REPO: "winjayzwj/YG-VPN",
+    };
+
+    let mode: "private404" | "checksumFallback" = "private404";
+    const sumSha =
+      "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    const githubFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (mode === "private404") {
+        return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
+      }
+      if (url.endsWith("/releases/latest")) {
+        return new Response(
+          JSON.stringify({
+            tag_name: "v1.0.4",
+            name: "YG VPN v1.0.4",
+            body: "修复稳定性",
+            assets: [
+              {
+                id: 101,
+                name: "YG-VPN-macOS-arm64.dmg",
+                size: 12345,
+                url: "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/101",
+                browser_download_url: "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.4/YG-VPN-macOS-arm64.dmg",
+              },
+              {
+                id: 102,
+                name: "SHA256SUMS.txt",
+                size: 120,
+                url: "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/102",
+                browser_download_url: "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.4/SHA256SUMS.txt",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (url.endsWith("/releases/assets/102")) {
+        return new Response(`${sumSha}  YG-VPN-macOS-arm64.dmg\n`, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const app = createApp({
+      createDb: () => db,
+      closeDbPerRequest: false,
+      githubFetch,
+      enableRequestLogs: false,
+    });
+
+    await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/bootstrap-init`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Token": envNoToken.ADMIN_BOOTSTRAP_TOKEN!,
+        },
+        body: JSON.stringify({
+          username: "admin",
+          email: "admin@example.com",
+          password: "AdminPassword123!",
+        }),
+      }),
+      envNoToken
+    );
+    const loginRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          identifier: "admin",
+          password: "AdminPassword123!",
+          clientType: "web-admin",
+        }),
+      }),
+      envNoToken
+    );
+    const adminCookie = (loginRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+    // 1. Private repo 404 without GITHUB_TOKEN -> 400 with clear secret instruction
+    const failRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-latest`, {
+        method: "GET",
+        headers: { Cookie: adminCookie },
+      }),
+      envNoToken
+    );
+    expect(failRes.status).toBe(400);
+    const failJson = (await failRes.json()) as { error?: { code?: string; message?: string } };
+    expect(failJson.error?.code).toBe("github_token_required");
+    expect(String(failJson.error?.message)).toContain("GITHUB_TOKEN");
+
+    // 2. Without asset.digest, falls back to SHA256SUMS.txt
+    mode = "checksumFallback";
+    const okRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-latest`, {
+        method: "GET",
+        headers: { Cookie: adminCookie },
+      }),
+      envNoToken
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { github: Record<string, unknown> };
+    expect(okJson.github["version"]).toBe("1.0.4");
+    expect(okJson.github["sha256"]).toBe(sumSha);
+    expect(okJson.github["sha256Source"]).toBe("checksum_file");
+    expect(okJson.github["downloadUrl"]).toBe(
+      "https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.4/YG-VPN-macOS-arm64.dmg"
+    );
+
+    // 3. Unauthenticated caller is rejected with 401
+    const unauthRes = await app.fetch(
+      new Request(`${BASE_URL}/api/v1/admin/releases/github-publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      envNoToken
+    );
+    expect(unauthRes.status).toBe(401);
+  });
+
+  it("serves sanitized public client release changelog via GET /api/v1/client/releases with caching and invalidation", async () => {
+    const { req, advanceMs, bootstrapAndLoginAdmin } = makeHarness();
+    const adminCookie = await bootstrapAndLoginAdmin();
+
+    // 1. Empty history returns empty list with MISS -> HIT cache
+    const empty1 = await req("GET", "/api/v1/client/releases?platform=macos");
+    expect(empty1.status).toBe(200);
+    expect(empty1.headers.get("x-yg-cache")).toBe("MISS");
+    expect(empty1.json["latestRelease"]).toBeNull();
+    expect(empty1.json["releases"]).toEqual([]);
+
+    const empty2 = await req("GET", "/api/v1/client/releases?platform=macos");
+    expect(empty2.status).toBe(200);
+    expect(empty2.headers.get("x-yg-cache")).toBe("HIT");
+
+    // 2. Publish two releases in sequence
+    const pub1 = await req("POST", "/api/v1/admin/releases", {
+      cookie: adminCookie,
+      body: {
+        version: "1.0.6",
+        build: 6,
+        downloadUrl:
+          "https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/YG-VPN-1.0.6-macOS-arm64.dmg",
+        sha256: VALID_SHA256,
+        releaseNotes: "- 统一订阅卡片尺寸",
+      },
+    });
+    expect(pub1.status).toBe(201);
+
+    advanceMs(10_000);
+    const pub2 = await req("POST", "/api/v1/admin/releases", {
+      cookie: adminCookie,
+      body: {
+        version: "1.0.7",
+        build: 7,
+        downloadUrl:
+          "https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/YG-VPN-1.0.7-macOS-arm64.dmg",
+        sha256: VALID_SHA256,
+        releaseNotes: "- 移除内置节点配置\n- 新增版本日志",
+        forceUpdate: true,
+      },
+    });
+    expect(pub2.status).toBe(201);
+
+    // 3. Public changelog immediately sees both versions (cache invalidated) without exposing publishedBy
+    const list1 = await req("GET", "/api/v1/client/releases?platform=macos");
+    expect(list1.status).toBe(200);
+    expect(list1.headers.get("x-yg-cache")).toBe("MISS");
+    const items = list1.json["releases"] as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(2);
+    expect(items[0]?.["version"]).toBe("1.0.7");
+    expect(items[0]?.["isActive"]).toBe(true);
+    expect(items[0]?.["forceUpdate"]).toBe(true);
+    expect(String(items[0]?.["releaseNotes"])).toContain("新增版本日志");
+    expect(items[0]).not.toHaveProperty("publishedBy");
+    expect(items[1]?.["version"]).toBe("1.0.6");
+    expect(items[1]?.["isActive"]).toBe(false);
+    expect(items[1]).not.toHaveProperty("publishedBy");
+    expect((list1.json["latestRelease"] as Record<string, unknown>)["version"]).toBe("1.0.7");
+
+    // 4. Reject invalid limit / unsupported platform
+    const badLimit = await req("GET", "/api/v1/client/releases?limit=0");
+    expect(badLimit.status).toBe(400);
+    const badPlatform = await req("GET", "/api/v1/client/releases?platform=linux");
+    expect(badPlatform.status).toBe(400);
   });
 });

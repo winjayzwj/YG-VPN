@@ -156,6 +156,14 @@ export function appReleaseCacheKey(platform: AppReleasePlatform = "macos"): stri
   return `client:release:${platform}:v1`;
 }
 
+export function appReleaseListCacheKey(
+  platform: AppReleasePlatform = "macos",
+  limit = 30
+): string {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+  return `client:releases:${platform}:${safeLimit}:v1`;
+}
+
 export function clientSyncCacheKey(userId: string, syncVersion: number): string {
   return `client:sync:${userId}:v${syncVersion}`;
 }
@@ -1342,4 +1350,70 @@ export async function listAppReleases(
     [platform, safeLimit]
   );
   return res.rows.map(appReleaseToView);
+}
+
+export interface ClientAppReleaseLogItem {
+  id: string;
+  platform: AppReleasePlatform;
+  version: string;
+  build: number;
+  downloadUrl: string;
+  sha256: string;
+  releaseNotes: string;
+  forceUpdate: boolean;
+  isActive: boolean;
+  publishedAt: string;
+  updatedAt: string;
+}
+
+function toClientAppReleaseLogItem(view: AppReleaseView): ClientAppReleaseLogItem {
+  return {
+    id: view.id,
+    platform: view.platform,
+    version: view.version,
+    build: view.build,
+    downloadUrl: view.downloadUrl,
+    sha256: view.sha256,
+    releaseNotes: view.releaseNotes,
+    forceUpdate: view.forceUpdate,
+    isActive: view.isActive,
+    publishedAt: view.publishedAt,
+    updatedAt: view.updatedAt,
+  };
+}
+
+export async function getCachedClientAppReleases(
+  q: DbQueryable,
+  platform: AppReleasePlatform = "macos",
+  limit = 30
+): Promise<{
+  latestRelease: ClientAppReleaseLogItem | null;
+  releases: ClientAppReleaseLogItem[];
+  cacheHit: boolean;
+}> {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+  const key = appReleaseListCacheKey(platform, safeLimit);
+  const cached = await pgCacheGet<{
+    latestRelease: ClientAppReleaseLogItem | null;
+    releases: ClientAppReleaseLogItem[];
+  }>(q, key);
+  if (cached.hit && cached.value && Array.isArray(cached.value.releases)) {
+    return {
+      latestRelease: cached.value.latestRelease ?? null,
+      releases: cached.value.releases,
+      cacheHit: true,
+    };
+  }
+
+  const allViews = await listAppReleases(q, platform, safeLimit);
+  const releases = allViews.map(toClientAppReleaseLogItem);
+  const latestRelease = releases.find((item) => item.isActive) ?? null;
+  await pgCacheSet(
+    q,
+    key,
+    CACHE_NS_APP_RELEASE,
+    { latestRelease, releases },
+    CACHE_TTL_APP_RELEASE_SEC
+  );
+  return { latestRelease, releases, cacheHit: false };
 }

@@ -446,6 +446,7 @@
               <h1 class="console-title" id="releases-heading" tabindex="-1">版本推送</h1>
             </div>
             <div class="toolbar">
+              <button type="button" class="lg-button" data-size="md" data-variant="filled" id="btn-github-quick-publish">一键发布 GitHub 最新</button>
               <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-add-release">
                 <svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
                 <span>推送新版本</span>
@@ -851,6 +852,69 @@
     </form>
   </dialog>
 
+  <!-- Native Modal Dialog 3.6: Subscription Nodes & Latency Probe -->
+  <dialog id="sub-nodes-dialog" class="dialog-wide sub-nodes-dialog" closedby="any" aria-labelledby="sub-nodes-dialog-title">
+    <div class="dlg-head">
+      <div class="node-detail-head-main">
+        <h1 id="sub-nodes-dialog-title">订阅节点延迟</h1>
+        <span class="sub-source-badge" id="sub-nodes-source-badge"></span>
+        <span class="proto-chip mono" id="sub-nodes-count-badge">0 节点</span>
+      </div>
+      <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-close-dialog="sub-nodes-dialog" aria-label="关闭弹窗">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body sub-nodes-dialog-body">
+      <div class="node-detail-latency-card sub-nodes-latency-card">
+        <div class="node-detail-latency-info">
+          <div class="node-detail-latency-top">
+            <span class="node-detail-latency-kicker">节点连通延迟</span>
+            <span class="ms-badge muted mono" id="sub-nodes-best-badge">未测试</span>
+          </div>
+          <div class="node-detail-latency-meta mono" id="sub-nodes-summary-meta">正在读取订阅节点列表…</div>
+          <div class="sub-nodes-progress-track" id="sub-nodes-progress-track" hidden>
+            <span class="sub-nodes-progress-fill" id="sub-nodes-progress-fill" style="width:0%;"></span>
+          </div>
+        </div>
+        <button type="button" class="lg-button" data-size="sm" data-variant="filled" id="sub-nodes-probe-all-btn" disabled>
+          <span>测试全部延迟</span>
+        </button>
+      </div>
+
+      <div class="sub-nodes-toolbar">
+        <div class="search-box sub-nodes-search-box">
+          <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <label for="sub-nodes-search" class="sr-only">搜索订阅节点</label>
+          <input id="sub-nodes-search" type="search" class="lg-input" data-size="sm" placeholder="搜索节点名、协议或服务器地址…" />
+        </div>
+        <div class="lg-segmented" id="sub-nodes-filter-seg" role="group" aria-label="按延迟状态筛选节点">
+          <button type="button" data-sub-node-filter="all" aria-pressed="true">全部</button>
+          <button type="button" data-sub-node-filter="ok" aria-pressed="false">可用</button>
+          <button type="button" data-sub-node-filter="timeout" aria-pressed="false">超时</button>
+          <button type="button" data-sub-node-filter="untested" aria-pressed="false">未测</button>
+        </div>
+        <div class="lg-segmented" id="sub-nodes-sort-seg" role="group" aria-label="节点排序方式">
+          <button type="button" data-sub-node-sort="default" aria-pressed="true">默认</button>
+          <button type="button" data-sub-node-sort="latency" aria-pressed="false">延迟优先</button>
+        </div>
+      </div>
+
+      <div class="sub-nodes-list-wrap" role="table" aria-label="订阅节点延迟列表">
+        <div class="sub-nodes-list-head" role="row">
+          <span role="columnheader">节点</span>
+          <span role="columnheader">协议</span>
+          <span role="columnheader">服务器</span>
+          <span role="columnheader">延迟</span>
+        </div>
+        <div class="sub-nodes-list" id="sub-nodes-list" role="rowgroup"></div>
+      </div>
+    </div>
+    <div class="dlg-foot node-detail-foot">
+      <span class="sub-nodes-foot-hint">控制面发起公网 TCP 握手测速（同地址端口自动复用）；纯 UDP 协议标记为仅 UDP</span>
+      <button type="button" class="lg-button" data-size="sm" data-variant="ghost" data-close-dialog="sub-nodes-dialog">关闭</button>
+    </div>
+  </dialog>
+
   <!-- Native Modal Dialog 7: Server Bootstrap Deploy Script -->
   <dialog id="deploy-dialog" class="dialog-wide" closedby="any" aria-labelledby="deploy-dialog-title">
     <div class="dlg-head">
@@ -977,6 +1041,16 @@
     <form id="release-form" novalidate>
       <input type="hidden" id="rel-id" />
       <div class="dlg-body">
+        <div class="release-github-banner" id="rel-github-banner" hidden>
+          <div class="release-github-banner-main">
+            <span class="release-github-dot" id="rel-github-dot" aria-hidden="true"></span>
+            <div class="release-github-copy">
+              <div class="release-github-title" id="rel-github-title">正在自动拉取 GitHub 最新版本…</div>
+              <div class="release-github-sub mono" id="rel-github-sub"></div>
+            </div>
+          </div>
+          <button type="button" class="lg-button" data-size="sm" id="btn-rel-github-refetch">重新拉取</button>
+        </div>
         <div class="field-row">
           <div class="field">
             <label for="rel-version">版本号（SemVer）</label>

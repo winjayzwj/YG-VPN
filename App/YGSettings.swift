@@ -328,6 +328,7 @@ struct YGSettingsView: View {
         case rules = "分流"
         case diagnostics = "诊断"
         case appearance = "主题"
+        case releases = "版本日志"
         case settings = "设置"
         case account = "账号"
 
@@ -343,6 +344,7 @@ struct YGSettingsView: View {
             case .rules: return "arrow.triangle.branch"
             case .diagnostics: return "waveform.path.ecg"
             case .appearance: return "circle.lefthalf.filled"
+            case .releases: return "clock.arrow.circlepath"
             case .settings: return "gearshape"
             case .account: return "person.crop.circle"
             }
@@ -367,7 +369,7 @@ struct YGSettingsView: View {
 
     private static let sidebarSections: [(title: String, pages: [Page])] = [
         ("连接", [.overview, .subscriptions, .proxies, .rules]),
-        ("通用", [.diagnostics, .appearance, .settings])
+        ("通用", [.diagnostics, .appearance, .releases, .settings])
     ]
 
     private static let routeModes: [(id: String, title: String)] = [
@@ -645,6 +647,12 @@ struct YGSettingsView: View {
                 YGThemeSettingsView()
                 Spacer(minLength: 0)
             }
+        case .releases:
+            YGReleaseNotesView(
+                updater: appUpdater,
+                serverURL: currentControlPlaneURL,
+                onOpenUpdateSheet: { model.showingUpdateSheet = true }
+            )
         case .settings:
             ScrollViewReader { scrollProxy in
                 ScrollView(.vertical, showsIndicators: true) {
@@ -692,6 +700,11 @@ struct YGSettingsView: View {
                 onChangePassword: onChangePassword
             )
         }
+    }
+
+    private var currentControlPlaneURL: String {
+        let configured = model.state.account.serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return configured.isEmpty ? YGAuthClient.savedServerURL : configured
     }
 
     private func consumePortPrefill(_ port: Int?) {
@@ -778,7 +791,7 @@ struct YGSettingsView: View {
         }
         .padding(.top, 4)
         .padding(.bottom, 2)
-        .frame(width: 86)
+        .frame(width: 96)
         .frame(maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("导航栏")
@@ -1001,6 +1014,23 @@ struct YGSettingsView: View {
                     id: \.id,
                     title: \.title
                 )
+            } else if page == .releases {
+                HStack(spacing: 6) {
+                    Text("版本日志")
+                        .font(.yg(12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    if !appUpdater.releaseHistory.isEmpty {
+                        Text("\(appUpdater.releaseHistory.count)")
+                            .font(.yg(10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(YGGlassTokens.wellBackground))
+                    }
+                }
+                .padding(.leading, 2)
+                .frame(height: 26, alignment: .center)
             } else if page == .account {
                 Text("账号与同步")
                     .font(.yg(12, weight: .semibold))
@@ -1278,6 +1308,27 @@ struct YGSettingsView: View {
 
         case .appearance:
             EmptyView()
+
+        case .releases:
+            glassCapsule {
+                Button {
+                    Task {
+                        await appUpdater.fetchReleaseHistory(serverURL: currentControlPlaneURL)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        YGRefreshSymbol(spinning: appUpdater.isLoadingHistory)
+                        Text(appUpdater.isLoadingHistory ? "刷新中" : "刷新")
+                            .font(.yg(12, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(YGCapsuleButtonStyle())
+                .disabled(appUpdater.isLoadingHistory)
+                .help("从控制面重新拉取版本推送日志并检查更新")
+            }
 
         case .settings:
             EmptyView()
