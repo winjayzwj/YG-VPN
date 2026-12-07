@@ -106,6 +106,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private var settingsTitleObservation: AnyCancellable?
     private var startupComplete = false
     private var incomingFiles: [URL] = []
+    private var didPerformShutdownCleanup = false
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let panelModel = VPNPanelModel()
@@ -218,8 +219,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     }
                 }
             }
-            YGAppUpdater.shared.onRequestTerminate = {
-                NSApp.terminate(nil)
+            YGAppUpdater.shared.onRequestTerminate = { [weak self = self] in
+                self?.terminateForAppUpdate()
             }
             YGAppUpdater.shared.startPeriodicChecks { [weak self = self] in
                 self?.authSession?.serverURL ?? YGAuthClient.savedServerURL
@@ -243,6 +244,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        performShutdownCleanupOnce()
+    }
+
+    private func performShutdownCleanupOnce() {
+        guard !didPerformShutdownCleanup else { return }
+        didPerformShutdownCleanup = true
         // NOTE: Do NOT flip subscriptionStore.state.wasConnected to false on app quit so the next
         // launch restores the exact connection state that was active before quitting.
         bumpConnectionGeneration()
@@ -262,6 +269,35 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         activeSyncTask = nil
         try? clearAppliedSystemProxySync(timeout: 1.5)
         localTunnel?.stop(.appQuit)
+    }
+
+    /// Cleanly dismisses modal sheets before asking AppKit to terminate.
+    /// On macOS, calling `NSApp.terminate(nil)` while a window has an `attachedSheet` (such as
+    /// SwiftUI `.sheet` for the update dialog) is silently cancelled by AppKit, which leaves the
+    /// detached installer script waiting until timeout and freezes the update sheet on `.installing`.
+    private func terminateForAppUpdate() {
+        panelModel.showingUpdateSheet = false
+        panelModel.showingLoginSheet = false
+        menuPanel.dismiss()
+
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+            window.orderOut(nil)
+        }
+
+        // Let AppKit finish detaching sheets on the next tick, then request graceful termination.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            NSApp.terminate(nil)
+        }
+
+        // Failsafe: if AppKit still cancels termination for any reason, run the exact same
+        // synchronous cleanup once and exit so the detached updater script can complete cleanly.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+            self?.performShutdownCleanupOnce()
+            Darwin.exit(0)
+        }
     }
 
     private var status: NEVPNStatus { manager?.connection.status ?? .invalid }
@@ -912,6 +948,19 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 }
 
                 let subReconcile = await self.subscriptionStore.reconcileCloudSubscriptions(syncResponse.subscriptions)
+                if !subReconcile.failedSubscriptions.isEmpty {
+                    let firstFail = subReconcile.failedSubscriptions[0]
+                    if subReconcile.failedSubscriptions.count == 1 {
+                        self.subscriptionError = "公司订阅「\(firstFail.name)」解析失败：\(firstFail.reason)"
+                    } else {
+                        let names = subReconcile.failedSubscriptions.map(\.name).joined(separator: "、")
+                        self.subscriptionError = "有 \(subReconcile.failedSubscriptions.count) 个公司订阅解析失败（\(names)）：\(firstFail.reason)"
+                    }
+                } else if self.subscriptionError?.hasPrefix("公司订阅「") == true
+                            || self.subscriptionError?.hasPrefix("有 ") == true {
+                    self.subscriptionError = nil
+                }
+
                 var activeSubReloadedForHotReconnect = false
                 if subReconcile.activeSubRevoked {
                     self.bumpConnectionGeneration()
@@ -966,13 +1015,21 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                         self.nodeNotice = "当前节点的云端配置已更新，重新连接后生效。"
                     }
                 } else if userInitiated {
-                    let cloudSubCount = syncResponse.subscriptions.count
-                    let subSuffix = cloudSubCount > 0 ? " · \(cloudSubCount) 个公司订阅" : ""
-                    if summary.totalCloudNodes == 0 && cloudSubCount == 0 {
+                    let syncedCloudSubCount = self.subscriptionStore.state.subscriptions.filter { $0.source == .companyImported }.count
+                    let failedSubs = subReconcile.failedSubscriptions
+                    let failSuffix: String = {
+                        guard !failedSubs.isEmpty else { return "" }
+                        if failedSubs.count == 1 {
+                            return "，订阅「\(failedSubs[0].name)」解析失败"
+                        }
+                        return "，\(failedSubs.count) 个订阅解析失败"
+                    }()
+                    let subSuffix = syncedCloudSubCount > 0 ? " · \(syncedCloudSubCount) 个公司订阅" : ""
+                    if summary.totalCloudNodes == 0 && syncedCloudSubCount == 0 && failedSubs.isEmpty {
                         self.nodeNotice = "已同步（v\(syncResponse.syncVersion)）：管理员暂未分配可用节点或订阅"
                     } else {
                         let maintenanceText = summary.maintenanceCount > 0 ? "，\(summary.maintenanceCount) 个维护中" : ""
-                        self.nodeNotice = "已同步（v\(syncResponse.syncVersion) · \(summary.onlineCount) 个节点可用\(maintenanceText)\(subSuffix)）"
+                        self.nodeNotice = "已同步（v\(syncResponse.syncVersion) · \(summary.onlineCount) 个节点可用\(maintenanceText)\(subSuffix)\(failSuffix)）"
                     }
                 }
 

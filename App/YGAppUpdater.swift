@@ -420,7 +420,28 @@ final class YGAppUpdater: ObservableObject {
             if let onRequestTerminate {
                 onRequestTerminate()
             } else {
-                NSApp.terminate(nil)
+                for window in NSApp.windows {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                    }
+                    window.orderOut(nil)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    NSApp.terminate(nil)
+                }
+            }
+
+            // UI failsafe: never stay stuck forever on `.installing` without buttons if termination
+            // were somehow blocked by an external modal panel.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self else { return }
+                if case .installing(let current) = self.phase, current.id == release.id {
+                    self.phase = .failed(
+                        release: release,
+                        message: "应用未能自动退出，请手动退出 YG VPN 后重试，或点击「浏览器下载」手动安装。"
+                    )
+                }
             }
         } catch is CancellationError {
             cleanupOnFailure()
@@ -579,6 +600,14 @@ final class YGAppUpdater: ObservableObject {
 
         PARENT_DIR="$(dirname "$TARGET_APP")"
         BACKUP_APP="${PARENT_DIR}/.YG-VPN-backup-$$.app"
+        LOG_DIR="${HOME}/Library/Logs/YG VPN"
+        LOG_FILE="${LOG_DIR}/updater.log"
+        /bin/mkdir -p "$LOG_DIR" 2>/dev/null || true
+        exec >>"$LOG_FILE" 2>&1 || true
+
+        log() {
+          printf '[%s] %s\n' "$(/bin/date '+%Y-%m-%d %H:%M:%S')" "$*"
+        }
 
         cleanup() {
           /usr/bin/hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
@@ -586,10 +615,13 @@ final class YGAppUpdater: ObservableObject {
         }
         trap cleanup EXIT
 
-        # Wait up to 15s for the current YG VPN process to quit cleanly and restore proxy state.
+        log "Starting app update: old_pid=${OLD_PID} target=${TARGET_APP}"
+
+        # Wait up to 30s for the current YG VPN process to quit cleanly and restore proxy state.
         waited=0
         while /bin/kill -0 "$OLD_PID" 2>/dev/null; do
-          if [ "$waited" -ge 75 ]; then
+          if [ "$waited" -ge 150 ]; then
+            log "Timed out waiting for old PID ${OLD_PID} to exit; aborting update."
             exit 1
           fi
           /bin/sleep 0.2
@@ -609,12 +641,14 @@ final class YGAppUpdater: ObservableObject {
           if [ "$had_backup" -eq 1 ]; then
             /bin/rm -rf "$BACKUP_APP" 2>/dev/null || true
           fi
-          /usr/bin/open -n "$TARGET_APP"
+          log "Replaced ${TARGET_APP} successfully; relaunching."
+          /usr/bin/open "$TARGET_APP"
         else
+          log "ditto failed; rolling back to backup."
           /bin/rm -rf "$TARGET_APP" 2>/dev/null || true
           if [ "$had_backup" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
             /bin/mv "$BACKUP_APP" "$TARGET_APP"
-            /usr/bin/open -n "$TARGET_APP"
+            /usr/bin/open "$TARGET_APP"
           fi
           exit 1
         fi
