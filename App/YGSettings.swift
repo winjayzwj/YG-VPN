@@ -1018,70 +1018,15 @@ struct YGSettingsView: View {
     @ViewBuilder
     private var activeSubscriptionBadge: some View {
         let state = model.state
-        let activeSub = state.activeSubscription
-        let subs = state.subscriptions
         glassCapsule {
-            if subs.count > 1, let onSelectSubscription {
-                Menu {
-                    ForEach(subs) { sub in
-                        Button {
-                            onSelectSubscription(sub.id)
-                        } label: {
-                            if sub.id == state.activeSubscriptionID {
-                                Label(sub.name, systemImage: "checkmark")
-                            } else {
-                                Text(sub.name)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("管理订阅…") {
-                        page = .subscriptions
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: activeSub?.isCompanyAssigned == true ? "building.2" : "square.stack.3d.up")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(ygTheme.accentInk)
-                        Text(activeSub?.name ?? "公司分配")
-                            .font(.yg(11.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 100, alignment: .leading)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .contentShape(Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .disabled(state.switchingSubscriptionID != nil)
-                .help("切换当前订阅")
-            } else {
-                Button {
-                    page = .subscriptions
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "building.2")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(ygTheme.accentInk)
-                        Text(activeSub?.name ?? "公司分配")
-                            .font(.yg(11.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("前往订阅管理")
-            }
+            YGSubscriptionMenuButton(
+                subscriptions: state.subscriptions,
+                activeSubscription: state.activeSubscription,
+                activeSubscriptionID: state.activeSubscriptionID,
+                isSwitching: state.switchingSubscriptionID != nil,
+                onSelect: { id in onSelectSubscription?(id) },
+                onManage: { page = .subscriptions }
+            )
         }
     }
 
@@ -2916,6 +2861,126 @@ private struct YGNodeMenuButton: View {
                 }
             }
         }
+        withExtendedLifetime(target) {
+            _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
+        }
+    }
+}
+
+private struct YGSubscriptionMenuButton: View {
+    private enum MenuAction {
+        case select(String)
+        case manage
+    }
+
+    let subscriptions: [YGSubscriptionRecord]
+    let activeSubscription: YGSubscriptionRecord?
+    let activeSubscriptionID: String
+    let isSwitching: Bool
+    let onSelect: (String) -> Void
+    let onManage: () -> Void
+
+    @Environment(\.ygTheme) private var ygTheme
+    @State private var anchorView: NSView?
+    @State private var hovering = false
+
+    private var displayTitle: String {
+        activeSubscription?.name ?? "公司分配"
+    }
+
+    private var iconName: String {
+        (activeSubscription?.isCompanyAssigned ?? true) ? "building.2" : "square.stack.3d.up"
+    }
+
+    private var titleWidth: CGFloat {
+        let font = NSFont.yg(12, weight: .medium)
+        let measured = ceil((displayTitle as NSString).size(withAttributes: [.font: font]).width)
+        return min(max(measured + 2, 24), 118)
+    }
+
+    var body: some View {
+        Button(action: openMenu) {
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ygTheme.accentInk)
+                Text(displayTitle)
+                    .font(.yg(12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: titleWidth, alignment: .leading)
+                if isSwitching {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                        .frame(width: 10, height: 10)
+                } else {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(
+                Capsule()
+                    .fill(hovering && !isSwitching ? YGGlassTokens.wellBackground.opacity(0.75) : Color.clear)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSwitching)
+        .opacity(isSwitching ? 0.55 : 1)
+        .background(YGMenuAnchorRepresentable(anchorView: $anchorView))
+        .onHover { hovering = $0 }
+        .help("切换当前订阅")
+        .accessibilityLabel("切换当前订阅：\(displayTitle)")
+    }
+
+    private func openMenu() {
+        guard let anchor = anchorView else { return }
+        let menu = NSMenu()
+        menu.font = .yg(NSFont.menuFont(ofSize: 0).pointSize)
+        menu.autoenablesItems = false
+        let target = YGMenuItemTarget { obj in
+            guard let action = obj as? MenuAction else { return }
+            switch action {
+            case .select(let id):
+                onSelect(id)
+            case .manage:
+                onManage()
+            }
+        }
+        if subscriptions.isEmpty {
+            let empty = NSMenuItem(title: "暂无订阅", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for sub in subscriptions {
+                let item = NSMenuItem(
+                    title: sub.name,
+                    action: #selector(YGMenuItemTarget.pick(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = target
+                item.representedObject = MenuAction.select(sub.id)
+                item.state = (sub.id == activeSubscriptionID) ? .on : .off
+                item.isEnabled = !isSwitching
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        let manageItem = NSMenuItem(
+            title: "管理订阅…",
+            action: #selector(YGMenuItemTarget.pick(_:)),
+            keyEquivalent: ""
+        )
+        manageItem.target = target
+        manageItem.representedObject = MenuAction.manage
+        manageItem.isEnabled = true
+        menu.addItem(manageItem)
+
         withExtendedLifetime(target) {
             _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height + 4), in: anchor)
         }
