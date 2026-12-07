@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,6 +72,7 @@ type helperOptions struct {
 	StopTimeout         time.Duration
 	ControlReadyTimeout time.Duration
 	SkipChown           bool
+	RunNetworkSetup     func(args ...string) ([]byte, error)
 }
 
 type managedMihomo struct {
@@ -85,15 +87,39 @@ type managedMihomo struct {
 	stopWatchdog  context.CancelFunc
 }
 
+type macProxyEndpoint struct {
+	Enabled bool
+	Server  string
+	Port    int
+}
+
+type macServiceProxyState struct {
+	Web              macProxyEndpoint
+	SecureWeb        macProxyEndpoint
+	SOCKS            macProxyEndpoint
+	AutoProxyEnabled bool
+	AutoProxyURL     string
+	AutoDiscoveryOn  bool
+	BypassDomains    []string
+}
+
+type managedServiceProxy struct {
+	original         macServiceProxyState
+	writtenHTTPPort  int
+	writtenSOCKSPort int
+}
+
 type helperServer struct {
 	opts      helperOptions
 	daemonCtx context.Context
 
-	opMu          sync.Mutex
-	stateMu       sync.RWMutex
-	nextGen       uint64
-	current       *managedMihomo
-	proxyServices []string
+	opMu             sync.Mutex
+	stateMu          sync.RWMutex
+	nextGen          uint64
+	current          *managedMihomo
+	proxySnapshots   map[string]managedServiceProxy
+	proxyGen         uint64
+	proxyWatchCancel context.CancelFunc
 }
 
 type validatedStartPaths struct {
@@ -146,7 +172,12 @@ func defaultHelperOptions() helperOptions {
 		WatchdogInterval:    time.Second,
 		StopTimeout:         5 * time.Second,
 		ControlReadyTimeout: 5 * time.Second,
+		RunNetworkSetup:     runMacNetworkSetup,
 	}
+}
+
+func runMacNetworkSetup(args ...string) ([]byte, error) {
+	return exec.Command("/usr/sbin/networksetup", args...).Output()
 }
 
 func runHelperDaemon(ctx context.Context) error {
@@ -179,6 +210,9 @@ func newHelperServer(ctx context.Context, opts helperOptions) *helperServer {
 	}
 	if opts.ControlReadyTimeout <= 0 {
 		opts.ControlReadyTimeout = def.ControlReadyTimeout
+	}
+	if opts.RunNetworkSetup == nil {
+		opts.RunNetworkSetup = def.RunNetworkSetup
 	}
 	return &helperServer{
 		opts:      opts,
@@ -347,7 +381,7 @@ func (s *helperServer) dispatch(req helperRequest, creds peerCredentials, caller
 			PID:     0,
 		}
 	case "set-system-proxy":
-		if err := s.setSystemProxy(req.HTTPPort, req.SOCKSPort); err != nil {
+		if err := s.setSystemProxy(req.HTTPPort, req.SOCKSPort, creds); err != nil {
 			return s.errorResponse(err.Error())
 		}
 		running, pid, _, _ := s.snapshotState()
@@ -508,19 +542,48 @@ func (s *helperServer) watchOwner(ctx context.Context, proc *managedMihomo) {
 }
 
 func (s *helperServer) ownerStillMatches(proc *managedMihomo) bool {
-	if !s.opts.ProcessAlive(proc.ownerPid) {
+	return s.pidStillMatches(proc.ownerPid, proc.ownerExecPath)
+}
+
+func (s *helperServer) pidStillMatches(pid int, expectedExecPath string) bool {
+	if !s.opts.ProcessAlive(pid) {
 		return false
 	}
-	if s.opts.ProcessExecPath != nil && proc.ownerExecPath != "" {
-		if path, err := s.opts.ProcessExecPath(proc.ownerPid); err == nil && path != "" {
+	if s.opts.ProcessExecPath != nil && expectedExecPath != "" {
+		if path, err := s.opts.ProcessExecPath(pid); err == nil && path != "" {
 			realCur, err1 := filepath.EvalSymlinks(path)
-			realOrig, err2 := filepath.EvalSymlinks(proc.ownerExecPath)
+			realOrig, err2 := filepath.EvalSymlinks(expectedExecPath)
 			if err1 == nil && err2 == nil && realCur != realOrig {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func (s *helperServer) watchProxyOwner(ctx context.Context, gen uint64, ownerPid int, ownerExecPath string) {
+	ticker := time.NewTicker(s.opts.WatchdogInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !s.pidStillMatches(ownerPid, ownerExecPath) {
+				s.clearSystemProxyByGen(gen)
+				return
+			}
+		}
+	}
+}
+
+func (s *helperServer) clearSystemProxyByGen(gen uint64) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.proxyGen != gen || len(s.proxySnapshots) == 0 {
+		return
+	}
+	_ = s.clearSystemProxyLocked()
 }
 
 func (s *helperServer) stopByGeneration(gen uint64) {
@@ -536,20 +599,30 @@ func (s *helperServer) stopByGeneration(gen uint64) {
 	_ = s.clearSystemProxyLocked()
 }
 
-func (s *helperServer) setSystemProxy(httpPort, socksPort int) error {
+func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredentials) error {
 	if httpPort < 1 || httpPort > 65535 || socksPort < 1 || socksPort > 65535 {
 		return errors.New("system proxy ports must be in 1..65535")
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	services := activeMacNetworkServices()
+	services := s.activeMacNetworkServices()
 	if len(services) == 0 {
 		return errors.New("no active network service found")
 	}
 	bypass := []string{"127.0.0.1", "localhost", "*.local", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "<local>"}
-	var applied []string
+	nextSnapshots := make(map[string]managedServiceProxy, len(services)+len(s.proxySnapshots))
+	for svc, prev := range s.proxySnapshots {
+		nextSnapshots[svc] = prev
+	}
+	applied := 0
 	var lastErr error
 	for _, svc := range services {
+		live := s.readServiceProxyState(svc)
+		orig := live
+		if prev, ok := s.proxySnapshots[svc]; ok && serviceOwnedByYG(live, prev.writtenHTTPPort, prev.writtenSOCKSPort) {
+			// Preserve the true pre-takeover owner (e.g., Clash 7890) across YG port updates.
+			orig = prev.original
+		}
 		cmds := [][]string{
 			{"-setautoproxystate", svc, "off"},
 			{"-setproxyautodiscovery", svc, "off"},
@@ -563,23 +636,39 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int) error {
 		}
 		svcOK := true
 		for _, args := range cmds {
-			if err := exec.Command("/usr/sbin/networksetup", args...).Run(); err != nil {
+			if _, err := s.opts.RunNetworkSetup(args...); err != nil {
 				lastErr = err
 				svcOK = false
 				break
 			}
 		}
 		if svcOK {
-			applied = append(applied, svc)
+			nextSnapshots[svc] = managedServiceProxy{
+				original:         orig,
+				writtenHTTPPort:  httpPort,
+				writtenSOCKSPort: socksPort,
+			}
+			applied++
 		}
 	}
-	if len(applied) == 0 {
+	if applied == 0 {
 		if lastErr != nil {
 			return fmt.Errorf("failed to enable system proxy: %w", lastErr)
 		}
 		return errors.New("failed to enable system proxy")
 	}
-	s.proxyServices = applied
+	s.proxySnapshots = nextSnapshots
+	s.proxyGen++
+	gen := s.proxyGen
+	if s.proxyWatchCancel != nil {
+		s.proxyWatchCancel()
+		s.proxyWatchCancel = nil
+	}
+	if creds.PID > 0 {
+		watchCtx, cancel := context.WithCancel(s.daemonCtx)
+		s.proxyWatchCancel = cancel
+		go s.watchProxyOwner(watchCtx, gen, creds.PID, creds.ExecPath)
+	}
 	return nil
 }
 
@@ -590,28 +679,198 @@ func (s *helperServer) clearSystemProxy() error {
 }
 
 func (s *helperServer) clearSystemProxyLocked() error {
-	services := s.proxyServices
-	if len(services) == 0 {
-		services = activeMacNetworkServices()
+	if s.proxyWatchCancel != nil {
+		s.proxyWatchCancel()
+		s.proxyWatchCancel = nil
 	}
+	if len(s.proxySnapshots) == 0 {
+		return nil
+	}
+	services := make([]string, 0, len(s.proxySnapshots))
+	for svc := range s.proxySnapshots {
+		services = append(services, svc)
+	}
+	sort.Strings(services)
+
 	var lastErr error
 	for _, svc := range services {
-		for _, args := range [][]string{
-			{"-setwebproxystate", svc, "off"},
-			{"-setsecurewebproxystate", svc, "off"},
-			{"-setsocksfirewallproxystate", svc, "off"},
-		} {
-			if err := exec.Command("/usr/sbin/networksetup", args...).Run(); err != nil {
+		snap := s.proxySnapshots[svc]
+		live := s.readServiceProxyState(svc)
+		ownedAny := false
+
+		if endpointMatchesYG(live.Web, snap.writtenHTTPPort) {
+			ownedAny = true
+			if err := s.restoreProxyEndpoint(svc, "-setwebproxy", "-setwebproxystate", snap.original.Web); err != nil {
 				lastErr = err
 			}
 		}
+		if endpointMatchesYG(live.SecureWeb, snap.writtenHTTPPort) {
+			ownedAny = true
+			if err := s.restoreProxyEndpoint(svc, "-setsecurewebproxy", "-setsecurewebproxystate", snap.original.SecureWeb); err != nil {
+				lastErr = err
+			}
+		}
+		if endpointMatchesYG(live.SOCKS, snap.writtenSOCKSPort) {
+			ownedAny = true
+			if err := s.restoreProxyEndpoint(svc, "-setsocksfirewallproxy", "-setsocksfirewallproxystate", snap.original.SOCKS); err != nil {
+				lastErr = err
+			}
+		}
+		if !ownedAny {
+			// Another proxy manager (e.g., Clash) already reclaimed all schemes; leave it untouched.
+			continue
+		}
+		if snap.original.AutoProxyEnabled && snap.original.AutoProxyURL != "" {
+			if _, err := s.opts.RunNetworkSetup("-setautoproxyurl", svc, snap.original.AutoProxyURL); err != nil {
+				lastErr = err
+			}
+			if _, err := s.opts.RunNetworkSetup("-setautoproxystate", svc, "on"); err != nil {
+				lastErr = err
+			}
+		}
+		if snap.original.AutoDiscoveryOn {
+			if _, err := s.opts.RunNetworkSetup("-setproxyautodiscovery", svc, "on"); err != nil {
+				lastErr = err
+			}
+		}
+		bypassArgs := []string{"-setproxybypassdomains", svc}
+		if len(snap.original.BypassDomains) > 0 {
+			bypassArgs = append(bypassArgs, snap.original.BypassDomains...)
+		} else {
+			bypassArgs = append(bypassArgs, "Empty")
+		}
+		if _, err := s.opts.RunNetworkSetup(bypassArgs...); err != nil {
+			lastErr = err
+		}
 	}
-	s.proxyServices = nil
+	s.proxySnapshots = nil
 	return lastErr
 }
 
-func activeMacNetworkServices() []string {
-	out, err := exec.Command("/usr/sbin/networksetup", "-listallnetworkservices").Output()
+func (s *helperServer) restoreProxyEndpoint(svc, setFlag, stateFlag string, orig macProxyEndpoint) error {
+	var lastErr error
+	if orig.Server != "" && orig.Port > 0 {
+		if _, err := s.opts.RunNetworkSetup(setFlag, svc, orig.Server, strconv.Itoa(orig.Port)); err != nil {
+			lastErr = err
+		}
+	}
+	state := "off"
+	if orig.Enabled && orig.Server != "" && orig.Port > 0 {
+		state = "on"
+	}
+	if _, err := s.opts.RunNetworkSetup(stateFlag, svc, state); err != nil {
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (s *helperServer) readServiceProxyState(svc string) macServiceProxyState {
+	var st macServiceProxyState
+	if out, err := s.opts.RunNetworkSetup("-getwebproxy", svc); err == nil {
+		st.Web = parseNetworkSetupProxyEndpoint(string(out))
+	}
+	if out, err := s.opts.RunNetworkSetup("-getsecurewebproxy", svc); err == nil {
+		st.SecureWeb = parseNetworkSetupProxyEndpoint(string(out))
+	}
+	if out, err := s.opts.RunNetworkSetup("-getsocksfirewallproxy", svc); err == nil {
+		st.SOCKS = parseNetworkSetupProxyEndpoint(string(out))
+	}
+	if out, err := s.opts.RunNetworkSetup("-getautoproxyurl", svc); err == nil {
+		st.AutoProxyEnabled, st.AutoProxyURL = parseNetworkSetupAutoProxy(string(out))
+	}
+	if out, err := s.opts.RunNetworkSetup("-getproxyautodiscovery", svc); err == nil {
+		st.AutoDiscoveryOn = parseNetworkSetupAutoDiscovery(string(out))
+	}
+	if out, err := s.opts.RunNetworkSetup("-getproxybypassdomains", svc); err == nil {
+		st.BypassDomains = parseNetworkSetupBypassDomains(string(out))
+	}
+	return st
+}
+
+func endpointMatchesYG(ep macProxyEndpoint, port int) bool {
+	return ep.Enabled && ep.Server == "127.0.0.1" && ep.Port == port
+}
+
+func serviceOwnedByYG(st macServiceProxyState, httpPort, socksPort int) bool {
+	return endpointMatchesYG(st.Web, httpPort) ||
+		endpointMatchesYG(st.SecureWeb, httpPort) ||
+		endpointMatchesYG(st.SOCKS, socksPort)
+}
+
+func parseNetworkSetupProxyEndpoint(raw string) macProxyEndpoint {
+	var ep macProxyEndpoint
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "Enabled":
+			ep.Enabled = strings.EqualFold(val, "yes")
+		case "Server":
+			if val != "" && !strings.EqualFold(val, "(null)") {
+				ep.Server = val
+			}
+		case "Port":
+			if p, err := strconv.Atoi(val); err == nil && p > 0 && p <= 65535 {
+				ep.Port = p
+			}
+		}
+	}
+	return ep
+}
+
+func parseNetworkSetupAutoProxy(raw string) (bool, string) {
+	var enabled bool
+	var url string
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "Enabled":
+			enabled = strings.EqualFold(val, "yes")
+		case "URL":
+			if val != "" && !strings.EqualFold(val, "(null)") {
+				url = val
+			}
+		}
+	}
+	return enabled, url
+}
+
+func parseNetworkSetupAutoDiscovery(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "Auto Proxy Discovery") {
+			return strings.EqualFold(strings.TrimSpace(v), "on")
+		}
+	}
+	return false
+}
+
+func parseNetworkSetupBypassDomains(raw string) []string {
+	var domains []string
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "There aren't any Bypass Domains") {
+			continue
+		}
+		domains = append(domains, trimmed)
+	}
+	return domains
+}
+
+func (s *helperServer) activeMacNetworkServices() []string {
+	out, err := s.opts.RunNetworkSetup("-listallnetworkservices")
 	if err != nil {
 		return nil
 	}

@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -581,4 +585,253 @@ func TestHelperDaemonRejectsUnauthorizedCaller(t *testing.T) {
 	if resp.OK || !strings.Contains(resp.Error, "unauthorized caller") {
 		t.Fatalf("expected unauthorized caller rejection, got: %+v", resp)
 	}
+}
+
+type fakeNetworkSetup struct {
+	mu       sync.Mutex
+	order    []string
+	services map[string]*macServiceProxyState
+	calls    int
+}
+
+func newFakeNetworkSetup(initial map[string]macServiceProxyState, order []string) *fakeNetworkSetup {
+	svcs := make(map[string]*macServiceProxyState, len(initial))
+	for k, v := range initial {
+		cp := v
+		if len(v.BypassDomains) > 0 {
+			cp.BypassDomains = append([]string(nil), v.BypassDomains...)
+		}
+		svcs[k] = &cp
+	}
+	return &fakeNetworkSetup{order: order, services: svcs}
+}
+
+func (f *fakeNetworkSetup) state(svc string) macServiceProxyState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := *f.services[svc]
+	if len(cp.BypassDomains) > 0 {
+		cp.BypassDomains = append([]string(nil), cp.BypassDomains...)
+	}
+	return cp
+}
+
+func (f *fakeNetworkSetup) run(args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if len(args) == 0 {
+		return nil, fmt.Errorf("empty networksetup args")
+	}
+	switch args[0] {
+	case "-listallnetworkservices":
+		lines := append([]string{"An asterisk (*) denotes that a network service is disabled."}, f.order...)
+		return []byte(strings.Join(lines, "\n") + "\n"), nil
+	case "-getwebproxy":
+		return formatProxyEndpoint(f.services[args[1]].Web), nil
+	case "-getsecurewebproxy":
+		return formatProxyEndpoint(f.services[args[1]].SecureWeb), nil
+	case "-getsocksfirewallproxy":
+		return formatProxyEndpoint(f.services[args[1]].SOCKS), nil
+	case "-getautoproxyurl":
+		st := f.services[args[1]]
+		urlVal := st.AutoProxyURL
+		if urlVal == "" {
+			urlVal = "(null)"
+		}
+		en := "No"
+		if st.AutoProxyEnabled {
+			en = "Yes"
+		}
+		return []byte(fmt.Sprintf("URL: %s\nEnabled: %s\n", urlVal, en)), nil
+	case "-getproxyautodiscovery":
+		v := "Off"
+		if f.services[args[1]].AutoDiscoveryOn {
+			v = "On"
+		}
+		return []byte("Auto Proxy Discovery: " + v + "\n"), nil
+	case "-getproxybypassdomains":
+		doms := f.services[args[1]].BypassDomains
+		if len(doms) == 0 {
+			return []byte(fmt.Sprintf("There aren't any Bypass Domains set on %s.\n", args[1])), nil
+		}
+		return []byte(strings.Join(doms, "\n") + "\n"), nil
+	case "-setwebproxy":
+		p, _ := strconv.Atoi(args[3])
+		f.services[args[1]].Web.Server = args[2]
+		f.services[args[1]].Web.Port = p
+		return nil, nil
+	case "-setwebproxystate":
+		f.services[args[1]].Web.Enabled = strings.EqualFold(args[2], "on")
+		return nil, nil
+	case "-setsecurewebproxy":
+		p, _ := strconv.Atoi(args[3])
+		f.services[args[1]].SecureWeb.Server = args[2]
+		f.services[args[1]].SecureWeb.Port = p
+		return nil, nil
+	case "-setsecurewebproxystate":
+		f.services[args[1]].SecureWeb.Enabled = strings.EqualFold(args[2], "on")
+		return nil, nil
+	case "-setsocksfirewallproxy":
+		p, _ := strconv.Atoi(args[3])
+		f.services[args[1]].SOCKS.Server = args[2]
+		f.services[args[1]].SOCKS.Port = p
+		return nil, nil
+	case "-setsocksfirewallproxystate":
+		f.services[args[1]].SOCKS.Enabled = strings.EqualFold(args[2], "on")
+		return nil, nil
+	case "-setautoproxyurl":
+		f.services[args[1]].AutoProxyURL = args[2]
+		return nil, nil
+	case "-setautoproxystate":
+		f.services[args[1]].AutoProxyEnabled = strings.EqualFold(args[2], "on")
+		return nil, nil
+	case "-setproxyautodiscovery":
+		f.services[args[1]].AutoDiscoveryOn = strings.EqualFold(args[2], "on")
+		return nil, nil
+	case "-setproxybypassdomains":
+		if len(args) == 3 && args[2] == "Empty" {
+			f.services[args[1]].BypassDomains = nil
+		} else {
+			f.services[args[1]].BypassDomains = append([]string(nil), args[2:]...)
+		}
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unexpected networksetup command: %v", args)
+	}
+}
+
+func formatProxyEndpoint(ep macProxyEndpoint) []byte {
+	en := "No"
+	if ep.Enabled {
+		en = "Yes"
+	}
+	return []byte(fmt.Sprintf("Enabled: %s\nServer: %s\nPort: %d\nAuthenticated Proxy Enabled: 0\n", en, ep.Server, ep.Port))
+}
+
+func TestHelperSystemProxyPreservesAndRestoresClash(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost", "*.crashlytics.com", "<local>"},
+	}
+	wifiOffInitial := macServiceProxyState{
+		AutoProxyEnabled: true,
+		AutoProxyURL:     "http://127.0.0.1:7890/pac",
+		AutoDiscoveryOn:  true,
+	}
+
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Ethernet": clashInitial,
+		"Wi-Fi":    wifiOffInitial,
+	}, []string{"Ethernet", "Wi-Fi", "*Disabled USB"})
+
+	srv := newHelperServer(ctx, helperOptions{
+		RunNetworkSetup:  fake.run,
+		ProcessAlive:     func(int) bool { return true },
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	creds := peerCredentials{PID: 12345, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	// 1. Clearing before any YG takeover must be a complete no-op (never wipes Clash).
+	if err := srv.clearSystemProxy(); err != nil {
+		t.Fatalf("empty clearSystemProxy failed: %v", err)
+	}
+	if fake.calls != 0 {
+		t.Fatalf("expected 0 networksetup calls on empty clear, got %d", fake.calls)
+	}
+
+	// 2. YG takes over 7894, then changes port to 7895 while still connected.
+	if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+		t.Fatalf("setSystemProxy 7894 failed: %v", err)
+	}
+	if got := fake.state("Ethernet").Web; got != (macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894}) {
+		t.Fatalf("expected Ethernet web 7894, got %+v", got)
+	}
+	if err := srv.setSystemProxy(7895, 7895, creds); err != nil {
+		t.Fatalf("setSystemProxy 7895 failed: %v", err)
+	}
+
+	// 3. YG disconnects -> Ethernet must restore back to Clash 7890 + original bypass, Wi-Fi back to PAC + off.
+	if err := srv.clearSystemProxy(); err != nil {
+		t.Fatalf("clearSystemProxy failed: %v", err)
+	}
+	if got := fake.state("Ethernet"); !reflect.DeepEqual(got, clashInitial) {
+		t.Fatalf("Ethernet not restored to Clash state:\n got=%+v\nwant=%+v", got, clashInitial)
+	}
+	gotWifi := fake.state("Wi-Fi")
+	if gotWifi.Web.Enabled || gotWifi.SecureWeb.Enabled || gotWifi.SOCKS.Enabled ||
+		gotWifi.AutoProxyEnabled != wifiOffInitial.AutoProxyEnabled ||
+		gotWifi.AutoProxyURL != wifiOffInitial.AutoProxyURL ||
+		gotWifi.AutoDiscoveryOn != wifiOffInitial.AutoDiscoveryOn ||
+		len(gotWifi.BypassDomains) != 0 {
+		t.Fatalf("Wi-Fi not restored to original PAC/off state:\n got=%+v\nwant=%+v", gotWifi, wifiOffInitial)
+	}
+
+	// 4. External takeover guard: Clash reclaims 7890 while YG is running -> YG disconnect must NOT touch 7890.
+	if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+		t.Fatalf("setSystemProxy second round failed: %v", err)
+	}
+	fake.mu.Lock()
+	fake.services["Ethernet"].Web = macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890}
+	fake.services["Ethernet"].SecureWeb = macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890}
+	fake.services["Ethernet"].SOCKS = macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890}
+	fake.services["Ethernet"].BypassDomains = []string{"custom.clash.local"}
+	fake.mu.Unlock()
+
+	if err := srv.clearSystemProxy(); err != nil {
+		t.Fatalf("clearSystemProxy after Clash takeover failed: %v", err)
+	}
+	gotEth := fake.state("Ethernet")
+	if gotEth.Web.Port != 7890 || !gotEth.Web.Enabled || !reflect.DeepEqual(gotEth.BypassDomains, []string{"custom.clash.local"}) {
+		t.Fatalf("clearSystemProxy clobbered Clash's reclaimed proxy: %+v", gotEth)
+	}
+}
+
+func TestHelperSystemProxyOwnerWatchdogRestoresClashOnCrash(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost"},
+	}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Ethernet": clashInitial,
+	}, []string{"Ethernet"})
+
+	var alive atomic.Bool
+	alive.Store(true)
+	srv := newHelperServer(ctx, helperOptions{
+		RunNetworkSetup:  fake.run,
+		ProcessAlive:     func(int) bool { return alive.Load() },
+		ProcessExecPath:  func(int) (string, error) { return "/Applications/YG VPN.app/Contents/MacOS/YG VPN", nil },
+		WatchdogInterval: 20 * time.Millisecond,
+	})
+	creds := peerCredentials{PID: 54321, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+		t.Fatalf("setSystemProxy failed: %v", err)
+	}
+	if fake.state("Ethernet").Web.Port != 7894 {
+		t.Fatalf("expected YG 7894 active before crash")
+	}
+
+	// Simulate abrupt kill -9 of YG VPN in non-TUN mode.
+	alive.Store(false)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if reflect.DeepEqual(fake.state("Ethernet"), clashInitial) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("proxy owner watchdog did not restore Clash 7890 after crash; got %+v", fake.state("Ethernet"))
 }

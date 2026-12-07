@@ -142,13 +142,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             }()
             if systemProxy.ownsSettings && !willReuseSystemProxy {
                 do {
-                    if try await ensureHelperInstalled(allowPrompt: true) {
-                        try await YGTunHelper.clearSystemProxy()
-                    } else if !helperInstallDeclined {
-                        try systemProxy.disable()
-                    }
-                } catch YGTunHelperError.authorizationCancelled {
-                    lastProblem = "已取消一次性后台服务授权，未能清理上次残留的系统代理。"
+                    try systemProxy.disable()
                 } catch {
                     lastProblem = error.localizedDescription
                 }
@@ -192,13 +186,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         stopPeriodicSync()
         activeSyncTask?.cancel()
         activeSyncTask = nil
-        if proxyAppliedViaHelper || (tunHelperReady && (proxyApplied || systemProxy.ownsSettings)) {
-            YGTunHelper.clearSystemProxySync(timeout: 1.5)
-            proxyAppliedViaHelper = false
-            proxyApplied = false
-        } else if systemProxy.ownsSettings {
-            try? systemProxy.disable()
-        }
+        try? clearAppliedSystemProxySync(timeout: 1.5)
         localTunnel?.stop(.appQuit)
     }
 
@@ -863,18 +851,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             lastProblem = nil
         }
         if let tunnel = localTunnel {
-            if proxyApplied || systemProxy.ownsSettings {
-                if proxyAppliedViaHelper || tunHelperReady {
-                    YGTunHelper.clearSystemProxySync(timeout: 2.0)
-                    proxyAppliedViaHelper = false
-                    proxyApplied = false
-                    appliedSystemProxyPorts = nil
-                } else {
-                    try? systemProxy.disable()
-                    proxyApplied = false
-                    appliedSystemProxyPorts = nil
-                }
-            }
+            try? clearAppliedSystemProxySync(timeout: 2.0)
             message = "正在断开…"
             nodeNotice = notice
             render()
@@ -987,21 +964,22 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         appliedSystemProxyPorts = (socks, http)
     }
 
-    private func disableSystemProxy() async throws {
-        let canUseHelper: Bool
+    private func clearAppliedSystemProxySync(timeout: TimeInterval) throws {
         if proxyAppliedViaHelper {
-            canUseHelper = true
-        } else if tunHelperReady {
-            canUseHelper = await YGTunHelper.isHelperReachable()
-        } else {
-            canUseHelper = false
+            YGTunHelper.clearSystemProxySync(timeout: timeout)
+            proxyAppliedViaHelper = false
         }
-        if canUseHelper {
+        if systemProxy.ownsSettings {
+            try systemProxy.disable()
+        }
+        proxyApplied = false
+        appliedSystemProxyPorts = nil
+    }
+
+    private func disableSystemProxy() async throws {
+        if proxyAppliedViaHelper {
             try await YGTunHelper.clearSystemProxy()
             proxyAppliedViaHelper = false
-            proxyApplied = false
-            appliedSystemProxyPorts = nil
-            return
         }
         if systemProxy.ownsSettings {
             try systemProxy.disable()
@@ -1997,19 +1975,11 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         if let tunnel = localTunnel {
-            if proxyApplied || systemProxy.ownsSettings {
-                if proxyAppliedViaHelper || tunHelperReady {
-                    YGTunHelper.clearSystemProxySync(timeout: 2.0)
-                    proxyAppliedViaHelper = false
-                    proxyApplied = false
-                    appliedSystemProxyPorts = nil
-                } else {
-                    do {
-                        try systemProxy.disable()
-                        proxyApplied = false
-                        appliedSystemProxyPorts = nil
-                    } catch { showError("恢复系统代理失败", error); return }
-                }
+            do {
+                try clearAppliedSystemProxySync(timeout: 2.0)
+            } catch {
+                showError("恢复系统代理失败", error)
+                return
             }
             message = "正在断开…"
             render()
@@ -2107,14 +2077,11 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         tunnel.onStop = { [weak self, weak tunnel] problem in
             guard let self, let tunnel, self.localTunnel === tunnel else { return }
-            if self.proxyAppliedViaHelper || (self.tunHelperReady && (self.proxyApplied || self.systemProxy.ownsSettings)) {
-                YGTunHelper.clearSystemProxySync(timeout: 2.0)
-                self.proxyAppliedViaHelper = false
-            } else if self.systemProxy.ownsSettings {
-                do { try self.systemProxy.disable() } catch { self.showError("恢复系统代理失败", error) }
+            do {
+                try self.clearAppliedSystemProxySync(timeout: 2.0)
+            } catch {
+                self.showError("恢复系统代理失败", error)
             }
-            self.proxyApplied = false
-            self.appliedSystemProxyPorts = nil
             let switching = self.wantsConnection && self.switchingID != nil
             self.localTunnel = nil
             self.latest = YGMeasurement()
