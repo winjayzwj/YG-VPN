@@ -397,6 +397,21 @@ enum YGSubscriptionError: LocalizedError, Equatable, Sendable {
     }
 }
 
+// MARK: - Cloud Reconciliation Result
+
+struct YGCloudSubscriptionFailure: Equatable, Sendable {
+    let cloudID: String
+    let name: String
+    let reason: String
+}
+
+struct YGCloudSubscriptionReconcileResult: Equatable, Sendable {
+    let changed: Bool
+    let activeSubRevoked: Bool
+    let activeSubUpdated: Bool
+    let failedSubscriptions: [YGCloudSubscriptionFailure]
+}
+
 // MARK: - Subscription Store
 
 @MainActor
@@ -613,7 +628,7 @@ final class YGSubscriptionStore {
     func reconcileCloudSubscriptions(
         _ payloads: [YGCloudSubscriptionPayload],
         scriptURL: URL? = nil
-    ) async -> (changed: Bool, activeSubRevoked: Bool, activeSubUpdated: Bool) {
+    ) async -> YGCloudSubscriptionReconcileResult {
         let existingCloudByID = Dictionary(
             uniqueKeysWithValues: state.subscriptions
                 .filter { $0.source == .companyImported }
@@ -624,6 +639,7 @@ final class YGSubscriptionStore {
         var nextCloud: [YGSubscriptionRecord] = []
         var seenIDs = Set<String>()
         var activeSubUpdated = false
+        var failedSubscriptions: [YGCloudSubscriptionFailure] = []
 
         for payload in payloads {
             let cleanCloudID = payload.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -642,8 +658,11 @@ final class YGSubscriptionStore {
                 return FileManager.default.fileExists(atPath: url.path)
             }()
 
+            let cleanName = Self.cleanDisplayName(payload.name, fallback: "公司订阅")
             let rawData = Data(payload.rawYaml.utf8)
             guard !rawData.isEmpty, rawData.count <= YGYAMLImporter.maxInputBytes else {
+                let reason = rawData.isEmpty ? "订阅 YAML 内容为空" : "订阅 YAML 体积超过 16 MB 上限"
+                failedSubscriptions.append(YGCloudSubscriptionFailure(cloudID: cleanCloudID, name: cleanName, reason: reason))
                 if let existing, existingFileExists {
                     Self.log.error("cloud subscription id=\(cleanCloudID, privacy: .public) payload empty or oversized; keeping existing local cache")
                     nextCloud.append(existing)
@@ -661,7 +680,6 @@ final class YGSubscriptionStore {
                 computedHash = trimmedPayloadHash
             }
 
-            let cleanName = Self.cleanDisplayName(payload.name, fallback: "公司订阅")
             let usage: YGSubscriptionUsage? = {
                 let expireDate = YGAuthClient.parseISO8601(payload.expireAt)
                 if payload.uploadBytes == 0 && payload.downloadBytes == 0 && payload.totalBytes == 0 && expireDate == nil {
@@ -728,6 +746,13 @@ final class YGSubscriptionStore {
                 )
                 nextCloud.append(record)
             } catch {
+                failedSubscriptions.append(
+                    YGCloudSubscriptionFailure(
+                        cloudID: cleanCloudID,
+                        name: cleanName,
+                        reason: error.localizedDescription
+                    )
+                )
                 if let existing, existingFileExists {
                     Self.log.error("cloud subscription id=\(cleanCloudID, privacy: .public) failed validation; preserving existing local copy: \(error.localizedDescription, privacy: .public)")
                     nextCloud.append(existing)
@@ -769,7 +794,12 @@ final class YGSubscriptionStore {
             }
         }
 
-        return (changed: changed, activeSubRevoked: activeSubRevoked, activeSubUpdated: activeSubUpdated)
+        return YGCloudSubscriptionReconcileResult(
+            changed: changed,
+            activeSubRevoked: activeSubRevoked,
+            activeSubUpdated: activeSubUpdated,
+            failedSubscriptions: failedSubscriptions
+        )
     }
 
     /// Removes all company-imported cloud subscriptions on sign-out while keeping local subscriptions intact.

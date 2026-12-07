@@ -211,6 +211,10 @@ struct TestSubscriptionsRunner {
                 try await testYAMLImportSubscriptionEdgeCases(scriptURL: scriptURL)
             }
 
+            try await run("yaml_import.rb real-world Clash/Mihomo quirks: Date/Time/Symbol, unquoted dns *.lan, double-quoted regex escapes, flow IPv6/special names & multi-doc") {
+                try await testRealWorldClashSubscriptionQuirks(scriptURL: scriptURL)
+            }
+
             try await run("YGYAMLSubscriptionParseResult.primaryGroupName election priority & precomputed caches") {
                 try testPrimaryGroupElectionAndCaches()
             }
@@ -424,6 +428,76 @@ struct TestSubscriptionsRunner {
         )
         try expectEqual(parsedThree.rawRules, ["MATCH,MainProxy"], "3-field MATCH,,target must normalize to MATCH,target")
         try expectEqual(parsedThree.primaryGroupName, "MainProxy", "3-field MATCH target elected as primaryGroupName")
+    }
+
+    // MARK: - 1.5. Real-world Clash/Mihomo YAML quirks (Psych Date/Time/Symbol, dns *.lan, regex escapes, flow quirks)
+
+    static func testRealWorldClashSubscriptionQuirks(scriptURL: URL) async throws {
+        // 1. Unquoted Date, ISO Time, :symbol scalar, leading-zero short-id, and extra leading `---`
+        let dateTimeSymbolYAML = """
+        ---
+        ---
+        expire-date: 2027-02-04
+        updated-at: 2026-12-07T08:30:00Z
+        meta-tag: :zenith
+        proxies:
+          - name: "🇭🇰 香港 01"
+            type: vless
+            server: 198.51.100.71
+            port: 443
+            uuid: 11111111-2222-3333-4444-555555555555
+            reality-opts:
+              public-key: abcdef
+              short-id: 01234567
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies:
+              - "🇭🇰 香港 01"
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let parsedDate = try await YGYAMLImporter.parseSubscriptionData(
+            Data(dateTimeSymbolYAML.utf8),
+            fileName: "dates.yaml",
+            scriptURL: scriptURL
+        )
+        try expectEqual(parsedDate.proxies.count, 1, "Date/Time/Symbol YAML must parse without Psych::DisallowedClass")
+        try expect(parsedDate.proxies[0].proxyYAML.contains("\"01234567\""), "leading-zero short-id must remain exact string")
+
+        // 2. Real airport YAML quirks: unquoted `*.lan` in stripped `dns:`, double-quoted regex escapes,
+        //    flow mapping with missing spaces / IPv6 / unquoted `[IEPL]` / `剩余流量: 100G`, tab indent, and 1 malformed flow line.
+        let quirkyAirportYAML = """
+        port: 7890
+        dns:
+          enable: true
+          fake-ip-filter:
+            - *.lan
+            - +.msftconnecttest.com
+        proxies:
+        \t- {name: [IEPL] 香港 01, type: vmess, server: 2001:db8::1, port:443, uuid: 11111111-2222-3333-4444-555555555555, alterId:0, cipher: auto}
+          - {name: 剩余流量: 100 GB, type: ss, server: 198.51.100.72, port: 8388, cipher: aes-128-gcm, password: demo}
+          - {name: @官网通知, type: trojan, server: 198.51.100.73, port: 443, password: demo}
+          - {name: "坏行测试" "多余引号", type: ss, server: 198.51.100.74, port: 443}
+        proxy-groups:
+          - name: 🚀 节点选择
+            type: select
+            include-all-proxies: true
+            filter: "(?i)\\(hk\\)|香港|\\.com|\\d+"
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let parsedQuirky = try await YGYAMLImporter.parseSubscriptionData(
+            Data(quirkyAirportYAML.utf8),
+            fileName: "zenithgrid-quirks.yaml",
+            scriptURL: scriptURL
+        )
+        try expectEqual(parsedQuirky.proxies.count, 3, "3 valid quirky flow proxies should be rescued while 1 malformed flow line is skipped")
+        try expect(parsedQuirky.skippedProxyCount >= 1, "dropped broken flow line counted in skippedProxyCount")
+        try expectEqual(parsedQuirky.proxies[0].server, "2001:db8::1", "unquoted IPv6 in flow proxy rescued")
+        try expectEqual(parsedQuirky.proxies[0].port, 443, "missing-space port:443 rescued")
+        try expectEqual(parsedQuirky.proxies[1].name, "剩余流量: 100 GB", "colon-space proxy name rescued")
+        try expectEqual(parsedQuirky.proxies[2].name, "@官网通知", "@-prefixed proxy name rescued")
     }
 
     // MARK: - 2. primaryGroupName election & precomputed caches
@@ -652,6 +726,9 @@ struct TestSubscriptionsRunner {
         )
         let rBroken = await mixedDateStore.reconcileCloudSubscriptions([brokenCloudSub1], scriptURL: scriptURL)
         try expectEqual(rBroken.activeSubRevoked, false, "invalid cloud YAML must NOT revoke existing cached cloud subscription")
+        try expectEqual(rBroken.failedSubscriptions.count, 1, "invalid cloud YAML must be reported in failedSubscriptions")
+        try expectEqual(rBroken.failedSubscriptions.first?.cloudID, "corp-1", "failedSubscriptions records cloudID")
+        try expectEqual(rBroken.failedSubscriptions.first?.name, "公司专线", "failedSubscriptions records display name")
         try expectEqual(mixedDateStore.state.activeSubscriptionID, cloudRecordID, "activeSubscriptionID preserved on parse failure")
         try expectEqual(
             mixedDateStore.subscription(id: cloudRecordID)?.contentHash,

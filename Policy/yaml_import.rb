@@ -47,6 +47,7 @@ module YGYAMLImport
   ALLOWED_TAGS = [
     nil, '',
     '!str', '!int', '!float', '!bool', '!null', '!map', '!seq', '!merge',
+    '!timestamp', '!binary',
     'tag:yaml.org,2002:str',
     'tag:yaml.org,2002:int',
     'tag:yaml.org,2002:float',
@@ -54,8 +55,14 @@ module YGYAMLImport
     'tag:yaml.org,2002:null',
     'tag:yaml.org,2002:map',
     'tag:yaml.org,2002:seq',
-    'tag:yaml.org,2002:merge'
+    'tag:yaml.org,2002:merge',
+    'tag:yaml.org,2002:timestamp',
+    'tag:yaml.org,2002:binary'
   ].freeze
+
+  FALLBACK_STRIPPABLE_SECTIONS = (STRIPPED_TOP_LEVEL_KEYS + %w[
+    sniffer hosts geox-url ntp experimental
+  ]).freeze
 
   REMOTE_PROTOCOLS = %w[
     ss shadowsocks ssr shadowsocksr snell socks5 http vmess vless trojan
@@ -198,6 +205,132 @@ module YGYAMLImport
     end
   end
 
+  def self.materialize_scalar(node)
+    val = node.value.to_s
+    tag = node.tag
+
+    if node.quoted || node.style == Psych::Nodes::Scalar::SINGLE_QUOTED ||
+       node.style == Psych::Nodes::Scalar::DOUBLE_QUOTED ||
+       node.style == Psych::Nodes::Scalar::LITERAL ||
+       node.style == Psych::Nodes::Scalar::FOLDED
+      return val
+    end
+
+    case tag
+    when '!str', 'tag:yaml.org,2002:str',
+         '!timestamp', 'tag:yaml.org,2002:timestamp',
+         '!binary', 'tag:yaml.org,2002:binary'
+      return val
+    when '!null', 'tag:yaml.org,2002:null'
+      return nil
+    when '!bool', 'tag:yaml.org,2002:bool'
+      lower = val.downcase
+      return true if lower == 'true' || lower == 'yes' || lower == 'on'
+      return false if lower == 'false' || lower == 'no' || lower == 'off'
+      return val
+    when '!int', 'tag:yaml.org,2002:int'
+      return val.to_i if val.match?(/\A[+-]?\d+\z/)
+      return val.to_i(16) if val.match?(/\A0x[0-9a-fA-F]+\z/)
+      return val
+    when '!float', 'tag:yaml.org,2002:float'
+      begin
+        f = Float(val)
+        return f if f.finite?
+      rescue ArgumentError
+        # Keep string
+      end
+      return val
+    end
+
+    return nil if val.empty? || val == '~' || val == 'null' || val == 'Null' || val == 'NULL'
+    return true if val == 'true' || val == 'True' || val == 'TRUE'
+    return false if val == 'false' || val == 'False' || val == 'FALSE'
+    return 0 if val == '0'
+    return val.to_i if val.match?(/\A[+-]?[1-9]\d*\z/)
+    return val.to_i(16) if val.match?(/\A0x[0-9a-fA-F]+\z/)
+    if val.match?(/\A[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?\z/) || val.match?(/\A[+-]?\d+[eE][+-]?\d+\z/)
+      begin
+        f = Float(val)
+        return f if f.finite?
+      rescue ArgumentError
+        # Fall through as String
+      end
+    end
+    # Dates (YYYY-MM-DD), timestamps, `:symbol`-like scalars, leading-zero IDs, and everything else
+    # stay safe Strings without triggering Psych::DisallowedClass.
+    val
+  end
+
+  def self.materialize_ast_node(node, anchors, depth, active_anchors)
+    raise Error, 'yaml_too_complex' if depth > MAX_AST_DEPTH
+    return nil unless node
+
+    case node
+    when Psych::Nodes::Scalar
+      materialize_scalar(node)
+    when Psych::Nodes::Alias
+      target = anchors[node.anchor]
+      raise Error, 'invalid_yaml' unless target
+      raise Error, 'invalid_yaml' if active_anchors.include?(node.anchor)
+      active_anchors.push(node.anchor)
+      begin
+        materialize_ast_node(target, anchors, depth + 1, active_anchors)
+      ensure
+        active_anchors.pop
+      end
+    when Psych::Nodes::Sequence
+      pushed = false
+      if node.anchor && !active_anchors.include?(node.anchor)
+        active_anchors.push(node.anchor)
+        pushed = true
+      end
+      begin
+        arr = []
+        Array(node.children).each do |child|
+          arr << materialize_ast_node(child, anchors, depth + 1, active_anchors)
+        end
+        arr
+      ensure
+        active_anchors.pop if pushed
+      end
+    when Psych::Nodes::Mapping
+      pushed = false
+      if node.anchor && !active_anchors.include?(node.anchor)
+        active_anchors.push(node.anchor)
+        pushed = true
+      end
+      begin
+        explicit = {}
+        merged = {}
+        Array(node.children).each_slice(2) do |k_node, v_node|
+          next unless k_node
+          is_merge = k_node.is_a?(Psych::Nodes::Scalar) &&
+                     !k_node.quoted &&
+                     (k_node.tag == '!merge' || k_node.tag == 'tag:yaml.org,2002:merge' || k_node.value == '<<')
+          val = materialize_ast_node(v_node, anchors, depth + 1, active_anchors)
+          if is_merge
+            if val.is_a?(Hash)
+              val.each { |mk, mv| merged[mk] = mv unless merged.key?(mk) }
+            elsif val.is_a?(Array)
+              val.each do |entry|
+                next unless entry.is_a?(Hash)
+                entry.each { |mk, mv| merged[mk] = mv unless merged.key?(mk) }
+              end
+            end
+          else
+            key = materialize_ast_node(k_node, anchors, depth + 1, active_anchors)
+            explicit[key] = val
+          end
+        end
+        merged.empty? ? explicit : merged.merge(explicit)
+      ensure
+        active_anchors.pop if pushed
+      end
+    else
+      nil
+    end
+  end
+
   def self.safe_parse_yaml(text)
     begin
       stream = Psych.parse_stream(text)
@@ -205,31 +338,313 @@ module YGYAMLImport
       raise Error, 'invalid_yaml'
     end
 
-    docs = stream.children
+    docs = Array(stream.children).reject do |d|
+      r = d.root
+      r.nil? || (r.is_a?(Psych::Nodes::Scalar) && r.value.to_s.strip.empty?)
+    end
     raise Error, 'empty_content' if docs.empty?
     raise Error, 'invalid_yaml' if docs.size > 1
 
     root = docs.first.root
-    if root.nil? || (root.is_a?(Psych::Nodes::Scalar) && root.value.to_s.strip.empty?)
-      raise Error, 'empty_content'
-    end
     raise Error, 'invalid_yaml' unless root.is_a?(Psych::Nodes::Mapping)
 
     anchors = {}
     collect_and_validate_ast(root, anchors, 0)
     count_expanded_nodes(root, anchors, 0, [], { count: 0 })
 
-    begin
-      doc = Psych.safe_load(text, permitted_classes: [], permitted_symbols: [], aliases: true)
-    rescue Psych::DisallowedClass
-      raise Error, 'unsafe_yaml_tag'
-    rescue Psych::Exception
-      raise Error, 'invalid_yaml'
-    end
-
+    doc = materialize_ast_node(root, anchors, 0, [])
     raise Error, 'empty_content' if doc.nil?
     raise Error, 'invalid_yaml' unless doc.is_a?(Hash)
     doc
+  end
+
+  def self.fix_double_quoted_regex_escapes(line)
+    out = +''
+    i = 0
+    len = line.length
+    in_single = false
+    in_double = false
+    valid_yaml_escapes = %w[0 a b t n v f r e N _ L P " / \\ x u U].freeze
+
+    while i < len
+      ch = line[i]
+      if !in_double && ch == "'"
+        in_single = !in_single
+        out << ch
+        i += 1
+      elsif !in_single && ch == '"'
+        in_double = !in_double
+        out << ch
+        i += 1
+      elsif in_double && ch == '\\' && i + 1 < len
+        nxt = line[i + 1]
+        if valid_yaml_escapes.include?(nxt) || nxt == ' ' || nxt == "\t"
+          out << ch << nxt
+          i += 2
+        else
+          # Escape non-standard regex backslashes inside double quotes (e.g. \. \d \( \|).
+          out << '\\\\' << nxt
+          i += 2
+        end
+      elsif !in_single && !in_double && ch == '#' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == "\t")
+        out << line[i..-1]
+        break
+      else
+        out << ch
+        i += 1
+      end
+    end
+    out
+  end
+
+  def self.split_flow_top_level(inner)
+    parts = []
+    start = 0
+    depth = 0
+    in_single = false
+    in_double = false
+    escaped = false
+
+    inner.length.times do |i|
+      ch = inner[i]
+      if escaped
+        escaped = false
+        next
+      end
+      if ch == '\\' && in_double
+        escaped = true
+        next
+      end
+      if ch == "'" && !in_double
+        if in_single && inner[i + 1] == "'"
+          next
+        end
+        in_single = !in_single
+        next
+      end
+      if ch == '"' && !in_single
+        in_double = !in_double
+        next
+      end
+      next if in_single || in_double
+      if ch == '{' || ch == '['
+        depth += 1
+      elsif ch == '}' || ch == ']'
+        depth -= 1 if depth > 0
+      elsif ch == ',' && depth == 0
+        parts << inner[start...i]
+        start = i + 1
+      end
+    end
+    parts << inner[start..-1]
+    parts
+  end
+
+  def self.find_flow_pair_colon(pair)
+    in_single = false
+    in_double = false
+    escaped = false
+    pair.length.times do |i|
+      ch = pair[i]
+      if escaped
+        escaped = false
+        next
+      end
+      if ch == '\\' && in_double
+        escaped = true
+        next
+      end
+      if ch == "'" && !in_double
+        in_single = !in_single
+        next
+      end
+      if ch == '"' && !in_single
+        in_double = !in_double
+        next
+      end
+      return i if !in_single && !in_double && ch == ':'
+    end
+    nil
+  end
+
+  def self.repair_flow_proxy_line(raw_line)
+    m = raw_line.match(/\A(\s*-\s*)\{(.*)\}(\s*(?:#.*)?)\z/)
+    return raw_line unless m
+    prefix = m[1]
+    inner = m[2]
+    suffix = m[3]
+
+    repaired_parts = split_flow_top_level(inner).map do |part|
+      trimmed = part.strip
+      next trimmed if trimmed.empty?
+      cidx = find_flow_pair_colon(trimmed)
+      next trimmed unless cidx && cidx > 0
+
+      key = trimmed[0...cidx].strip
+      val = trimmed[(cidx + 1)..-1].strip
+      if val.empty?
+        "#{key}: "
+      elsif (val.start_with?('"') && val.end_with?('"')) ||
+            (val.start_with?("'") && val.end_with?("'")) ||
+            (val.start_with?('{') && val.end_with?('}')) ||
+            (val.start_with?('[') && val.end_with?(']'))
+        "#{key}: #{val}"
+      else
+        needs_quote = val.start_with?('[', '{', '*', '&', '!', '%', '@', '`', '?', ',') ||
+                      val.include?(': ') ||
+                      val.include?(' #') ||
+                      (val.count(':') >= 2)
+        formatted_val = needs_quote ? yaml_quote_string(val) : val
+        "#{key}: #{formatted_val}"
+      end
+    end
+    "#{prefix}{#{repaired_parts.join(', ')}}#{suffix}"
+  end
+
+  def self.strip_unreferenced_ignored_sections(lines)
+    # Partition into top-level blocks; only strip known unused sections that do not define anchors referenced later.
+    blocks = []
+    current_key = nil
+    current_lines = []
+
+    lines.each do |line|
+      trimmed = line.strip
+      is_top_key = !line.start_with?(' ', "\t") &&
+                   !trimmed.empty? &&
+                   !trimmed.start_with?('#', '-', '---', '...') &&
+                   line.include?(':')
+      if is_top_key
+        blocks << [current_key, current_lines] unless current_lines.empty?
+        colon = line.index(':')
+        current_key = line[0...colon].strip.gsub(/\A["']|["']\z/, '').downcase
+        current_lines = [line]
+      else
+        current_lines << line
+      end
+    end
+    blocks << [current_key, current_lines] unless current_lines.empty?
+
+    kept_text = blocks.reject { |k, _| k && FALLBACK_STRIPPABLE_SECTIONS.include?(k) }
+                      .map { |_, bl| bl.join("\n") }
+                      .join("\n")
+
+    blocks.flat_map do |k, bl|
+      if k && FALLBACK_STRIPPABLE_SECTIONS.include?(k)
+        anchors_in_block = bl.join("\n").scan(/&([A-Za-z0-9_-]+)/).flatten.uniq
+        referenced = anchors_in_block.any? { |a| kept_text.include?("*#{a}") }
+        referenced ? bl : []
+      else
+        bl
+      end
+    end
+  end
+
+  def self.preprocess_clash_yaml_for_fallback(text, strip_unused:)
+    raw_lines = text.gsub("\r\n", "\n").gsub("\r", "\n").split("\n", -1)
+    defined_anchors = {}
+    raw_lines.each do |l|
+      l.scan(/&([A-Za-z0-9_-]+)/).each { |m| defined_anchors[m[0]] = true }
+    end
+
+    lines = raw_lines.map do |line|
+      # Convert leading tabs to 2 spaces only.
+      fixed_indent = line.sub(/\A(\t+)/) { |tabs| '  ' * tabs.length }
+      fix_double_quoted_regex_escapes(fixed_indent)
+    end
+    lines = strip_unreferenced_ignored_sections(lines) if strip_unused
+
+    section = nil
+    lines = lines.map do |line|
+      trimmed = line.strip
+      if !line.start_with?(' ') && !trimmed.empty? && !trimmed.start_with?('#', '-', '---', '...') && line.include?(':')
+        section = line[0...line.index(':')].strip.gsub(/\A["']|["']\z/, '').downcase
+        line
+      elsif section == 'proxies' && trimmed.match?(/\A-\s*\{.*\}\s*(?:#.*)?\z/)
+        repair_flow_proxy_line(line)
+      elsif (section == 'proxies' || section == 'proxy-groups') &&
+            (m = line.match(/\A(\s*(?:-\s+)?name\s*:\s*)(.+?)\s*\z/))
+        prefix = m[1]
+        val = m[2]
+        if (val.start_with?('"') && val.end_with?('"')) ||
+           (val.start_with?("'") && val.end_with?("'"))
+          line
+        elsif val.start_with?('[', '{', '@', '%', '`', '!') ||
+              (val.start_with?('*') && !defined_anchors[val[1..-1].to_s.strip]) ||
+              val.include?(': ')
+          "#{prefix}#{yaml_quote_string(val)}"
+        else
+          line
+        end
+      elsif (section == 'rules' || section == 'proxy-groups') &&
+            (m = line.match(/\A(\s*-\s+)(.+?)\s*\z/))
+        prefix = m[1]
+        val = m[2]
+        if (val.start_with?('"') && val.end_with?('"')) ||
+           (val.start_with?("'") && val.end_with?("'")) ||
+           (val.start_with?('{') && val.end_with?('}')) ||
+           (val.start_with?('[') && val.end_with?(']')) ||
+           val.match?(/\A[A-Za-z0-9_.-]+\s*:/)
+          line
+        elsif val.start_with?('[', '@', '%', '`', '!') ||
+              (val.start_with?('*') && !defined_anchors[val[1..-1].to_s.strip])
+          "#{prefix}#{yaml_quote_string(val)}"
+        else
+          line
+        end
+      else
+        line
+      end
+    end
+    lines.join("\n")
+  end
+
+  def self.drop_broken_single_line_flow_proxies(text)
+    lines = text.split("\n", -1)
+    in_proxies = false
+    kept = []
+    dropped = 0
+
+    lines.each do |line|
+      trimmed = line.strip
+      if !line.start_with?(' ') && !trimmed.empty? && !trimmed.start_with?('#', '-', '---', '...') && line.include?(':')
+        top_key = line[0...line.index(':')].strip.gsub(/\A["']|["']\z/, '').downcase
+        in_proxies = (top_key == 'proxies')
+        kept << line
+      elsif in_proxies && trimmed.match?(/\A-\s*\{.*\}\s*(?:#.*)?\z/)
+        begin
+          Psych.parse_stream("proxies:\n#{line}\n")
+          kept << line
+        rescue Psych::Exception
+          dropped += 1
+        end
+      else
+        kept << line
+      end
+    end
+    [kept.join("\n"), dropped]
+  end
+
+  def self.safe_parse_yaml_with_fallback(text, allow_subscription_repair: false)
+    begin
+      return [safe_parse_yaml(text), 0]
+    rescue Error => e
+      raise unless e.message == 'invalid_yaml'
+    end
+
+    # Never bypass explicit unsafe YAML tag rejections.
+    raise Error, 'unsafe_yaml_tag' if text.match?(/!ruby\//i)
+
+    repaired = preprocess_clash_yaml_for_fallback(text, strip_unused: allow_subscription_repair)
+    begin
+      return [safe_parse_yaml(repaired), 0]
+    rescue Error => e
+      raise unless allow_subscription_repair && e.message == 'invalid_yaml'
+    end
+
+    pruned, dropped = drop_broken_single_line_flow_proxies(repaired)
+    raise Error, 'invalid_yaml' if dropped == 0
+
+    [safe_parse_yaml(pruned), dropped]
   end
 
   def self.clean_control_chars(str)
@@ -1301,7 +1716,7 @@ module YGYAMLImport
   def self.run_parse_subscription(path)
     raw = read_input(path)
     text = prepare_text(raw)
-    doc = safe_parse_yaml(text)
+    doc, dropped_syntax_proxies = safe_parse_yaml_with_fallback(text, allow_subscription_repair: true)
 
     # Explicitly strip conflicting/dangerous top-level fields before extraction.
     sanitized_doc = doc.reject { |k, _| STRIPPED_TOP_LEVEL_KEYS.include?(k.to_s.downcase) }
@@ -1312,6 +1727,7 @@ module YGYAMLImport
       max_proxies: MAX_SUBSCRIPTION_PROXIES,
       name_map: proxy_name_map
     )
+    skipped_proxy_count += dropped_syntax_proxies
     valid_proxy_providers, proxy_providers_yaml = parse_proxy_providers(sanitized_doc)
     valid_rule_providers, rule_providers_yaml = parse_rule_providers(sanitized_doc)
 
@@ -1364,7 +1780,7 @@ module YGYAMLImport
 
     raw = read_input(argv[1])
     text = prepare_text(raw)
-    doc = safe_parse_yaml(text)
+    doc, _dropped = safe_parse_yaml_with_fallback(text, allow_subscription_repair: false)
 
     proxies, skipped_proxy_count, remote_names, direct_names, reject_names = parse_proxies(doc)
     rules = parse_rules(doc, remote_names, direct_names, reject_names)
