@@ -1,6 +1,6 @@
 # Japan01 WireGuard SSH 中继
 
-此路径供这台 Mac 在没有可用 IPv6 直连的网络中手动回退。当前 Japan 01 通过东京服务器的 IPv6 地址直接使用 WireGuard UDP。中继配置对应原 IPv4 endpoint `172.237.6.124:51820`。
+此路径供这台 Mac 在没有可用 IPv6 直连的网络中手动回退。当前 Japan 01 通过东京服务器的 IPv6 地址直接使用 WireGuard UDP。中继配置对应原 IPv4 endpoint `<SERVER_IPV4>:51820`（示例 `203.0.113.10:51820`）。
 
 Mac 上的配置位于 `~/Library/Application Support/YG VPN/Relay/Japan01/relay.json`。目录权限为 `0700`，配置、专用身份和固定主机密钥文件为 `0600`。选择节点时同时匹配原始 `endpoint` 和 `serverPublicKey`，再将 `host`、`user`、`identityFile`、`knownHostsFile` 交给 `setupRelay(ctx, cfg)`。
 
@@ -21,7 +21,7 @@ relay_dir="$HOME/Library/Application Support/YG VPN/Relay/Japan01"
   -o "UserKnownHostsFile=\"$relay_dir/known_hosts\"" \
   -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no \
   -o ClearAllForwardings=yes -o ProxyCommand=none -o ProxyJump=none \
-  -o ControlPath=none ygwgrelay@172.237.6.124 </dev/null
+  -o ControlPath=none ygwgrelay@203.0.113.10 </dev/null
 ```
 
 预期看到就绪行，退出码为 0。实际隧道验收以 Mac 收到并验证 Japan01 的 WireGuard 握手应答为准。

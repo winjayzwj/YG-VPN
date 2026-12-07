@@ -38,8 +38,6 @@ work/
 docs/
 *.conf
 *.ygnode
-!Assets/DefaultNodes/
-!Assets/DefaultNodes/*.ygnode
 **/relay.json
 **/proxies.yaml
 *id_ed25519*
