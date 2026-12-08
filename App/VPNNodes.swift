@@ -122,11 +122,41 @@ struct YGRegion: Identifiable, Hashable, Sendable {
         return String(result)
     }
 
+    private struct InferCacheKey: Hashable {
+        let alias: String
+        let serverLabel: String
+        let id: String
+    }
+
+    private static let inferCacheLock = NSLock()
+    private static var inferCache: [InferCacheKey: String?] = [:]
+    private static let inferCacheLimit = 4096
+
     static func infer(alias: String, serverLabel: String, id: String) -> String? {
-        for candidate in [alias, serverLabel, id] {
-            if let code = infer(from: candidate) { return code }
+        let key = InferCacheKey(alias: alias, serverLabel: serverLabel, id: id)
+        inferCacheLock.lock()
+        if let cached = inferCache[key] {
+            inferCacheLock.unlock()
+            return cached
         }
-        return nil
+        inferCacheLock.unlock()
+
+        let resolved: String?
+        if let code = infer(from: alias) {
+            resolved = code
+        } else if let code = infer(from: serverLabel) {
+            resolved = code
+        } else {
+            resolved = infer(from: id)
+        }
+
+        inferCacheLock.lock()
+        if inferCache.count >= inferCacheLimit {
+            inferCache.removeAll(keepingCapacity: true)
+        }
+        inferCache[key] = resolved
+        inferCacheLock.unlock()
+        return resolved
     }
 
     private static let phraseRules: [(code: String, keywords: [String])] = [

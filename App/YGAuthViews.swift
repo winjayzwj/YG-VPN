@@ -217,6 +217,7 @@ private struct YGFullWidthProminentButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let pressed = isEnabled && configuration.isPressed
         configuration.label
             .font(.yg(13, weight: .semibold))
             .foregroundStyle(ygTheme.buttonText)
@@ -226,12 +227,13 @@ private struct YGFullWidthProminentButtonStyle: ButtonStyle {
                 shape
                     .fill(ygTheme.accent)
                     .overlay(
-                        shape.fill(Color.black.opacity(configuration.isPressed ? 0.14 : (hovering ? 0.06 : 0)))
+                        shape.fill(Color.black.opacity(pressed ? 0.14 : (hovering ? 0.06 : 0)))
                     )
             )
             .contentShape(shape)
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
             .opacity(isEnabled ? 1 : 0.45)
     }
@@ -334,7 +336,7 @@ struct YGLoginSheetView: View {
             HStack(spacing: 6) {
                 YGLogo()
                     .frame(width: 15, height: 15)
-                Text("YG VPN")
+                Text("意构加速")
                     .font(.yg(12, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
@@ -368,7 +370,7 @@ struct YGLoginSheetView: View {
                         .background(Capsule().fill(ygTheme.accent.opacity(0.12)))
                         .padding(.bottom, 3)
 
-                    Text("登录 YG VPN")
+                    Text("登录意构加速")
                         .font(.yg(18, weight: .semibold))
                         .foregroundStyle(.primary)
 
@@ -1091,7 +1093,7 @@ struct YGAccountPageView: View {
                 }
 
                 VStack(spacing: 4) {
-                    Text("登录 YG VPN 账号")
+                    Text("登录意构加速账号")
                         .font(.yg(15, weight: .semibold))
                     Text("登录后可按账号自动同步管理员分配的 1 至多个专属节点，并统一管理已登录的 Mac 设备。未登录时仍可继续使用本地导入配置。")
                         .font(.yg(12))

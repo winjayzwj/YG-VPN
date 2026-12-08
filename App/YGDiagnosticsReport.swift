@@ -197,7 +197,7 @@ enum YGDiagnosticsReport {
         }()
 
         var lines: [String] = [
-            "=== YG VPN 诊断摘要（已脱敏）===",
+            "=== 意构加速 诊断摘要（已脱敏）===",
             "生成时间: \(timestampFormatter.string(from: now)) (\(timeZoneLabel))",
             "",
             "[基础环境]",

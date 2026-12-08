@@ -186,15 +186,14 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(groupKey) && globalQuery.isEmpty && localQuery.isEmpty
         let isMeasuring = state.nodes.contains(where: \.measuring)
         let currentName = state.selectedNode?.displayName ?? "未选择"
-        let columns = Array(
-            repeating: GridItem(.flexible(minimum: 0), spacing: 8),
-            count: 4
-        )
+        let columns = [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 8)]
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    onToggleGroupCollapsed?(groupKey)
+                    withAnimation(YGMotion.layout(reduced: reduceMotion)) {
+                        onToggleGroupCollapsed?(groupKey)
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -272,11 +271,14 @@ struct YGProxyGroupsView: View {
                     }
 
                     groupActionButton(
-                        symbol: isCollapsed ? "chevron.right" : "chevron.down",
+                        symbol: "chevron.right",
                         active: false,
+                        rotation: .degrees(isCollapsed ? 0 : 90),
                         help: isCollapsed ? "展开分组" : "折叠分组"
                     ) {
-                        onToggleGroupCollapsed?(groupKey)
+                        withAnimation(YGMotion.layout(reduced: reduceMotion)) {
+                            onToggleGroupCollapsed?(groupKey)
+                        }
                     }
                 }
             }
@@ -334,7 +336,7 @@ struct YGProxyGroupsView: View {
             return node.protocolSummary ?? (node.isConfigured ? "本地节点" : "未配置")
         }()
 
-        return HStack(spacing: 0) {
+        return ZStack(alignment: .trailing) {
             Button {
                 onSelectNode?(node.id)
             } label: {
@@ -373,6 +375,12 @@ struct YGProxyGroupsView: View {
                             Text("切换中")
                                 .font(.yg(11.5))
                                 .foregroundStyle(.secondary)
+                        } else if state.isLive(node) {
+                            YGTelemetryLatencyText(
+                                isConnected: true,
+                                telemetry: model.telemetry,
+                                font: .ygMono(11.5, weight: .semibold)
+                            )
                         } else if node.isConfigured {
                             Text(timing.value)
                                 .font(.ygMono(11.5, weight: .semibold))
@@ -386,11 +394,13 @@ struct YGProxyGroupsView: View {
                     }
                 }
                 .padding(.leading, 9)
+                .padding(.trailing, 27)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .modifier(YGInsetProxyTileSurface(selected: selected, highlighted: highlighted, enabled: canTap))
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.985))
             .disabled(!canTap)
             .opacity(isMaintenance ? 0.58 : (node.isConfigured ? 1 : 0.55))
             .help(state.timingHelp(node))
@@ -442,13 +452,6 @@ struct YGProxyGroupsView: View {
             .fixedSize()
             .padding(.trailing, 3)
             .help(node.isCloudManaged ? "公司分配节点选项" : "编辑、导入、导出或删除节点")
-        }
-        .modifier(YGCard(radius: 9, selected: selected))
-        .overlay {
-            if highlighted {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(ygTheme.accent, lineWidth: 1.8)
-            }
         }
     }
 
@@ -567,7 +570,7 @@ struct YGProxyGroupsView: View {
     private func companyNodeLatencyValue(_ node: VPNNodeOption) -> Double? {
         if node.isMaintenance || !node.isConfigured { return nil }
         if state.isLive(node) {
-            return state.latencySamples.last ?? state.latencyMS
+            return model.telemetry.latestLatencyReading ?? state.latencySamples.last ?? state.latencyMS
         }
         return node.lineReading?.milliseconds
     }
@@ -776,15 +779,14 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(group.name) && globalTerm.isEmpty && localQuery.isEmpty
         let isSelectable = group.type.lowercased() == "select"
         let isMeasuringGroup = state.measuringProxyGroups.contains(group.name)
-        let columns = Array(
-            repeating: GridItem(.flexible(minimum: 0), spacing: 8),
-            count: 4
-        )
+        let columns = [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 8)]
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    onToggleGroupCollapsed?(group.name)
+                    withAnimation(YGMotion.layout(reduced: reduceMotion)) {
+                        onToggleGroupCollapsed?(group.name)
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         ZStack {
@@ -866,11 +868,14 @@ struct YGProxyGroupsView: View {
                     }
 
                     groupActionButton(
-                        symbol: isCollapsed ? "chevron.right" : "chevron.down",
+                        symbol: "chevron.right",
                         active: false,
+                        rotation: .degrees(isCollapsed ? 0 : 90),
                         help: isCollapsed ? "展开分组" : "折叠分组"
                     ) {
-                        onToggleGroupCollapsed?(group.name)
+                        withAnimation(YGMotion.layout(reduced: reduceMotion)) {
+                            onToggleGroupCollapsed?(group.name)
+                        }
                     }
                 }
             }
@@ -1056,16 +1061,10 @@ struct YGProxyGroupsView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .modifier(YGCard(radius: 9, selected: isSelected))
-            .overlay {
-                if highlighted {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(ygTheme.accent, lineWidth: 1.8)
-                }
-            }
+            .modifier(YGInsetProxyTileSurface(selected: isSelected, highlighted: highlighted, enabled: isSelectable || !isBuiltin))
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.985))
         .contextMenu {
             if isSelectable {
                 Button("切换至此项") {
@@ -1122,6 +1121,7 @@ struct YGProxyGroupsView: View {
         active: Bool = false,
         spinning: Bool = false,
         disabled: Bool = false,
+        rotation: Angle = .zero,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -1135,6 +1135,8 @@ struct YGProxyGroupsView: View {
                     Image(systemName: symbol)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(active ? selectedInk : Color.secondary)
+                        .rotationEffect(rotation)
+                        .animation(YGMotion.indicator(reduced: reduceMotion), value: rotation)
                 }
             }
             .frame(width: 24, height: 24)
@@ -1223,5 +1225,48 @@ struct YGProxyGroupsView: View {
         case .social: return YGThemeColor.teal.accentInk
         case .other: return .secondary
         }
+    }
+}
+
+private struct YGInsetProxyTileSurface: ViewModifier {
+    let selected: Bool
+    let highlighted: Bool
+    let enabled: Bool
+
+    @Environment(\.ygTheme) private var ygTheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let fillColor: Color = {
+            if selected {
+                return ygTheme.accent.opacity(0.11)
+            }
+            if hovering && enabled {
+                return YGGlassTokens.insetCardHoverBackground
+            }
+            return YGGlassTokens.insetCardBackground
+        }()
+        let borderColor: Color = {
+            if highlighted { return ygTheme.accent }
+            if selected { return ygTheme.accent.opacity(contrast == .increased ? 0.85 : 0.42) }
+            if contrast == .increased { return Color.primary.opacity(0.35) }
+            return Color.clear
+        }()
+        let borderWidth: CGFloat = highlighted ? 1.8 : (selected ? 0.9 : (contrast == .increased ? 0.9 : 0))
+
+        content
+            .background(shape.fill(fillColor))
+            .overlay {
+                if borderWidth > 0 {
+                    shape.strokeBorder(borderColor, lineWidth: borderWidth)
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(YGMotion.indicator(reduced: reduceMotion), value: selected)
+            .onHover { hovering = $0 }
     }
 }

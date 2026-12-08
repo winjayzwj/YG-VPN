@@ -100,14 +100,16 @@ final class YGMihomoEngine {
         let localServer: String
         let localPort: Int
         let mode: String
+        let remoteHost: String?
         private var closed = false
 
-        init(process: Process, stdinHandle: FileHandle, localServer: String, localPort: Int, mode: String) {
+        init(process: Process, stdinHandle: FileHandle, localServer: String, localPort: Int, mode: String, remoteHost: String? = nil) {
             self.process = process
             self.stdinHandle = stdinHandle
             self.localServer = localServer
             self.localPort = localPort
             self.mode = mode
+            self.remoteHost = remoteHost
         }
 
         func stopSync() {
@@ -257,6 +259,17 @@ final class YGMihomoEngine {
             }
         }
 
+        if settings.tunEnabled {
+            let foreignIface = await Task.detached(priority: .userInitiated) {
+                Self.detectForeignTunConflict(tunEnabled: true)
+            }.value
+            guard !stopping else { throw CancellationError() }
+            if let foreignIface {
+                Self.log.error("refusing to start TUN due to foreign TUN route on \(foreignIface, privacy: .public)")
+                throw YGTunnelError("检测到其他代理软件（如 Clash Party）已开启 TUN 虚拟网卡，请先关闭对方的 TUN 模式后再开启意构加速 TUN。")
+            }
+        }
+
         let runtimeDir = try prepareRuntimeDirectory(
             useHelper: useHelperForLaunch,
             selectedCacheOwner: nil
@@ -399,6 +412,17 @@ final class YGMihomoEngine {
                     launchSettings = substituteTimeWaitPorts(in: settings)
                     Self.log.notice("ports in cross-UID TIME_WAIT; temporarily shifted to mixed=\(launchSettings.mixedPort ?? 0) http=\(launchSettings.httpPort ?? 0) socks=\(launchSettings.socksPort ?? 0)")
                 }
+            }
+        }
+
+        if settings.tunEnabled {
+            let foreignIface = await Task.detached(priority: .userInitiated) {
+                Self.detectForeignTunConflict(tunEnabled: true)
+            }.value
+            guard !stopping else { throw CancellationError() }
+            if let foreignIface {
+                Self.log.error("refusing to start subscription TUN due to foreign TUN route on \(foreignIface, privacy: .public)")
+                throw YGTunnelError("检测到其他代理软件（如 Clash Party）已开启 TUN 虚拟网卡，请先关闭对方的 TUN 模式后再开启意构加速 TUN。")
             }
         }
 
@@ -561,6 +585,14 @@ final class YGMihomoEngine {
                     throw YGTunHelperError.helperUnreachable("TUN 后台服务未运行，请在代理设置中重新安装后台服务。")
                 }
                 throw YGTunHelperError.helperNotInstalled
+            }
+            let foreignIface = await Task.detached(priority: .userInitiated) {
+                Self.detectForeignTunConflict(tunEnabled: true)
+            }.value
+            guard !stopping else { throw CancellationError() }
+            if let foreignIface {
+                Self.log.error("refusing to enable TUN during settings apply due to foreign TUN route on \(foreignIface, privacy: .public)")
+                throw YGTunnelError("检测到其他代理软件（如 Clash Party）已开启 TUN 虚拟网卡，请先关闭对方的 TUN 模式后再开启意构加速 TUN。")
             }
         }
 
@@ -774,6 +806,14 @@ final class YGMihomoEngine {
                     throw YGTunHelperError.helperUnreachable("TUN 后台服务未运行，请在代理设置中重新安装后台服务。")
                 }
                 throw YGTunHelperError.helperNotInstalled
+            }
+            let foreignIface = await Task.detached(priority: .userInitiated) {
+                Self.detectForeignTunConflict(tunEnabled: true)
+            }.value
+            guard !stopping else { throw CancellationError() }
+            if let foreignIface {
+                Self.log.error("refusing to enable TUN during settings apply due to foreign TUN route on \(foreignIface, privacy: .public)")
+                throw YGTunnelError("检测到其他代理软件（如 Clash Party）已开启 TUN 虚拟网卡，请先关闭对方的 TUN 模式后再开启意构加速 TUN。")
             }
         }
 
@@ -1162,7 +1202,11 @@ final class YGMihomoEngine {
         cancelMonitors()
 
         if reason == .appQuit {
+            let shouldFlushDNS = !runningUnderHelper && mihomoProcess != nil
             cleanupSubprocessesAndFiles(syncHelperStop: true)
+            if shouldFlushDNS {
+                Self.flushSystemDNSCacheAsync()
+            }
             finishStop()
             return
         }
@@ -1171,6 +1215,7 @@ final class YGMihomoEngine {
         runningUnderHelper = false
         let process = mihomoProcess
         mihomoProcess = nil
+        let shouldFlushDNS = !helperWasRunning && process != nil
         let bridge = relayBridge
         relayBridge = nil
         let configToRemove = configFileURL
@@ -1182,6 +1227,9 @@ final class YGMihomoEngine {
             }
             await Task.detached(priority: .userInitiated) {
                 Self.terminateProcessGracefully(process)
+                if shouldFlushDNS {
+                    Self.flushSystemDNSCacheAsync()
+                }
                 bridge?.stopSync()
                 Self.removeRuntimeArtifacts(configURL: configToRemove, socketPath: socketToRemove)
             }.value
@@ -1426,10 +1474,10 @@ final class YGMihomoEngine {
         controlSocket: String
     ) async throws {
         guard let mihomoURL = Bundle.main.url(forAuxiliaryExecutable: "yg-mihomo") else {
-            throw YGTunnelError("缺少内置核心程序 yg-mihomo，请重新安装 YG VPN。")
+            throw YGTunnelError("缺少内置核心程序 yg-mihomo，请重新安装意构加速。")
         }
         guard FileManager.default.isExecutableFile(atPath: mihomoURL.path) else {
-            throw YGTunnelError("内置核心程序 yg-mihomo 无法执行，请重新安装 YG VPN。")
+            throw YGTunnelError("内置核心程序 yg-mihomo 无法执行，请重新安装意构加速。")
         }
 
         try? FileManager.default.removeItem(atPath: controlSocket)
@@ -1580,6 +1628,24 @@ final class YGMihomoEngine {
         }
     }
 
+    /// Best-effort non-blocking DNS cache flush for non-helper teardown so stale 198.18.0.0/16 fake-ip entries do not linger in mDNSResponder.
+    private nonisolated static func flushSystemDNSCacheAsync() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/dscacheutil")
+        process.arguments = ["-flushcache"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            DispatchQueue.global(qos: .utility).async {
+                process.waitUntilExit()
+            }
+        } catch {
+            // Silently ignore cache-flush errors on teardown.
+        }
+    }
+
     // MARK: - Relay & Source Port Pinning Bridge
 
     private func resolveWireGuardEndpoint(
@@ -1599,7 +1665,7 @@ final class YGMihomoEngine {
             if let sshPort = relay.port {
                 payload["port"] = sshPort
             }
-            let handle = try await startRelayBridge(payload: payload, mode: "ssh")
+            let handle = try await startRelayBridge(payload: payload, mode: "ssh", remoteHost: relay.host)
             relayBridge = handle
             Self.log.notice("started SSH relay bridge for node=\(nodeID, privacy: .public) localPort=\(handle.localPort)")
             return (handle.localServer, handle.localPort)
@@ -1710,9 +1776,9 @@ final class YGMihomoEngine {
         }
     }
 
-    private func startRelayBridge(payload: [String: Any], mode: String) async throws -> RelayBridgeHandle {
+    private func startRelayBridge(payload: [String: Any], mode: String, remoteHost: String? = nil) async throws -> RelayBridgeHandle {
         guard let binary = Bundle.main.url(forAuxiliaryExecutable: "yg-tunnel") else {
-            throw YGTunnelError("缺少连接组件 yg-tunnel，请重新安装 YG VPN。")
+            throw YGTunnelError("缺少连接组件 yg-tunnel，请重新安装意构加速。")
         }
         var requestData = try JSONSerialization.data(withJSONObject: payload)
         requestData.append(10)
@@ -1767,7 +1833,8 @@ final class YGMihomoEngine {
             stdinHandle: stdinPipe.fileHandleForWriting,
             localServer: parsed.host,
             localPort: parsed.port,
-            mode: mode
+            mode: mode,
+            remoteHost: remoteHost
         )
     }
 
@@ -1955,6 +2022,10 @@ final class YGMihomoEngine {
         lines.append("      ports:")
         lines.append("        - 443")
         lines.append("      override-destination: true")
+        lines.append("    QUIC:")
+        lines.append("      ports:")
+        lines.append("        - 443")
+        lines.append("      override-destination: true")
         lines.append("  skip-domain:")
         lines.append("    - \"+.push.apple.com\"")
 
@@ -2021,6 +2092,44 @@ final class YGMihomoEngine {
         rules: [String],
         runtimeDir: URL
     ) throws -> String {
+        let extra = try extraProxyLines(nodeID: currentNodeID)
+        let activeRelayHost = relayBridge?.mode == "ssh"
+            ? (relayBridge?.remoteHost ?? currentProfile?.relay?.host)
+            : currentProfile?.relay?.host
+        return try Self.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: server,
+            port: port,
+            settings: settings,
+            rules: rules,
+            runtimeDir: runtimeDir,
+            extraLines: extra.lines,
+            extraNames: extra.names,
+            endpointHost: currentProfile?.endpointHost,
+            relayMode: relayBridge?.mode,
+            relayHost: activeRelayHost,
+            controlPlaneURL: currentControlPlaneURL ?? YGAuthClient.savedServerURL,
+            probePort: exitProbePort
+        )
+    }
+
+    nonisolated static func renderCompanyNodeConfigYAML(
+        tunnelConfig: TunnelConfiguration?,
+        peer: PeerConfiguration?,
+        server: String?,
+        port: Int?,
+        settings: YGSettings,
+        rules: [String],
+        runtimeDir: URL,
+        extraLines: [String] = [],
+        extraNames: [String] = [],
+        endpointHost: String? = nil,
+        relayMode: String? = nil,
+        relayHost: String? = nil,
+        controlPlaneURL: String? = nil,
+        probePort: Int? = nil
+    ) throws -> String {
         var ipv4Address: String?
         var ipv6Address: String?
         var mtuValue = 1360
@@ -2047,67 +2156,87 @@ final class YGMihomoEngine {
             }
         }
 
-        let extra = try extraProxyLines(nodeID: currentNodeID)
-        let controlPlaneDirects = Self.controlPlaneDirectRules(for: currentControlPlaneURL ?? YGAuthClient.savedServerURL)
+        let controlPlaneDirects = controlPlaneDirectRules(for: controlPlaneURL)
 
         var extraHosts: [String] = []
         if let peerHostname = peer?.endpoint?.hostname(), !peerHostname.isEmpty {
             extraHosts.append(peerHostname)
         }
-        if tunnelConfig == nil {
-            if let rawHost = currentProfile?.endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawHost.isEmpty {
-                let cleanHost = Self.stripIPv6Brackets(rawHost)
-                if !cleanHost.isEmpty, !Self.isValidIP(cleanHost) {
-                    extraHosts.append(cleanHost)
-                }
+        if let rawHost = endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty {
+            let cleanHost = stripIPv6Brackets(rawHost)
+            if !cleanHost.isEmpty, !isValidIP(cleanHost) {
+                extraHosts.append(cleanHost)
             }
-            for proxyHost in Self.extractProxyServerHostnames(from: extra.lines) where !Self.isValidIP(proxyHost) {
-                extraHosts.append(proxyHost)
-            }
+        }
+        for proxyHost in extractProxyServerHostnames(from: extraLines) where !isValidIP(proxyHost) {
+            extraHosts.append(proxyHost)
         }
 
         var tunExcludeCIDRs: [String] = []
-        if settings.tunEnabled, relayBridge?.mode == "udp-pin", let endpoint = peer?.endpoint {
-            let host = Self.extractHostString(from: endpoint)
-            let prefixLength = host.contains(":") ? 128 : 32
-            tunExcludeCIDRs.append("\(host)/\(prefixLength)")
+        if settings.tunEnabled, relayMode == "udp-pin", let endpoint = peer?.endpoint {
+            let host = stripIPv6Brackets(extractHostString(from: endpoint))
+            if IPv4Address(host) != nil {
+                tunExcludeCIDRs.append("\(host)/32")
+            } else if IPv6Address(host) != nil {
+                tunExcludeCIDRs.append("\(host)/128")
+            }
+        }
+        if let rawRelayHost = relayHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawRelayHost.isEmpty {
+            let cleanRelayHost = stripIPv6Brackets(rawRelayHost)
+            if settings.tunEnabled {
+                if IPv4Address(cleanRelayHost) != nil {
+                    let cidr = "\(cleanRelayHost)/32"
+                    if !tunExcludeCIDRs.contains(cidr) {
+                        tunExcludeCIDRs.append(cidr)
+                    }
+                } else if IPv6Address(cleanRelayHost) != nil {
+                    let cidr = "\(cleanRelayHost)/128"
+                    if !tunExcludeCIDRs.contains(cidr) {
+                        tunExcludeCIDRs.append(cidr)
+                    }
+                }
+            }
+            if !cleanRelayHost.isEmpty, !isValidIP(cleanRelayHost) {
+                extraHosts.append(cleanRelayHost)
+            }
         }
 
-        var lines = try Self.buildCommonMihomoHeaderLines(
+        var lines = try buildCommonMihomoHeaderLines(
             settings: settings,
             runtimeDir: runtimeDir,
             controlPlaneDirects: controlPlaneDirects,
             extraFakeIPFilterHosts: extraHosts,
             tunExcludeCIDRs: tunExcludeCIDRs,
-            probePort: exitProbePort,
+            probePort: probePort,
             probeListenerProxy: "YG",
             storeSelected: false
         )
 
         if let tunnelConfig, let peer, let server, let port {
-            // Extra protocols for this node (e.g. Hysteria2/Reality) are listed first so the YG fallback group tries them before WireGuard in file order.
-            let sanitizedExtra = try Self.avoidReservedProxyNames(
-                lines: extra.lines,
-                names: extra.names,
+            // Extra protocols for this node (e.g. Hysteria2/Reality) benchmark alongside WireGuard in the YG url-test group.
+            let sanitizedExtra = try avoidReservedProxyNames(
+                lines: extraLines,
+                names: extraNames,
                 reserved: ["YG", "YG-WG"]
             )
             lines.append("proxies:")
             lines.append(contentsOf: sanitizedExtra.lines)
             lines.append(sanitizedExtra.lines.isEmpty ? "  - name: \"YG\"" : "  - name: \"YG-WG\"")
             lines.append("    type: wireguard")
-            lines.append("    server: \(try Self.yamlQuote(server))")
+            lines.append("    server: \(try yamlQuote(server))")
             lines.append("    port: \(port)")
             if let ipv4Address {
-                lines.append("    ip: \(try Self.yamlQuote(ipv4Address))")
+                lines.append("    ip: \(try yamlQuote(ipv4Address))")
             }
             if let ipv6Address {
-                lines.append("    ipv6: \(try Self.yamlQuote(ipv6Address))")
+                lines.append("    ipv6: \(try yamlQuote(ipv6Address))")
             }
-            lines.append("    private-key: \(try Self.yamlQuote(tunnelConfig.interface.privateKey.base64Key))")
-            lines.append("    public-key: \(try Self.yamlQuote(peer.publicKey.base64Key))")
+            lines.append("    private-key: \(try yamlQuote(tunnelConfig.interface.privateKey.base64Key))")
+            lines.append("    public-key: \(try yamlQuote(peer.publicKey.base64Key))")
             if let psk = peer.preSharedKey?.base64Key, !psk.isEmpty {
-                lines.append("    pre-shared-key: \(try Self.yamlQuote(psk))")
+                lines.append("    pre-shared-key: \(try yamlQuote(psk))")
             }
             lines.append("    mtu: \(mtuValue)")
             lines.append("    udp: true")
@@ -2115,21 +2244,22 @@ final class YGMihomoEngine {
             lines.append("    remote-dns-resolve: true")
             lines.append("    dns:")
             for dnsServer in wgDNS {
-                lines.append("      - \(try Self.yamlQuote(dnsServer))")
+                lines.append("      - \(try yamlQuote(dnsServer))")
             }
 
             if !sanitizedExtra.lines.isEmpty {
                 lines.append("proxy-groups:")
                 lines.append("  - name: \"YG\"")
-                lines.append("    type: fallback")
+                lines.append("    type: url-test")
                 lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-                lines.append("    interval: 600")
-                lines.append("    max-failed-times: 3")
-                lines.append("    lazy: true")
+                lines.append("    interval: 60")
+                lines.append("    tolerance: 80")
+                lines.append("    timeout: 3000")
+                lines.append("    lazy: false")
                 if !sanitizedExtra.names.isEmpty {
                     lines.append("    proxies:")
                     for proxyName in sanitizedExtra.names {
-                        lines.append("      - \(try Self.yamlQuote(proxyName))")
+                        lines.append("      - \(try yamlQuote(proxyName))")
                     }
                     lines.append("      - \"YG-WG\"")
                 } else {
@@ -2137,40 +2267,45 @@ final class YGMihomoEngine {
                 }
             }
         } else {
-            guard !extra.lines.isEmpty, !extra.names.isEmpty else {
+            guard !extraLines.isEmpty, !extraNames.isEmpty else {
                 throw YGTunnelError("节点缺少有效的代理配置，请重新导入。")
             }
-            let sanitizedExtra = try Self.avoidReservedProxyNames(
-                lines: extra.lines,
-                names: extra.names,
+            let sanitizedExtra = try avoidReservedProxyNames(
+                lines: extraLines,
+                names: extraNames,
                 reserved: ["YG"]
             )
             lines.append("proxies:")
             lines.append(contentsOf: sanitizedExtra.lines)
             lines.append("proxy-groups:")
             lines.append("  - name: \"YG\"")
-            lines.append("    type: fallback")
-            lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-            lines.append("    interval: 600")
-            lines.append("    max-failed-times: 3")
-            lines.append("    lazy: true")
+            if sanitizedExtra.names.count > 1 {
+                lines.append("    type: url-test")
+                lines.append("    url: \"http://www.gstatic.com/generate_204\"")
+                lines.append("    interval: 60")
+                lines.append("    tolerance: 80")
+                lines.append("    timeout: 3000")
+                lines.append("    lazy: false")
+            } else {
+                lines.append("    type: select")
+            }
             lines.append("    proxies:")
             for proxyName in sanitizedExtra.names {
-                lines.append("      - \(try Self.yamlQuote(proxyName))")
+                lines.append("      - \(try yamlQuote(proxyName))")
             }
         }
 
         lines.append("rules:")
         var emittedControlPlaneRules = Set<String>()
         for entry in controlPlaneDirects where emittedControlPlaneRules.insert(entry.rule).inserted {
-            lines.append("  - \(try Self.yamlQuote(entry.rule))")
+            lines.append("  - \(try yamlQuote(entry.rule))")
         }
         for rule in rules {
-            let normalizedRule = Self.ensureIPCIDRNoResolve(rule)
+            let normalizedRule = ensureIPCIDRNoResolve(rule)
             if emittedControlPlaneRules.contains(normalizedRule) {
                 continue
             }
-            lines.append("  - \(try Self.yamlQuote(normalizedRule))")
+            lines.append("  - \(try yamlQuote(normalizedRule))")
         }
 
         return lines.joined(separator: "\n") + "\n"
@@ -4268,7 +4403,8 @@ final class YGMihomoEngine {
     }
 
     /// Parses `netstat -rn -f inet` output to detect a foreign proxy TUN interface
-    /// hijacking traffic via FakeIP gateway `198.18.0.1` or half-global routes (`1`, `0/1`, `128.0/1`).
+    /// hijacking traffic via FakeIP gateway `198.18.0.1`, FakeIP range `198.18.0.0/16`,
+    /// default route, or half-global routes (`1`, `0/1`, `128.0/1`).
     nonisolated static func detectForeignTunRoute(in netstatOutput: String) -> String? {
         let halfGlobalDestinations: Set<String> = ["1", "0/1", "128.0/1", "0.0.0.0/1", "128.0.0.0/1"]
         for rawLine in netstatOutput.split(whereSeparator: \.isNewline) {
@@ -4283,7 +4419,13 @@ final class YGMihomoEngine {
                 ? cols[3]
                 : cols.dropFirst(3).first(where: isUtunInterface)
             guard let iface = netif else { continue }
-            if gateway == "198.18.0.1" || halfGlobalDestinations.contains(destination) {
+            let isFakeIPDestination = destination == "198.18"
+                || destination.hasPrefix("198.18/")
+                || destination.hasPrefix("198.18.")
+            if gateway == "198.18.0.1"
+                || halfGlobalDestinations.contains(destination)
+                || destination == "default"
+                || isFakeIPDestination {
                 return iface
             }
         }
@@ -4299,6 +4441,92 @@ final class YGMihomoEngine {
             return nil
         }
         return detectForeignTunRoute(in: output)
+    }
+
+    /// Synchronous pre-flight check before enabling TUN mode.
+    /// Excludes our own running privileged `yg-mihomo` TUN core so reconnects never self-block.
+    nonisolated static func detectForeignTunConflict(tunEnabled: Bool) -> String? {
+        guard tunEnabled else { return nil }
+        if hasRunningOwnTunCore() {
+            return nil
+        }
+        guard let output = runCommandSync(
+            executablePath: "/usr/sbin/netstat",
+            arguments: ["-rn", "-f", "inet"],
+            timeout: 2.0
+        ) else {
+            return nil
+        }
+        return detectForeignTunRoute(in: output)
+    }
+
+    private nonisolated static func hasRunningOwnTunCore() -> Bool {
+        guard let pids = runCommandSync(
+            executablePath: "/usr/bin/pgrep",
+            arguments: ["-u", "0", "-x", "yg-mihomo"],
+            timeout: 1.0
+        ) else {
+            return false
+        }
+        return !pids.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private nonisolated static func runCommandSync(
+        executablePath: String,
+        arguments: [String],
+        timeout: TimeInterval
+    ) -> String? {
+        let process = Process()
+        let stdoutPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.environment = ["LC_ALL": "C", "PATH": "/usr/sbin:/sbin:/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
+        process.standardError = FileHandle.nullDevice
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            done.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            return nil
+        }
+
+        try? stdoutPipe.fileHandleForWriting.close()
+
+        let readGroup = DispatchGroup()
+        let lock = NSLock()
+        var outputData = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? stdoutPipe.fileHandleForReading.close()
+            lock.lock()
+            outputData = data
+            lock.unlock()
+            readGroup.leave()
+        }
+
+        if done.wait(timeout: .now() + max(0.2, timeout)) == .timedOut {
+            if process.isRunning {
+                process.terminate()
+            }
+            return nil
+        }
+
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        guard process.terminationStatus == 0 else { return nil }
+        lock.lock()
+        let result = outputData
+        lock.unlock()
+        return String(data: result, encoding: .utf8)
     }
 
     private nonisolated static func isUtunInterface(_ iface: String) -> Bool {

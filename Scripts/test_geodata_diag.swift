@@ -494,7 +494,7 @@ private func testDiagnosticsSanitizeAndBuild() throws {
 
     // Must preserve useful troubleshooting context
     let expectedSubstrings = [
-        "=== YG VPN 诊断摘要（已脱敏）===",
+        "=== 意构加速 诊断摘要（已脱敏）===",
         "1.2.0 (42)",
         "macOS 15.4",
         "已连接",

@@ -417,11 +417,126 @@ struct YGCloudSubscriptionReconcileResult: Equatable, Sendable {
 
 @MainActor
 final class YGSubscriptionStore {
-    static let log = Logger(subsystem: "com.winjay.personalvpn", category: "Subscriptions")
+    nonisolated static let log = Logger(subsystem: "com.winjay.personalvpn", category: "Subscriptions")
 
     private struct CachedParseEntry {
         let contentHash: String
         let result: YGYAMLSubscriptionParseResult
+    }
+
+    private final class StateDiskWriter: @unchecked Sendable {
+        private static let ioQueue = DispatchQueue(
+            label: "com.winjay.personalvpn.subscription-state-io",
+            qos: .utility
+        )
+
+        private let lock = NSLock()
+        private let baseDirectoryURL: URL
+        private let stateFileURL: URL
+        private let debounceInterval: TimeInterval
+        private var pendingState: YGAppPersistedState?
+        private var pendingWorkItem: DispatchWorkItem?
+        private var generation: UInt64 = 0
+
+        init(baseDirectoryURL: URL, stateFileURL: URL, debounceInterval: TimeInterval = 0.25) {
+            self.baseDirectoryURL = baseDirectoryURL
+            self.stateFileURL = stateFileURL
+            self.debounceInterval = debounceInterval
+        }
+
+        deinit {
+            cancelPending()
+        }
+
+        func schedule(_ snapshot: YGAppPersistedState) {
+            lock.lock()
+            pendingWorkItem?.cancel()
+            generation &+= 1
+            let expectedGeneration = generation
+            pendingState = snapshot
+            let item = DispatchWorkItem { [weak self] in
+                self?.performDebouncedWrite(expectedGeneration: expectedGeneration)
+            }
+            pendingWorkItem = item
+            lock.unlock()
+
+            Self.ioQueue.asyncAfter(deadline: .now() + debounceInterval, execute: item)
+        }
+
+        func writeNow(_ snapshot: YGAppPersistedState) throws {
+            lock.lock()
+            pendingWorkItem?.cancel()
+            pendingWorkItem = nil
+            pendingState = nil
+            generation &+= 1
+            lock.unlock()
+
+            try Self.ioQueue.sync {
+                try Self.persist(snapshot, baseDirectoryURL: baseDirectoryURL, stateFileURL: stateFileURL)
+            }
+        }
+
+        func flushSync() {
+            lock.lock()
+            pendingWorkItem?.cancel()
+            pendingWorkItem = nil
+            let snapshot = pendingState
+            pendingState = nil
+            generation &+= 1
+            lock.unlock()
+
+            Self.ioQueue.sync {
+                guard let snapshot else { return }
+                do {
+                    try Self.persist(snapshot, baseDirectoryURL: baseDirectoryURL, stateFileURL: stateFileURL)
+                } catch {
+                    YGSubscriptionStore.log.error(
+                        "failed to flush pending app-state.json: \(error.localizedDescription, privacy: .public)"
+                    )
+                }
+            }
+        }
+
+        func cancelPending() {
+            lock.lock()
+            pendingWorkItem?.cancel()
+            pendingWorkItem = nil
+            pendingState = nil
+            generation &+= 1
+            lock.unlock()
+        }
+
+        private func performDebouncedWrite(expectedGeneration: UInt64) {
+            lock.lock()
+            guard generation == expectedGeneration, let snapshot = pendingState else {
+                lock.unlock()
+                return
+            }
+            pendingState = nil
+            pendingWorkItem = nil
+            lock.unlock()
+
+            do {
+                try Self.persist(snapshot, baseDirectoryURL: baseDirectoryURL, stateFileURL: stateFileURL)
+            } catch {
+                YGSubscriptionStore.log.error(
+                    "failed to save debounced app-state.json: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+
+        private static func persist(
+            _ state: YGAppPersistedState,
+            baseDirectoryURL: URL,
+            stateFileURL: URL
+        ) throws {
+            try YGSubscriptionStore.ensureDirectory(baseDirectoryURL)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(state)
+            try YGSubscriptionStore.atomicWritePrivateFile(data, to: stateFileURL)
+        }
     }
 
     let baseDirectoryURL: URL
@@ -430,6 +545,7 @@ final class YGSubscriptionStore {
 
     private(set) var state: YGAppPersistedState
     private var parseCache: [String: CachedParseEntry] = [:]
+    private let diskWriter: StateDiskWriter
 
     init(baseDirectoryURL: URL? = nil) {
         let fm = FileManager.default
@@ -441,6 +557,7 @@ final class YGSubscriptionStore {
         self.baseDirectoryURL = resolvedBase
         self.stateFileURL = resolvedBase.appendingPathComponent("app-state.json", isDirectory: false)
         self.subscriptionsDirectoryURL = resolvedBase.appendingPathComponent("Subscriptions", isDirectory: true)
+        self.diskWriter = StateDiskWriter(baseDirectoryURL: resolvedBase, stateFileURL: self.stateFileURL)
         self.state = Self.readStateFile(at: self.stateFileURL)
     }
 
@@ -448,6 +565,7 @@ final class YGSubscriptionStore {
 
     @discardableResult
     func loadState() -> YGAppPersistedState {
+        diskWriter.cancelPending()
         let loaded = Self.readStateFile(at: stateFileURL)
         self.state = loaded
         return loaded
@@ -457,12 +575,13 @@ final class YGSubscriptionStore {
         if let newState {
             self.state = newState
         }
-        try Self.ensureDirectory(baseDirectoryURL)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(self.state)
-        try Self.atomicWritePrivateFile(data, to: stateFileURL)
+        try diskWriter.writeNow(self.state)
+    }
+
+    /// Synchronously flushes any pending debounced state snapshot to disk before app termination.
+    @MainActor
+    func flushPendingStateSync() {
+        diskWriter.flushSync()
     }
 
     func updateState(_ mutate: (inout YGAppPersistedState) -> Void) {
@@ -472,6 +591,11 @@ final class YGSubscriptionStore {
         } catch {
             Self.log.error("failed to save app-state.json: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private func updateStateDebounced(_ mutate: (inout YGAppPersistedState) -> Void) {
+        mutate(&state)
+        diskWriter.schedule(state)
     }
 
     func setActiveSubscription(_ id: String) {
@@ -490,7 +614,7 @@ final class YGSubscriptionStore {
         if state.groupSelections[subscriptionID]?[group] == proxy {
             return
         }
-        updateState { state in
+        updateStateDebounced { state in
             var map = state.groupSelections[subscriptionID] ?? [:]
             map[group] = proxy
             state.groupSelections[subscriptionID] = map
@@ -510,7 +634,7 @@ final class YGSubscriptionStore {
         let pageChanged = page != nil && state.lastPage != page
         let tabChanged = settingsTab != nil && state.lastSettingsTab != settingsTab
         guard pageChanged || tabChanged else { return }
-        updateState { state in
+        updateStateDebounced { state in
             if let page {
                 state.lastPage = page
             }
@@ -525,7 +649,7 @@ final class YGSubscriptionStore {
         if state.collapsedGroups[subscriptionID] == normalized {
             return
         }
-        updateState { state in
+        updateStateDebounced { state in
             if normalized.isEmpty {
                 state.collapsedGroups.removeValue(forKey: subscriptionID)
             } else {
@@ -538,7 +662,7 @@ final class YGSubscriptionStore {
         let filterChanged = categoryFilter != nil && state.proxyCategoryFilter != categoryFilter
         let sortChanged = sortMode != nil && state.proxySortMode != sortMode
         guard filterChanged || sortChanged else { return }
-        updateState { state in
+        updateStateDebounced { state in
             if let categoryFilter {
                 state.proxyCategoryFilter = categoryFilter
             }
@@ -1293,7 +1417,7 @@ final class YGSubscriptionStore {
         try? FileManager.default.removeItem(at: url)
     }
 
-    private static func ensureDirectory(_ url: URL) throws {
+    private nonisolated static func ensureDirectory(_ url: URL) throws {
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) {
             try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -1301,7 +1425,7 @@ final class YGSubscriptionStore {
         _ = Darwin.chmod(url.path, mode_t(0o700))
     }
 
-    private static func atomicWritePrivateFile(_ data: Data, to destination: URL) throws {
+    private nonisolated static func atomicWritePrivateFile(_ data: Data, to destination: URL) throws {
         let fm = FileManager.default
         let dir = destination.deletingLastPathComponent()
         let tempURL = dir.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)

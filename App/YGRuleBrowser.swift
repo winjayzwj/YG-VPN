@@ -441,7 +441,6 @@ private struct RuleList: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .id(query)
             }
 
             if onAddCustomRule != nil || hiddenCount > 0 {
@@ -493,17 +492,38 @@ private struct RuleList: View {
                 .frame(height: 26)
             }
         }
-        .onChange(of: query) { _ in filter() }
-        .onAppear { filter() }
-    }
-
-    private func filter() {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { matches = nil; return }
-        matches = rows.filter { row in
-            row.searchText.contains(needle)
-                || row.displayKind.lowercased().contains(needle)
-                || row.displayCondition.lowercased().contains(needle)
+        .task(id: query) {
+            let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if needle.isEmpty {
+                matches = nil
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let sourceRows = rows
+            let worker = Task.detached(priority: .userInitiated) { () -> [YGRuleSnapshot.Rule] in
+                var matched: [YGRuleSnapshot.Rule] = []
+                for row in sourceRows {
+                    if Task.isCancelled { return [] }
+                    if row.searchText.contains(needle)
+                        || row.displayKind.lowercased().contains(needle)
+                        || row.displayCondition.lowercased().contains(needle) {
+                        matched.append(row)
+                    }
+                }
+                return matched
+            }
+            let filtered = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            matches = filtered
         }
     }
 }

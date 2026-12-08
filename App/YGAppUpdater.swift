@@ -106,7 +106,7 @@ enum YGAppUpdateError: LocalizedError {
         case .mountFailed(let detail):
             return "无法挂载更新镜像：\(detail)"
         case .appBundleNotFound:
-            return "更新镜像中未找到 YG VPN.app。"
+            return "更新镜像中未找到意构加速应用程序包。"
         case .bundleIdentifierMismatch:
             return "安装包签名标识与当前应用不匹配，已中止安装。"
         case .destinationNotWritable(let dir):
@@ -518,7 +518,7 @@ final class YGAppUpdater: ObservableObject {
                 if case .installing(let current) = self.phase, current.id == release.id {
                     self.phase = .failed(
                         release: release,
-                        message: "应用未能自动退出，请手动退出 YG VPN 后重试，或点击「浏览器下载」手动安装。"
+                        message: "应用未能自动退出，请手动退出意构加速后重试，或点击「浏览器下载」手动安装。"
                     )
                 }
             }
@@ -827,7 +827,7 @@ struct YGAppUpdateSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("当前已是最新版本")
                         .font(.yg(15, weight: .semibold))
-                    Text("YG VPN v\(updater.currentVersion) (Build \(updater.currentBuild))")
+                    Text("意构加速 v\(updater.currentVersion) (Build \(updater.currentBuild))")
                         .font(.yg(12))
                         .foregroundStyle(.secondary)
                     HStack {
@@ -907,7 +907,7 @@ struct YGAppUpdateSheet: View {
                     .font(.system(size: 11))
                     .foregroundStyle(release.sha256.isEmpty ? Color.secondary : Color.green)
                 Text(release.sha256.isEmpty
-                     ? "下载完成后将自动覆盖 /Applications/YG VPN.app 并重启。"
+                     ? "下载完成后将自动覆盖安装至应用程序目录并重启。"
                      : "已启用 SHA-256 校验，校验通过后自动覆盖安装并重启。")
                     .font(.yg(11))
                     .foregroundStyle(.secondary)
@@ -950,7 +950,7 @@ struct YGAppUpdateSheet: View {
         case .installing:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("校验通过，正在安全退出并覆盖安装新版 YG VPN…")
+                Text("校验通过，正在安全退出并覆盖安装新版意构加速…")
                     .font(.yg(12))
                     .foregroundStyle(ygTheme.accentInk)
             }

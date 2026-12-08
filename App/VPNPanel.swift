@@ -42,6 +42,7 @@ struct VPNPanelState {
     var systemProxyActive: Bool = false
     var tunActive: Bool = false
     var tunHelperInstalled: Bool = false
+    var tunInstalling: Bool = false
     var clashSnapshotSummary: String? = nil
     var tunnelAddressSummary: String? = nil
     var account: YGAccountUIState = .signedOut
@@ -50,6 +51,7 @@ struct VPNPanelState {
     var subscriptions: [YGSubscriptionRecord] = []
     var activeSubscriptionID: String = YGSubscriptionID.companyAssigned
     var activeSubscriptionParsed: YGYAMLSubscriptionParseResult? = nil
+    var activeSubscriptionGroupsByName: [String: YGYAMLProxyGroup] = [:]
     var liveProxyGroups: [String: YGLiveProxyGroupState] = [:]
     var savedGroupSelections: [String: String] = [:]
     var proxyDelays: [String: YGProxyDelay] = [:]
@@ -70,10 +72,17 @@ struct VPNPanelState {
         subscriptions.first { $0.id == activeSubscriptionID }
     }
 
+    private func proxyGroup(named name: String, in parsed: YGYAMLSubscriptionParseResult) -> YGYAMLProxyGroup? {
+        if let cached = activeSubscriptionGroupsByName[name] {
+            return cached
+        }
+        return parsed.proxyGroups.first { $0.name == name }
+    }
+
     var activePrimaryGroup: YGYAMLProxyGroup? {
         guard let parsed = activeSubscriptionParsed else { return nil }
         let primaryName = parsed.primaryGroupName
-        return parsed.proxyGroups.first { $0.name == primaryName } ?? parsed.proxyGroups.first
+        return proxyGroup(named: primaryName, in: parsed) ?? parsed.proxyGroups.first
     }
 
     var activePrimaryGroupName: String? {
@@ -190,7 +199,7 @@ struct VPNPanelState {
 
         while true {
             let nextSelection: String?
-            if let group = parsed.proxyGroups.first(where: { $0.name == cursor }) {
+            if let group = proxyGroup(named: cursor, in: parsed) {
                 nextSelection = currentSelection(for: group)
             } else if let liveNow = liveProxyGroups[cursor]?.now, !liveNow.isEmpty {
                 nextSelection = liveNow
@@ -350,6 +359,134 @@ struct YGNodeEdit: Identifiable {
     let node: VPNNodeOption?
 }
 
+struct YGLatencySample: Equatable, Sendable {
+    let ms: Int?
+    let timestamp: Date
+
+    init(ms: Int?, timestamp: Date = Date()) {
+        self.ms = ms
+        self.timestamp = timestamp
+    }
+
+    var isTimeout: Bool { ms == nil }
+}
+
+/// High-frequency (1Hz) live telemetry isolated from `VPNPanelModel.state` so only
+/// lightweight telemetry subviews re-render on each tick.
+@MainActor
+final class YGTelemetryModel: ObservableObject {
+    static let maxHistoryCount = 60
+
+    @Published var rxRate: UInt64 = 0
+    @Published var txRate: UInt64 = 0
+    @Published var rxBytes: UInt64 = 0
+    @Published var txBytes: UInt64 = 0
+    @Published var downHistory: [Double] = []
+    @Published var upHistory: [Double] = []
+    @Published var latencyMS: Int? = nil
+    @Published var latencySamples: [YGLatencySample] = []
+    @Published var connectedSince: Date? = nil
+    @Published var handshakeDate: Date? = nil
+
+    private static func makeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    private static let timeFormat = makeFormatter("HH:mm:ss")
+    private static let timestampFormat = makeFormatter("yyyy-MM-dd HH:mm:ss Z")
+
+    func recordTrafficSample(
+        rxRate: Double,
+        txRate: Double,
+        rxBytes: UInt64,
+        txBytes: UInt64,
+        handshakeDate: Date?,
+        appendHistory: Bool
+    ) {
+        let clampedRx = (rxRate.isFinite && rxRate > 0) ? rxRate : 0
+        let clampedTx = (txRate.isFinite && txRate > 0) ? txRate : 0
+        let nextRxRate = UInt64(clampedRx.rounded())
+        let nextTxRate = UInt64(clampedTx.rounded())
+
+        if self.rxRate != nextRxRate { self.rxRate = nextRxRate }
+        if self.txRate != nextTxRate { self.txRate = nextTxRate }
+        if self.rxBytes != rxBytes { self.rxBytes = rxBytes }
+        if self.txBytes != txBytes { self.txBytes = txBytes }
+        if self.handshakeDate != handshakeDate { self.handshakeDate = handshakeDate }
+
+        if appendHistory {
+            downHistory.append(clampedRx)
+            if downHistory.count > Self.maxHistoryCount {
+                downHistory.removeFirst(downHistory.count - Self.maxHistoryCount)
+            }
+            upHistory.append(clampedTx)
+            if upHistory.count > Self.maxHistoryCount {
+                upHistory.removeFirst(upHistory.count - Self.maxHistoryCount)
+            }
+        }
+    }
+
+    func recordLatencySample(ms: Double?, at timestamp: Date = Date()) {
+        let rounded: Int? = ms.flatMap { ($0.isFinite && $0 >= 0) ? Int($0.rounded()) : nil }
+        latencyMS = rounded
+        latencySamples.append(YGLatencySample(ms: rounded, timestamp: timestamp))
+        if latencySamples.count > Self.maxHistoryCount {
+            latencySamples.removeFirst(latencySamples.count - Self.maxHistoryCount)
+        }
+    }
+
+    func reset() {
+        if rxRate != 0 { rxRate = 0 }
+        if txRate != 0 { txRate = 0 }
+        if rxBytes != 0 { rxBytes = 0 }
+        if txBytes != 0 { txBytes = 0 }
+        if !downHistory.isEmpty { downHistory.removeAll() }
+        if !upHistory.isEmpty { upHistory.removeAll() }
+        if latencyMS != nil { latencyMS = nil }
+        if !latencySamples.isEmpty { latencySamples.removeAll() }
+        if connectedSince != nil { connectedSince = nil }
+        if handshakeDate != nil { handshakeDate = nil }
+    }
+
+    var latestLatencyReading: Double? {
+        if let last = latencySamples.last {
+            return last.ms.map(Double.init)
+        }
+        return latencyMS.map(Double.init)
+    }
+
+    var latestLatencyTimedOut: Bool {
+        !latencySamples.isEmpty && latencySamples.last?.ms == nil
+    }
+
+    var latestLatencyText: String {
+        if let last = latencySamples.last {
+            guard let ms = last.ms else { return "超时" }
+            return ms < 1 ? "<1 ms" : "\(ms) ms"
+        }
+        if let latencyMS {
+            return latencyMS < 1 ? "<1 ms" : "\(latencyMS) ms"
+        }
+        return "—"
+    }
+
+    var latencyColor: Color {
+        YGPalette.latency(latestLatencyReading, timedOut: latestLatencyTimedOut)
+    }
+
+    var localTimeText: String {
+        handshakeDate.map(Self.timeFormat.string(from:)) ?? "—"
+    }
+
+    var handshakeText: String {
+        handshakeDate.map(Self.timestampFormat.string(from:)) ?? "—"
+    }
+}
+
 @MainActor
 final class VPNPanelModel: ObservableObject {
     @Published var state = VPNPanelState()
@@ -362,6 +499,9 @@ final class VPNPanelModel: ObservableObject {
     @Published var portPrefill: Int?
     @Published var showingLoginSheet = false
     @Published var showingUpdateSheet = false
+
+    /// Intentionally NOT `@Published`: only lightweight telemetry subviews subscribe to this object.
+    let telemetry = YGTelemetryModel()
 
     /// Single entry point for jumping into 设置. Callers then show the window themselves.
     func openSettings(section: YGSettingsSection? = nil, portPrefill: Int? = nil) {
@@ -417,7 +557,7 @@ struct YGLogo: View {
             accent.addLine(to: point(11, 20))
             context.stroke(accent, with: .color(strokeColor), style: StrokeStyle(lineWidth: size.width * 0.088, lineCap: .round))
         }
-        .accessibilityLabel("YG VPN")
+        .accessibilityLabel("意构加速")
     }
 }
 
@@ -831,6 +971,15 @@ struct YGLatencyWindow {
         }
     }
 
+    init(samples: [YGLatencySample]) {
+        let recent = samples.suffix(60)
+        count = recent.count
+        values = recent.compactMap { sample in
+            guard let ms = sample.ms, ms >= 0 else { return nil }
+            return Double(ms)
+        }
+    }
+
     var average: Double? { values.isEmpty ? nil : values.reduce(0, +) / Double(values.count) }
     var timeouts: String { count == 0 ? "—" : "\(count - values.count)/\(count)" }
     var label: String { count == 0 ? "等待测速" : "最近 \(count) 次" }
@@ -983,6 +1132,40 @@ struct YGDuration: View {
     }
 }
 
+struct YGTelemetryDurationView: View {
+    let isConnected: Bool
+    @ObservedObject var telemetry: YGTelemetryModel
+
+    var body: some View {
+        if isConnected, let since = telemetry.connectedSince {
+            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                let seconds = Int(max(0, tick.date.timeIntervalSince(since)))
+                Text(String(format: "%02ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60))
+                    .monospacedDigit()
+            }
+        }
+    }
+}
+
+struct YGTelemetryLatencyText: View {
+    let isConnected: Bool
+    @ObservedObject var telemetry: YGTelemetryModel
+    var font: Font = .ygMono(11.5, weight: .semibold)
+    var showDashWhenDisconnected = true
+
+    var body: some View {
+        let text = isConnected ? telemetry.latestLatencyText : (showDashWhenDisconnected ? "—" : "")
+        if !text.isEmpty {
+            Text(text)
+                .font(font)
+                .monospacedDigit()
+                .foregroundStyle(isConnected ? telemetry.latencyColor : .secondary)
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+}
+
 struct VPNPanel: View {
     @ObservedObject var model: VPNPanelModel
     let onConnect: () -> Void
@@ -996,10 +1179,13 @@ struct VPNPanel: View {
     var onSyncAccount: (() -> Void)? = nil
     var onSelectSubscription: ((String) -> Void)? = nil
     var onOpenPage: ((YGSettingsView.Page) -> Void)? = nil
+    var onQuickToggleSystemProxy: (() -> Void)? = nil
+    var onQuickToggleTun: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.blue.rawValue
     @AppStorage(YGThemeStore.selectionInkKey) private var selectionInkRaw: String = YGSelectionInk.accent.rawValue
+    @Namespace private var popoverRouteNS
     private var ygTheme: YGThemeColor { YGThemeColor(rawValue: themeRaw) ?? .blue }
     private var selectedInk: Color { selectionInkRaw == YGSelectionInk.label.rawValue ? Color.primary : ygTheme.accentInk }
     private var state: VPNPanelState { model.state }
@@ -1044,10 +1230,11 @@ struct VPNPanel: View {
                     expiredSessionBanner
                 }
                 headerModule
-                HStack(spacing: 6) {
-                    rateModule(title: "下载", symbol: "arrow.down", rate: state.rxRate)
-                    rateModule(title: "上传", symbol: "arrow.up", rate: state.txRate)
+                takeoverQuickRow
+                if state.isConnected && !state.systemProxyActive && !state.tunActive {
+                    popoverNoTakeoverBanner
                 }
+                YGPopoverRatesRow(isConnected: state.isConnected, telemetry: model.telemetry)
                 routeModule
                 infoModule
                 noticesSection
@@ -1056,7 +1243,7 @@ struct VPNPanel: View {
         }
         .font(.yg(12))
         .padding(8)
-        .frame(width: 256)
+        .frame(width: 276)
         .modifier(YGWindowSurface(radius: 16))
     }
 
@@ -1132,7 +1319,7 @@ struct VPNPanel: View {
             }
             .padding(.bottom, 1)
 
-            Text("登录 YG VPN")
+            Text("登录意构加速")
                 .font(.yg(13.5, weight: .semibold))
                 .foregroundStyle(.primary)
 
@@ -1243,8 +1430,8 @@ struct VPNPanel: View {
                             .frame(width: 6, height: 6)
                             .accessibilityHidden(true)
                     }
-                    if state.isConnected, state.connectedSince != nil {
-                        YGDuration(state: state)
+                    if state.isConnected {
+                        YGTelemetryDurationView(isConnected: state.isConnected, telemetry: model.telemetry)
                             .font(.ygMono(11))
                             .fixedSize()
                     } else {
@@ -1268,12 +1455,11 @@ struct VPNPanel: View {
                     .lineLimit(1)
                     .fixedSize()
             } else {
-                Text(state.latestLatency)
-                    .font(.ygMono(12.5, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(state.latencyColor)
-                    .lineLimit(1)
-                    .fixedSize()
+                YGTelemetryLatencyText(
+                    isConnected: state.isConnected,
+                    telemetry: model.telemetry,
+                    font: .ygMono(12.5, weight: .semibold)
+                )
             }
         }
         .padding(.horizontal, 9)
@@ -1281,35 +1467,127 @@ struct VPNPanel: View {
         .modifier(YGCard(radius: 10))
     }
 
-    private func rateModule(title: String, symbol: String, rate: Double) -> some View {
-        let formatted = YGDisplay.rate(rate, connected: state.isConnected)
-        let parts = formatted.split(separator: " ", maxSplits: 1).map(String.init)
-        return HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.secondary)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(parts.first ?? formatted)
-                    .font(.ygMono(12.5, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.primary)
-                if parts.count == 2 {
-                    Text(parts[1])
-                        .font(.yg(10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
+    private var takeoverQuickRow: some View {
+        let tunOn = state.tunActive || model.settings.tunEnabled
+        let sysOn = state.systemProxyActive || model.settings.systemProxyEnabled
+        let tunStatus: String = {
+            if state.tunInstalling { return "授权中…" }
+            if state.tunActive { return "已开启" }
+            if model.settings.tunEnabled { return "待连接" }
+            return state.tunHelperInstalled ? "未开启" : "需安装"
+        }()
+        let sysStatus: String = {
+            if state.systemProxyActive { return "已开启" }
+            if model.settings.systemProxyEnabled { return "待连接" }
+            return "未开启"
+        }()
+
+        return HStack(spacing: 6) {
+            popoverTakeoverCapsule(
+                icon: "network.badge.shield.half.filled",
+                title: "TUN 接管",
+                status: tunStatus,
+                active: tunOn,
+                live: state.tunActive,
+                busy: state.tunInstalling,
+                disabled: onQuickToggleTun == nil || state.tunInstalling || state.switchingID != nil || state.switchingSubscriptionID != nil,
+                help: state.tunHelperInstalled
+                    ? (tunOn ? "点击关闭 TUN 透明代理" : "点击一键开启 TUN 透明代理")
+                    : "点击授权安装后台服务并开启 TUN 透明代理"
+            ) {
+                onQuickToggleTun?()
             }
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
+
+            popoverTakeoverCapsule(
+                icon: "globe",
+                title: "系统代理",
+                status: sysStatus,
+                active: sysOn,
+                live: state.systemProxyActive,
+                busy: false,
+                disabled: onQuickToggleSystemProxy == nil || state.switchingID != nil || state.switchingSubscriptionID != nil,
+                help: sysOn ? "点击关闭 macOS 系统代理" : "点击一键开启 macOS 系统代理"
+            ) {
+                onQuickToggleSystemProxy?()
+            }
+        }
+    }
+
+    private func popoverTakeoverCapsule(
+        icon: String,
+        title: String,
+        status: String,
+        active: Bool,
+        live: Bool,
+        busy: Bool,
+        disabled: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                if busy && !reduceMotion {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Circle()
+                        .fill(live ? YGPalette.connected : (active ? ygTheme.accent : Color.secondary.opacity(0.4)))
+                        .frame(width: 6, height: 6)
+                }
+                Text(title)
+                    .font(.yg(11.5, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? selectedInk : Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Text(status)
+                    .font(.yg(10, weight: .medium))
+                    .foregroundStyle(live ? YGPalette.connected : (active ? ygTheme.accentInk : Color.secondary))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .background(
+                shape
+                    .fill(active ? ygTheme.accent.opacity(0.11) : YGGlassTokens.cardBackground)
+                    .overlay(
+                        shape.strokeBorder(
+                            active ? ygTheme.accent.opacity(0.40) : YGGlassTokens.hairline,
+                            lineWidth: active ? 0.9 : 0.75
+                        )
+                    )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.975))
+        .disabled(disabled)
+        .opacity(disabled && !busy ? 0.55 : 1)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .help(help)
+    }
+
+    private var popoverNoTakeoverBanner: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5))
+            Text("仅监听本地端口，系统与浏览器流量未接管")
+                .font(.yg(10.5, weight: .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .frame(height: 30)
-        .modifier(YGCard(radius: 10))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(formatted)
+        .foregroundStyle(YGAuthPalette.amber)
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(YGAuthPalette.amberSoft)
+        )
     }
 
     private var routeModule: some View {
@@ -1317,7 +1595,9 @@ struct VPNPanel: View {
             ForEach(Self.routeModes, id: \.id) { item in
                 let selected = model.settings.mode == item.id
                 Button {
-                    onSetRouteMode?(item.id)
+                    withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
+                        onSetRouteMode?(item.id)
+                    }
                 } label: {
                     Text(item.title)
                         .font(.yg(11.5, weight: selected ? .semibold : .regular))
@@ -1332,6 +1612,7 @@ struct VPNPanel: View {
                                             .strokeBorder(YGGlassTokens.hairlineSubtle, lineWidth: 0.5)
                                     )
                                     .shadow(color: .black.opacity(0.08), radius: 1.5, y: 0.5)
+                                    .matchedGeometryEffect(id: "popoverRoutePill", in: popoverRouteNS)
                             }
                         }
                         .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -1340,19 +1621,17 @@ struct VPNPanel: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .frame(height: 26)
+        .padding(2.5)
+        .frame(height: 28)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(YGGlassTokens.wellBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(YGGlassTokens.hairline, lineWidth: 0.5)
+                        .strokeBorder(YGGlassTokens.hairline, lineWidth: 0.6)
                 )
         )
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.settings.mode)
-        .padding(4)
-        .modifier(YGCard(radius: 10))
+        .animation(YGMotion.indicator(reduced: reduceMotion), value: model.settings.mode)
     }
 
     private func openWindowPage(_ page: YGSettingsView.Page) {
@@ -1496,15 +1775,63 @@ struct VPNPanel: View {
     }
 }
 
+private struct YGPopoverRatesRow: View {
+    let isConnected: Bool
+    @ObservedObject var telemetry: YGTelemetryModel
+
+    var body: some View {
+        HStack(spacing: 6) {
+            rateModule(title: "下载", symbol: "arrow.down", rate: Double(telemetry.rxRate))
+            rateModule(title: "上传", symbol: "arrow.up", rate: Double(telemetry.txRate))
+        }
+    }
+
+    private func rateModule(title: String, symbol: String, rate: Double) -> some View {
+        let formatted = YGDisplay.rate(rate, connected: isConnected)
+        let parts = formatted.split(separator: " ", maxSplits: 1).map(String.init)
+        return HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(parts.first ?? formatted)
+                    .font(.ygMono(12.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                if parts.count == 2 {
+                    Text(parts[1])
+                        .font(.yg(10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .frame(height: 30)
+        .modifier(YGCard(radius: 10))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(formatted)
+    }
+}
+
 private struct PopoverFooterButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
         configuration.label
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(configuration.isPressed || hovering ? YGGlassTokens.wellBackground : Color.clear)
+                    .fill(pressed ? YGGlassTokens.wellBackground.opacity(1.35) : (hovering ? YGGlassTokens.wellBackground : Color.clear))
             )
+            .scaleEffect(pressed && !reduceMotion ? 0.96 : 1)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
     }
 }

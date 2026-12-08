@@ -361,7 +361,7 @@ enum YGYAMLImportError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .missingParserScript:
-            return "缺少 YAML 解析脚本，请重新安装 YG VPN。"
+            return "缺少 YAML 解析脚本，请重新安装意构加速。"
         case .fileTooLarge:
             return "YAML 文件体积超过 16 MB 上限，已取消导入。"
         case .invalidYAML:

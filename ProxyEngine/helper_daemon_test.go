@@ -730,10 +730,13 @@ func TestHelperSystemProxyPreservesAndRestoresClash(t *testing.T) {
 		"Wi-Fi":    wifiOffInitial,
 	}, []string{"Ethernet", "Wi-Fi", "*Disabled USB"})
 
+	var dnsFlushes atomic.Int32
 	srv := newHelperServer(ctx, helperOptions{
-		RunNetworkSetup:  fake.run,
-		ProcessAlive:     func(int) bool { return true },
-		WatchdogInterval: 20 * time.Millisecond,
+		RunNetworkSetup:   fake.run,
+		ProcessAlive:      func(int) bool { return true },
+		WatchdogInterval:  20 * time.Millisecond,
+		LoopbackPortAlive: func(port int) bool { return port == 7890 },
+		FlushDNSCache:     func() { dnsFlushes.Add(1) },
 	})
 	creds := peerCredentials{PID: 12345, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
 
@@ -743,6 +746,9 @@ func TestHelperSystemProxyPreservesAndRestoresClash(t *testing.T) {
 	}
 	if fake.calls != 0 {
 		t.Fatalf("expected 0 networksetup calls on empty clear, got %d", fake.calls)
+	}
+	if dnsFlushes.Load() != 0 {
+		t.Fatalf("expected 0 DNS flushes on empty clear, got %d", dnsFlushes.Load())
 	}
 
 	// 2. YG takes over 7894, then changes port to 7895 while still connected.
@@ -808,11 +814,16 @@ func TestHelperSystemProxyOwnerWatchdogRestoresClashOnCrash(t *testing.T) {
 
 	var alive atomic.Bool
 	alive.Store(true)
+	var dnsFlushes atomic.Int32
+	snapPath := filepath.Join(t.TempDir(), "proxy-snap.json")
 	srv := newHelperServer(ctx, helperOptions{
-		RunNetworkSetup:  fake.run,
-		ProcessAlive:     func(int) bool { return alive.Load() },
-		ProcessExecPath:  func(int) (string, error) { return "/Applications/YG VPN.app/Contents/MacOS/YG VPN", nil },
-		WatchdogInterval: 20 * time.Millisecond,
+		ProxySnapshotPath: snapPath,
+		RunNetworkSetup:   fake.run,
+		ProcessAlive:      func(int) bool { return alive.Load() },
+		ProcessExecPath:   func(int) (string, error) { return "/Applications/YG VPN.app/Contents/MacOS/YG VPN", nil },
+		WatchdogInterval:  20 * time.Millisecond,
+		LoopbackPortAlive: func(port int) bool { return port == 7890 },
+		FlushDNSCache:     func() { dnsFlushes.Add(1) },
 	})
 	creds := peerCredentials{PID: 54321, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
 
@@ -828,12 +839,339 @@ func TestHelperSystemProxyOwnerWatchdogRestoresClashOnCrash(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if reflect.DeepEqual(fake.state("Ethernet"), clashInitial) {
+		if reflect.DeepEqual(fake.state("Ethernet"), clashInitial) && dnsFlushes.Load() > 0 {
+			if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+				t.Fatalf("expected snapshot file removed after watchdog cleanup, err=%v", err)
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("proxy owner watchdog did not restore Clash 7890 after crash; got %+v", fake.state("Ethernet"))
+	t.Fatalf("proxy owner watchdog did not restore Clash 7890 & flush DNS after crash; state=%+v flushes=%d", fake.state("Ethernet"), dnsFlushes.Load())
+}
+
+func TestHelperSystemProxySnapshotPersistenceAcrossRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost", "<local>"},
+	}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Wi-Fi": clashInitial,
+	}, []string{"Wi-Fi"})
+
+	snapPath := filepath.Join(t.TempDir(), "helper-proxy.json")
+	creds := peerCredentials{PID: 4242, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	srv1 := newHelperServer(ctx, helperOptions{
+		ProxySnapshotPath: snapPath,
+		RunNetworkSetup:   fake.run,
+		ProcessAlive:      func(int) bool { return true },
+		WatchdogInterval:  50 * time.Millisecond,
+		LoopbackPortAlive: func(port int) bool { return port == 7890 },
+	})
+	if err := srv1.setSystemProxy(7894, 7894, creds); err != nil {
+		t.Fatalf("srv1 setSystemProxy failed: %v", err)
+	}
+
+	fi, err := os.Lstat(snapPath)
+	if err != nil {
+		t.Fatalf("expected snapshot file to exist: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("snapshot permissions = %o, want 0600", fi.Mode().Perm())
+	}
+
+	// Simulate helper daemon restart: new helperServer loads snapshot automatically.
+	var dnsFlushes atomic.Int32
+	srv2 := newHelperServer(ctx, helperOptions{
+		ProxySnapshotPath: snapPath,
+		RunNetworkSetup:   fake.run,
+		ProcessAlive:      func(int) bool { return true },
+		WatchdogInterval:  50 * time.Millisecond,
+		LoopbackPortAlive: func(port int) bool { return port == 7890 },
+		FlushDNSCache:     func() { dnsFlushes.Add(1) },
+	})
+	if len(srv2.proxySnapshots) != 1 {
+		t.Fatalf("expected srv2 to load 1 persisted proxy snapshot, got %d", len(srv2.proxySnapshots))
+	}
+
+	// Updating YG ports after restart must still preserve original Clash 7890.
+	if err := srv2.setSystemProxy(7895, 7895, creds); err != nil {
+		t.Fatalf("srv2 setSystemProxy 7895 failed: %v", err)
+	}
+	if err := srv2.clearSystemProxy(); err != nil {
+		t.Fatalf("srv2 clearSystemProxy failed: %v", err)
+	}
+	if got := fake.state("Wi-Fi"); !reflect.DeepEqual(got, clashInitial) {
+		t.Fatalf("Wi-Fi not restored to Clash 7890 after restart:\n got=%+v\nwant=%+v", got, clashInitial)
+	}
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("expected snapshot file to be removed after clear, err=%v", err)
+	}
+	if dnsFlushes.Load() != 1 {
+		t.Fatalf("expected 1 DNS flush on clearSystemProxy, got %d", dnsFlushes.Load())
+	}
+
+	// Corrupt snapshot files must be safely ignored on startup.
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt snapshot: %v", err)
+	}
+	srvCorrupt := newHelperServer(ctx, helperOptions{
+		ProxySnapshotPath: corruptPath,
+		RunNetworkSetup:   fake.run,
+	})
+	if len(srvCorrupt.proxySnapshots) != 0 {
+		t.Fatalf("expected corrupt snapshot ignored, got %+v", srvCorrupt.proxySnapshots)
+	}
+}
+
+func TestHelperSystemProxyDeadLoopbackForcedOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	creds := peerCredentials{PID: 31337, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	t.Run("alive_original_7890_restored_on", func(t *testing.T) {
+		clashInitial := macServiceProxyState{
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		}
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Ethernet": clashInitial}, []string{"Ethernet"})
+		srv := newHelperServer(ctx, helperOptions{
+			RunNetworkSetup:   fake.run,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+		})
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, clashInitial) {
+			t.Fatalf("expected live 7890 restored on:\n got=%+v\nwant=%+v", got, clashInitial)
+		}
+	})
+
+	t.Run("dead_original_7890_forced_off", func(t *testing.T) {
+		clashInitial := macServiceProxyState{
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "localhost", Port: 7890},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "::1", Port: 7890},
+		}
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Ethernet": clashInitial}, []string{"Ethernet"})
+		var clashAlive atomic.Bool
+		clashAlive.Store(true)
+		var dnsFlushes atomic.Int32
+		srv := newHelperServer(ctx, helperOptions{
+			RunNetworkSetup:   fake.run,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 && clashAlive.Load() },
+			FlushDNSCache:     func() { dnsFlushes.Add(1) },
+		})
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+		// Clash exits while YG VPN is running.
+		clashAlive.Store(false)
+
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		got := fake.state("Ethernet")
+		if got.Web.Enabled || got.SecureWeb.Enabled || got.SOCKS.Enabled {
+			t.Fatalf("dead loopback proxy must be forced off, got %+v", got)
+		}
+		if dnsFlushes.Load() != 1 {
+			t.Fatalf("expected 1 DNS flush, got %d", dnsFlushes.Load())
+		}
+	})
+
+	t.Run("stale_dead_loopback_sanitized_on_takeover", func(t *testing.T) {
+		staleDead := macServiceProxyState{
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7899},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "localhost", Port: 7899},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "::1", Port: 7899},
+		}
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Wi-Fi": staleDead}, []string{"Wi-Fi"})
+		var port7899Alive atomic.Bool
+		port7899Alive.Store(false)
+		srv := newHelperServer(ctx, helperOptions{
+			RunNetworkSetup:   fake.run,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7899 && port7899Alive.Load() },
+		})
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+		saved := srv.proxySnapshots["Wi-Fi"].Original
+		if saved.Web != (macProxyEndpoint{}) || saved.SecureWeb != (macProxyEndpoint{}) || saved.SOCKS != (macProxyEndpoint{}) {
+			t.Fatalf("expected stale dead loopback sanitized in snapshot, got %+v", saved)
+		}
+		// Even if something later binds 7899, sanitized original remains off.
+		port7899Alive.Store(true)
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		got := fake.state("Wi-Fi")
+		if got.Web.Enabled || got.SecureWeb.Enabled || got.SOCKS.Enabled {
+			t.Fatalf("expected sanitized dead loopback to stay off, got %+v", got)
+		}
+	})
+
+	t.Run("real_loopback_probe_live_then_closed", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen loopback: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		defer ln.Close()
+
+		initial := macServiceProxyState{
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: port},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: port},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: port},
+		}
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Ethernet": initial}, []string{"Ethernet"})
+		// Omit LoopbackPortAlive to exercise defaultLoopbackPortAlive against real socket.
+		srv := newHelperServer(ctx, helperOptions{
+			RunNetworkSetup: fake.run,
+			ProcessAlive:    func(int) bool { return true },
+		})
+
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy (live) failed: %v", err)
+		}
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy (live) failed: %v", err)
+		}
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, initial) {
+			t.Fatalf("expected real live loopback restored, got %+v", got)
+		}
+
+		// Re-takeover, close listener, then clear -> must force off.
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy (before close) failed: %v", err)
+		}
+		_ = ln.Close()
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy (after close) failed: %v", err)
+		}
+		got := fake.state("Ethernet")
+		if got.Web.Enabled || got.SecureWeb.Enabled || got.SOCKS.Enabled {
+			t.Fatalf("expected closed real loopback forced off, got %+v", got)
+		}
+	})
+}
+
+func TestHelperOwnerWatchdogCleansProxyAndFlushesDNS(t *testing.T) {
+	fakeHome := shortTempDir(t, "ygd-")
+	appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+	workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+
+	ownerCmd := exec.Command("/bin/sleep", "30")
+	if err := ownerCmd.Start(); err != nil {
+		t.Fatalf("start dummy owner: %v", err)
+	}
+	ownerPID := ownerCmd.Process.Pid
+	t.Cleanup(func() {
+		if ownerCmd.Process != nil {
+			_ = ownerCmd.Process.Kill()
+			_ = ownerCmd.Wait()
+		}
+	})
+
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Wi-Fi": {
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		},
+	}, []string{"Wi-Fi"})
+
+	sockPath := filepath.Join(fakeHome, "helper.sock")
+	snapPath := filepath.Join(fakeHome, "proxy.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var clashAlive atomic.Bool
+	clashAlive.Store(true)
+	var dnsFlushes atomic.Int32
+
+	uid := uint32(os.Getuid())
+	gid := uint32(os.Getgid())
+	srv := newHelperServer(ctx, helperOptions{
+		SocketPath:        sockPath,
+		ProxySnapshotPath: snapPath,
+		PeerCreds: func(_ *net.UnixConn) (peerCredentials, error) {
+			return peerCredentials{PID: ownerPID, UID: uid, GID: gid, ExecPath: appExec}, nil
+		},
+		LookupHomeDir:       func(_ uint32) (string, error) { return fakeHome, nil },
+		ValidateCaller:      func(_ peerCredentials, _ string) error { return nil },
+		ProcessAlive:        processAlive,
+		WatchdogInterval:    30 * time.Millisecond,
+		StopTimeout:         2 * time.Second,
+		ControlReadyTimeout: 4 * time.Second,
+		SkipChown:           true,
+		RunNetworkSetup:     fake.run,
+		LoopbackPortAlive:   func(port int) bool { return port == 7890 && clashAlive.Load() },
+		FlushDNSCache:       func() { dnsFlushes.Add(1) },
+	})
+
+	go func() { _ = srv.serve(ctx) }()
+	waitForSocket(t, sockPath)
+
+	startResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:        "start",
+		MihomoPath:    mihomoPath,
+		WorkDir:       workDir,
+		ConfigPath:    configPath,
+		ControlSocket: controlSocket,
+		OwnerPid:      ownerPID,
+	})
+	if !startResp.OK || !startResp.Running || startResp.PID <= 0 {
+		t.Fatalf("start failed: %+v", startResp)
+	}
+	mihomoPID := startResp.PID
+
+	proxyResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:    "set-system-proxy",
+		HTTPPort:  7894,
+		SOCKSPort: 7894,
+	})
+	if !proxyResp.OK {
+		t.Fatalf("set-system-proxy failed: %+v", proxyResp)
+	}
+
+	// Simulate Clash dying before YG VPN gets killed -9.
+	clashAlive.Store(false)
+	if err := ownerCmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("kill owner: %v", err)
+	}
+	_ = ownerCmd.Wait()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := sendHelperRequest(t, sockPath, helperRequest{Action: "status"})
+		got := fake.state("Wi-Fi")
+		if st.OK && !st.Running && !processAlive(mihomoPID) &&
+			!got.Web.Enabled && !got.SecureWeb.Enabled && !got.SOCKS.Enabled &&
+			dnsFlushes.Load() > 0 {
+			if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+				t.Fatalf("expected snapshot file removed after watchOwner cleanup, err=%v", err)
+			}
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("watchOwner did not clean up mihomo/proxy/DNS: mihomoAlive=%v wifi=%+v flushes=%d",
+		processAlive(mihomoPID), fake.state("Wi-Fi"), dnsFlushes.Load())
 }
 
 func TestHelperRestoreWorkDirOwnershipAndRejectsSymlinks(t *testing.T) {

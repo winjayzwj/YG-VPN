@@ -153,7 +153,7 @@ enum YGRuleEngine {
 
     static func syncFromLocalClash() async throws -> YGClashSnapshotMeta {
         guard let scriptURL = Bundle.main.url(forResource: "clash_policy", withExtension: "rb") else {
-            throw YGTunnelError("缺少本机 Clash 规则同步脚本，请重新安装 YG VPN。")
+            throw YGTunnelError("缺少本机 Clash 规则同步脚本，请重新安装意构加速。")
         }
 
         let (stdoutData, stderrData) = try await runClashDiscovery(scriptURL: scriptURL)

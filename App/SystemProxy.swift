@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import SystemConfiguration
@@ -13,7 +14,7 @@ final class YGSystemProxy {
     // Stored in the same privileged SCPreferences transaction as the proxies.
     // An empty receipt means the final apply/cleanup may still be outstanding.
     private let receiptKey = "com.winjay.personalvpn.system-proxy.v1" as CFString
-    private let clientName = "YG VPN 系统代理" as CFString
+    private let clientName = "意构加速 系统代理" as CFString
     // Keep the network-preferences authorization alive for this process so back-to-back
     // proxy updates within macOS's authorization grace period do not re-prompt.
     private nonisolated(unsafe) var cachedAuth: AuthorizationRef?
@@ -175,7 +176,7 @@ final class YGSystemProxy {
                 }
                 // Preserve absence as well as an empty dictionary across repeated enables.
                 var entry = record ?? [:]
-                if record == nil { entry["original"] = current }
+                if record == nil, let current { entry["original"] = sanitizedOriginal(current) }
                 let baseline = record?["written"] ?? current ?? [:]
                 entry["written"] = proxySettings(baseline, socks: ports.socks, http: ports.http)
                 next[id] = entry
@@ -245,11 +246,102 @@ final class YGSystemProxy {
          scheme + "ProxyAuthenticated", scheme + "ProxyUsername", scheme + "ProxyPassword"]
     }
 
-    private var managedGroups: [[String]] {
-        ["HTTP", "HTTPS", "SOCKS"].map(endpointKeys) + [
+    private static let endpointSchemes = ["HTTP", "HTTPS", "SOCKS"]
+
+    private var nonEndpointManagedGroups: [[String]] {
+        [
             ["ProxyAutoConfigEnable", "ProxyAutoConfigURLString", "ProxyAutoConfigJavaScript"],
             ["ProxyAutoDiscoveryEnable"], [kSCResvInactive as String]
         ]
+    }
+
+    private var managedGroups: [[String]] {
+        Self.endpointSchemes.map(endpointKeys) + nonEndpointManagedGroups
+    }
+
+    private func isLoopbackHost(_ host: String) -> Bool {
+        var normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        if normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1" {
+            return true
+        }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, normalized, &addr4) == 1 {
+            return (UInt32(bigEndian: addr4.s_addr) >> 24) == 127
+        }
+        return false
+    }
+
+    private func isLoopbackPortAlive(_ port: Int) -> Bool {
+        guard (1...65535).contains(port) else { return false }
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            return false
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        guard inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1 else {
+            return false
+        }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollRC = Darwin.poll(&pfd, 1, 150)
+        guard pollRC > 0,
+              (pfd.revents & Int16(POLLOUT)) != 0,
+              (pfd.revents & Int16(POLLERR | POLLNVAL)) == 0 else {
+            return false
+        }
+
+        var soError: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else {
+            return false
+        }
+        return soError == 0
+    }
+
+    private func isDeadLoopbackEndpoint(_ settings: Settings, scheme: String, cache: inout [Int: Bool]) -> Bool {
+        guard settings[scheme + "Enable"] as? Int == 1,
+              let host = settings[scheme + "Proxy"] as? String,
+              isLoopbackHost(host) else {
+            return false
+        }
+        guard let port = settings[scheme + "Port"] as? Int, (1...65535).contains(port) else {
+            return true
+        }
+        if let alive = cache[port] {
+            return !alive
+        }
+        let alive = isLoopbackPortAlive(port)
+        cache[port] = alive
+        return !alive
+    }
+
+    private func sanitizedOriginal(_ settings: Settings) -> Settings {
+        var result = settings
+        var probedPorts = [Int: Bool]()
+        for scheme in Self.endpointSchemes where isDeadLoopbackEndpoint(result, scheme: scheme, cache: &probedPorts) {
+            for key in endpointKeys(scheme) { result.removeValue(forKey: key) }
+            result[scheme + "Enable"] = 0
+        }
+        return result
     }
 
     private func proxySettings(_ current: Settings, socks: Int, http: Int) -> Settings {
@@ -270,7 +362,21 @@ final class YGSystemProxy {
 
     private func restored(_ current: Settings, original: Settings?, written: Settings) -> Settings? {
         var result = current
-        for group in managedGroups where matches(group, current, written) {
+        var probedPorts = [Int: Bool]()
+        for scheme in Self.endpointSchemes {
+            let group = endpointKeys(scheme)
+            guard matches(group, current, written) else { continue }
+            if let original, isDeadLoopbackEndpoint(original, scheme: scheme, cache: &probedPorts) {
+                // Never restore a dead loopback proxy (e.g., exited Clash 7890); force it off.
+                for key in group { result.removeValue(forKey: key) }
+                result[scheme + "Enable"] = 0
+            } else {
+                for key in group where !sameValue(original?[key], written[key]) {
+                    result[key] = original?[key]
+                }
+            }
+        }
+        for group in nonEndpointManagedGroups where matches(group, current, written) {
             // Do not disable the whole entity over another client's edits.
             if group == [kSCResvInactive as String], !equal(current, written) { continue }
             for key in group where !sameValue(original?[key], written[key]) {

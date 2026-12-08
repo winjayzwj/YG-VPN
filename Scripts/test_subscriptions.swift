@@ -255,6 +255,10 @@ struct TestSubscriptionsRunner {
                 try await testSubscriptionUpdateRequiresReconnect(tempRoot: tempRoot, scriptURL: scriptURL)
             }
 
+            try await run("YGMihomoEngine: company node url-test speedup, hybrid fake-ip-filter, QUIC sniffer, SSH relay TUN exclude & foreign TUN guards") {
+                try testCompanyNodeSpeedupAndTunConflictGuards(tempRoot: tempRoot, mihomoURL: mihomoURL)
+            }
+
             print("\n=== Subscriptions & Engine 离线测试全部 \(passed) 项 PASS ===")
         } catch {
             fputs("[FAIL] \(error)\n", stderr)
@@ -2185,5 +2189,214 @@ struct TestSubscriptionsRunner {
         )
         try expectEqual(rRuleChange.activeSubUpdated, true, "rule change marks activeSubUpdated=true")
         try expectEqual(rRuleChange.activeSubRequiresReconnect, true, "rule change returns requiresReconnect=true")
+    }
+
+    // MARK: - 10. Company node url-test speedup, hybrid fake-ip-filter, QUIC sniffer & TUN conflict guards
+
+    static func testCompanyNodeSpeedupAndTunConflictGuards(tempRoot: URL, mihomoURL: URL) throws {
+        let runtimeDir = tempRoot.appendingPathComponent("company-node-runtime", isDirectory: true)
+        try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+
+        let hybridExtraYAML = """
+          - name: "Tokyo-Trojan"
+            type: trojan
+            server: trojan.tokyo.example.com
+            port: 443
+            password: "secret"
+          - name: "Tokyo-VLESS"
+            type: vless
+            server: vless.tokyo.example.com
+            port: 443
+            uuid: "11111111-2222-3333-4444-555555555555"
+        """
+        let validatedExtra = try YGNodePackage.validateExtraProxiesYAML(hybridExtraYAML)
+        let profile = VPNProfile(
+            name: "Tokyo-Hybrid",
+            configuration: SubscriptionFixtures.sampleWGConfigSG,
+            extraProxiesYAML: hybridExtraYAML
+        )
+        let tunnelConfig = try profile.parsed()
+        guard let peer = tunnelConfig.peers.first else {
+            throw TestFailure(description: "sampleWGConfigSG missing peer")
+        }
+
+        // 1. Multi-protocol company node (WG + extraProxiesYAML) upgrades YG to url-test, preserves tcp-concurrent: false,
+        //    adds extra proxy hostnames to fake-ip-filter, enables QUIC:443 sniffer, and excludes SSH relay IP under TUN.
+        let tunSettings = YGSettings(mode: "rule", proxyEnabled: true, tunEnabled: true, mixedPort: 17894)
+        let hybridYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: "198.51.100.20",
+            port: 51820,
+            settings: tunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir,
+            extraLines: validatedExtra.lines,
+            extraNames: validatedExtra.names,
+            relayMode: "ssh",
+            relayHost: "203.0.113.88",
+            controlPlaneURL: "https://yg-vpn.juvymark1.workers.dev"
+        )
+
+        try expect(hybridYAML.contains("tcp-concurrent: false"), "hybrid company node must keep tcp-concurrent: false")
+        try expect(!hybridYAML.contains("fallback-filter:"), "hybrid company node must not emit fallback-filter")
+        try expect(!hybridYAML.contains("dns-query#"), "hybrid company node must not emit tunneled DoH")
+        try expect(
+            hybridYAML.contains(
+                """
+                proxy-groups:
+                  - name: "YG"
+                    type: url-test
+                    url: "http://www.gstatic.com/generate_204"
+                    interval: 60
+                    tolerance: 80
+                    timeout: 3000
+                    lazy: false
+                """
+            ),
+            "multi-protocol company node YG group must use url-test (interval 60, tolerance 80, timeout 3000, lazy false)"
+        )
+        try expect(!hybridYAML.contains("type: fallback"), "multi-protocol company node must not stay on slow fallback group")
+        try expect(
+            hybridYAML.contains("    - \"trojan.tokyo.example.com\"")
+                && hybridYAML.contains("    - \"vless.tokyo.example.com\""),
+            "hybrid node extraProxiesYAML domain servers must be added to fake-ip-filter"
+        )
+        try expect(
+            hybridYAML.contains(
+                """
+                    QUIC:
+                      ports:
+                        - 443
+                      override-destination: true
+                """
+            ),
+            "sniffer must include QUIC UDP 443 sniffing"
+        )
+        try expect(
+            hybridYAML.contains("  route-exclude-address:\n    - \"203.0.113.88/32\""),
+            "TUN mode with SSH relay IPv4 host must exclude relay /32 from TUN routes"
+        )
+
+        // IPv6 SSH relay host exclusion uses /128
+        let ipv6RelayYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: "198.51.100.20",
+            port: 51820,
+            settings: tunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir,
+            relayMode: "ssh",
+            relayHost: "[2001:db8::99]"
+        )
+        try expect(
+            ipv6RelayYAML.contains("  route-exclude-address:\n    - \"2001:db8::99/128\""),
+            "TUN mode with SSH relay IPv6 host must exclude relay /128 from TUN routes"
+        )
+
+        // 2. Single-member nodes keep direct binding (no url-test overhead)
+        let nonTunSettings = YGSettings(mode: "rule", proxyEnabled: true, tunEnabled: false, mixedPort: 17894)
+        let wgOnlyYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: "198.51.100.20",
+            port: 51820,
+            settings: nonTunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir
+        )
+        try expect(wgOnlyYAML.contains("  - name: \"YG\"\n    type: wireguard"), "WG-only node binds YG directly")
+        try expect(!wgOnlyYAML.contains("proxy-groups:"), "WG-only node does not emit proxy-groups")
+
+        let singleExtra = try YGNodePackage.validateExtraProxiesYAML(SubscriptionFixtures.sampleLocalYAML)
+        let mihomoSingleYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: nil,
+            peer: nil,
+            server: nil,
+            port: nil,
+            settings: nonTunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir,
+            extraLines: singleExtra.lines,
+            extraNames: singleExtra.names
+        )
+        try expect(mihomoSingleYAML.contains("  - name: \"YG\"\n    type: select"), "single-member Mihomo-only node keeps direct select binding")
+        try expect(!mihomoSingleYAML.contains("type: url-test"), "single-member Mihomo-only node must not use url-test")
+
+        let mihomoMultiYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: nil,
+            peer: nil,
+            server: nil,
+            port: nil,
+            settings: nonTunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir,
+            extraLines: validatedExtra.lines,
+            extraNames: validatedExtra.names
+        )
+        try expect(
+            mihomoMultiYAML.contains("  - name: \"YG\"\n    type: url-test\n    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 80\n    timeout: 3000\n    lazy: false"),
+            "multi-member Mihomo-only node upgrades YG to url-test"
+        )
+
+        // 3. Pre-flight foreign TUN detection guards
+        try expectEqual(
+            YGMihomoEngine.detectForeignTunConflict(tunEnabled: false),
+            nil,
+            "detectForeignTunConflict(tunEnabled: false) must always return nil"
+        )
+        let defaultUtunNetstat = """
+        Destination        Gateway            Flags               Netif Expire
+        default            172.19.0.1         UGScg                 utun7
+        """
+        try expectEqual(
+            YGMihomoEngine.detectForeignTunRoute(in: defaultUtunNetstat),
+            "utun7",
+            "detectForeignTunRoute must catch foreign utun hijacking default route"
+        )
+        let fakeIPRangeNetstat = """
+        Destination        Gateway            Flags               Netif Expire
+        default            192.168.1.1        UGScg                 en0
+        198.18/16          link#24            UCS                   utun8
+        """
+        try expectEqual(
+            YGMihomoEngine.detectForeignTunRoute(in: fakeIPRangeNetstat),
+            "utun8",
+            "detectForeignTunRoute must catch foreign utun hijacking 198.18.0.0/16 Fake-IP range"
+        )
+
+        // 4. Validate generated hybrid company node config against embedded yg-mihomo -t
+        if FileManager.default.isExecutableFile(atPath: mihomoURL.path) {
+            let hybridCheckYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+                tunnelConfig: tunnelConfig,
+                peer: peer,
+                server: "198.51.100.20",
+                port: 51820,
+                settings: nonTunSettings,
+                rules: ["MATCH,YG"],
+                runtimeDir: runtimeDir,
+                extraLines: validatedExtra.lines,
+                extraNames: validatedExtra.names
+            )
+            let cfgFile = runtimeDir.appendingPathComponent("company-hybrid-test.yaml")
+            try Data(hybridCheckYAML.utf8).write(to: cfgFile)
+            let geoDir = mihomoURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Assets/GeoData", isDirectory: true)
+            if let items = try? FileManager.default.contentsOfDirectory(at: geoDir, includingPropertiesForKeys: nil) {
+                for item in items {
+                    let dst = runtimeDir.appendingPathComponent(item.lastPathComponent)
+                    if !FileManager.default.fileExists(atPath: dst.path) {
+                        try? FileManager.default.copyItem(at: item, to: dst)
+                    }
+                }
+            }
+            let check = try runCommand(executable: mihomoURL.path, arguments: ["-t", "-d", runtimeDir.path, "-f", cfgFile.path])
+            try expectEqual(
+                check.exitCode,
+                0,
+                "yg-mihomo -t must accept hybrid url-test + QUIC sniffer company config:\n\(check.stdout)\n\(check.stderr)"
+            )
+        }
     }
 }

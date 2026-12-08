@@ -38,7 +38,7 @@ struct YGPowerButton: View {
     var body: some View {
         let symbol = state.connectionSymbol
         let busy = symbol != nil
-        let motion: Animation? = reduceMotion ? nil : .easeOut(duration: 0.22)
+        let motion = YGMotion.pressRelease(reduced: reduceMotion)
         let reveal: AnyTransition = reduceMotion ? .identity : .scale(scale: 0.72).combined(with: .opacity)
 
         Button(action: action) {
@@ -76,9 +76,16 @@ private struct PowerStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
+    private struct VisualState: Equatable {
+        let connected: Bool
+        let highlighted: Bool
+        let pressed: Bool
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
         let highlighted = enabled && hovering
+        let visualState = VisualState(connected: connected, highlighted: highlighted, pressed: pressed)
         let circle = Circle()
         configuration.label
             .background {
@@ -100,9 +107,7 @@ private struct PowerStyle: ButtonStyle {
             }
             .scaleEffect(pressed && !reduceMotion ? 0.95 : 1)
             .opacity(enabled ? 1 : 0.6)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: connected)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: highlighted)
-            .animation(pressed || reduceMotion ? nil : .easeOut(duration: 0.16), value: pressed)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: visualState)
     }
 }
 
@@ -181,10 +186,23 @@ private struct ConnectionStyle: ButtonStyle {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
+    private struct VisualState: Equatable {
+        let prominent: Bool
+        let connected: Bool
+        let highlighted: Bool
+        let pressed: Bool
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         let pressed = enabled && configuration.isPressed
         let highlighted = enabled && hovering
         let destructiveHover = highlighted && !prominent && connected
+        let visualState = VisualState(
+            prominent: prominent,
+            connected: connected,
+            highlighted: highlighted,
+            pressed: pressed
+        )
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
         let ink: Color = {
@@ -226,9 +244,7 @@ private struct ConnectionStyle: ButtonStyle {
             }
             .scaleEffect(pressed && !reduceMotion ? (compact ? 0.97 : 0.985) : 1)
             .opacity(enabled || !prominent ? 1 : 0.62)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: highlighted)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: prominent)
-            .animation(pressed || reduceMotion ? nil : .easeOut(duration: 0.16), value: pressed)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: visualState)
     }
 }
 
@@ -264,10 +280,17 @@ private struct ConnectionMark: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirming = false
 
+    private struct MarkState: Equatable {
+        let symbol: String?
+        let connected: Bool
+        let confirming: Bool
+    }
+
     var body: some View {
-        let motion: Animation? = reduceMotion ? nil : .easeOut(duration: 0.22)
+        let motion = YGMotion.pressRelease(reduced: reduceMotion)
         let reveal: AnyTransition = reduceMotion ? .identity : .scale(scale: 0.72).combined(with: .opacity)
         let busy = symbol != nil
+        let markState = MarkState(symbol: symbol, connected: connected, confirming: confirming)
 
         ZStack {
             if busy {
@@ -294,9 +317,7 @@ private struct ConnectionMark: View {
             }
             .opacity(connected && confirming ? 1 : 0)
         }
-        .animation(motion, value: symbol)
-        .animation(motion, value: connected)
-        .animation(motion, value: confirming)
+        .animation(motion, value: markState)
         .onChange(of: connected) { newValue in
             confirming = newValue && !reduceMotion
         }
@@ -322,8 +343,8 @@ private struct ConnectionOrbit: View {
             if reduceMotion {
                 arcs
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
-                    let turns = tick.date.timeIntervalSinceReferenceDate / 1.25
+                TimelineView(.animation) { tick in
+                    let turns = tick.date.timeIntervalSinceReferenceDate / 1.05
                     arcs.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
                 }
             }

@@ -20,7 +20,7 @@ final class YGStatusPanel: NSPanel {
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
-        title = "YG VPN"
+        title = "意构加速"
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true

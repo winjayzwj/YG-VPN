@@ -22,36 +22,44 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
         }
     }
 
+    private static let accentMap: [YGThemeColor: Color] = [
+        .blue: YGPalette.adaptive(light: (0.00, 0.40, 0.84), dark: (0.23, 0.58, 1.00)),
+        .graphite: YGPalette.adaptive(light: (0.15, 0.15, 0.17), dark: (0.89, 0.89, 0.91)),
+        .teal: YGPalette.adaptive(light: (0.06, 0.46, 0.43), dark: (0.18, 0.83, 0.75)),
+        .indigo: YGPalette.adaptive(light: (0.31, 0.27, 0.90), dark: (0.51, 0.55, 0.97)),
+        .amber: YGPalette.adaptive(light: (0.76, 0.34, 0.04), dark: (0.98, 0.57, 0.24)),
+        .rose: YGPalette.adaptive(light: (0.75, 0.07, 0.24), dark: (0.98, 0.44, 0.52)),
+    ]
+
+    private static let accentInkMap: [YGThemeColor: Color] = [
+        .blue: YGPalette.adaptive(light: (0.00, 0.33, 0.72), dark: (0.42, 0.69, 1.00)),
+        .graphite: YGPalette.adaptive(light: (0.09, 0.09, 0.11), dark: (0.96, 0.96, 0.96)),
+        .teal: YGPalette.adaptive(light: (0.05, 0.39, 0.36), dark: (0.37, 0.92, 0.83)),
+        .indigo: YGPalette.adaptive(light: (0.26, 0.22, 0.79), dark: (0.65, 0.71, 0.99)),
+        .amber: YGPalette.adaptive(light: (0.60, 0.26, 0.02), dark: (0.99, 0.73, 0.45)),
+        .rose: YGPalette.adaptive(light: (0.62, 0.07, 0.22), dark: (0.99, 0.64, 0.69)),
+    ]
+
+    private static let buttonTextMap: [YGThemeColor: Color] = [
+        .blue: .white,
+        .graphite: YGPalette.adaptive(light: (1.00, 1.00, 1.00), dark: (0.07, 0.09, 0.15)),
+        .teal: .white,
+        .indigo: .white,
+        .amber: .white,
+        .rose: .white,
+    ]
+
     var accent: Color {
-        switch self {
-        case .blue: return YGPalette.adaptive(light: (0.00, 0.40, 0.84), dark: (0.23, 0.58, 1.00))
-        case .graphite: return YGPalette.adaptive(light: (0.15, 0.15, 0.17), dark: (0.89, 0.89, 0.91))
-        case .teal: return YGPalette.adaptive(light: (0.06, 0.46, 0.43), dark: (0.18, 0.83, 0.75))
-        case .indigo: return YGPalette.adaptive(light: (0.31, 0.27, 0.90), dark: (0.51, 0.55, 0.97))
-        case .amber: return YGPalette.adaptive(light: (0.76, 0.34, 0.04), dark: (0.98, 0.57, 0.24))
-        case .rose: return YGPalette.adaptive(light: (0.75, 0.07, 0.24), dark: (0.98, 0.44, 0.52))
-        }
+        Self.accentMap[self] ?? Self.accentMap[.blue] ?? .accentColor
     }
 
     /// High-contrast text/icon ink for selected states, keeping >= 4.5:1 on both light and dark glass.
     var accentInk: Color {
-        switch self {
-        case .blue: return YGPalette.adaptive(light: (0.00, 0.33, 0.72), dark: (0.42, 0.69, 1.00))
-        case .graphite: return YGPalette.adaptive(light: (0.09, 0.09, 0.11), dark: (0.96, 0.96, 0.96))
-        case .teal: return YGPalette.adaptive(light: (0.05, 0.39, 0.36), dark: (0.37, 0.92, 0.83))
-        case .indigo: return YGPalette.adaptive(light: (0.26, 0.22, 0.79), dark: (0.65, 0.71, 0.99))
-        case .amber: return YGPalette.adaptive(light: (0.60, 0.26, 0.02), dark: (0.99, 0.73, 0.45))
-        case .rose: return YGPalette.adaptive(light: (0.62, 0.07, 0.22), dark: (0.99, 0.64, 0.69))
-        }
+        Self.accentInkMap[self] ?? Self.accentInkMap[.blue] ?? .accentColor
     }
 
     var buttonText: Color {
-        switch self {
-        case .graphite:
-            return YGPalette.adaptive(light: (1.00, 1.00, 1.00), dark: (0.07, 0.09, 0.15))
-        default:
-            return .white
-        }
+        Self.buttonTextMap[self] ?? .white
     }
 
     var swatch: Color { accent }
@@ -252,6 +260,41 @@ enum YGPalette {
     }
 }
 
+private enum YGFontCache {
+    struct Key: Hashable {
+        let sizeBits: UInt64
+        let weightRaw: UInt64
+        let monospaced: Bool
+    }
+
+    private static let lock = NSLock()
+    private static var storage: [Key: NSFont] = [:]
+    private static let maxEntries = 512
+
+    static func font(for key: Key, create: () -> NSFont) -> NSFont {
+        lock.lock()
+        if let cached = storage[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let built = create()
+
+        lock.lock()
+        if let existing = storage[key] {
+            lock.unlock()
+            return existing
+        }
+        if storage.count >= maxEntries {
+            storage.removeAll(keepingCapacity: true)
+        }
+        storage[key] = built
+        lock.unlock()
+        return built
+    }
+}
+
 extension NSFont {
     static func yg(_ size: CGFloat, weight: Font.Weight = .regular, monospaced: Bool = false) -> NSFont {
         let latin: String
@@ -286,18 +329,26 @@ extension NSFont {
             nsWeight = .regular
         }
 
-        let fallbackFont: NSFont = monospaced
-            ? .monospacedSystemFont(ofSize: size, weight: nsWeight)
-            : .systemFont(ofSize: size, weight: nsWeight)
+        let key = YGFontCache.Key(
+            sizeBits: Double(size).bitPattern,
+            weightRaw: Double(nsWeight.rawValue).bitPattern,
+            monospaced: monospaced
+        )
 
-        guard let ubuntuBase = NSFont(name: latin, size: size) else {
-            return fallbackFont
+        return YGFontCache.font(for: key) {
+            let fallbackFont: NSFont = monospaced
+                ? .monospacedSystemFont(ofSize: size, weight: nsWeight)
+                : .systemFont(ofSize: size, weight: nsWeight)
+
+            guard let ubuntuBase = NSFont(name: latin, size: size) else {
+                return fallbackFont
+            }
+            // Prefer Ubuntu for Latin/digits and cascade directly to the macOS default system font for missing glyphs.
+            let descriptor = ubuntuBase.fontDescriptor.addingAttributes([
+                .cascadeList: [fallbackFont.fontDescriptor]
+            ])
+            return NSFont(descriptor: descriptor, size: size) ?? fallbackFont
         }
-        // Prefer Ubuntu for Latin/digits and cascade directly to the macOS default system font for missing glyphs.
-        let descriptor = ubuntuBase.fontDescriptor.addingAttributes([
-            .cascadeList: [fallbackFont.fontDescriptor]
-        ])
-        return NSFont(descriptor: descriptor, size: size) ?? fallbackFont
     }
 }
 
@@ -311,6 +362,29 @@ extension Font {
     }
 }
 
+/// Unified Apple Fluid Interfaces motion curves.
+enum YGMotion {
+    static func pressRelease(reduced: Bool) -> Animation? {
+        reduced ? nil : .spring(response: 0.30, dampingFraction: 1.0)
+    }
+
+    static func indicator(reduced: Bool) -> Animation? {
+        reduced ? nil : .spring(response: 0.32, dampingFraction: 0.92)
+    }
+
+    static func layout(reduced: Bool) -> Animation? {
+        reduced ? nil : .spring(response: 0.36, dampingFraction: 1.0)
+    }
+
+    static func pageSwitch(reduced: Bool) -> Animation? {
+        reduced ? nil : .spring(response: 0.28, dampingFraction: 1.0)
+    }
+
+    static func hover(reduced: Bool) -> Animation? {
+        reduced ? nil : .easeOut(duration: 0.14)
+    }
+}
+
 enum YGGlassTokens {
     static let canvasBackground = YGPalette.adaptive(
         light: (0.955, 0.962, 0.975, 1.0),
@@ -320,9 +394,25 @@ enum YGGlassTokens {
         light: (1.0, 1.0, 1.0, 0.72),
         dark: (0.133, 0.149, 0.188, 0.72)
     )
+    static let sidebarMaterialTint = YGPalette.adaptive(
+        light: (1.0, 1.0, 1.0, 0.42),
+        dark: (0.110, 0.125, 0.160, 0.46)
+    )
+    static let sidebarOpaqueBackground = YGPalette.adaptive(
+        light: (0.965, 0.970, 0.980, 1.0),
+        dark: (0.118, 0.133, 0.169, 1.0)
+    )
     static let cardBackground = YGPalette.adaptive(
         light: (1.0, 1.0, 1.0, 1.0),
         dark: (0.133, 0.149, 0.188, 1.0)
+    )
+    static let insetCardBackground = YGPalette.adaptive(
+        light: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.038),
+        dark: (1.0, 1.0, 1.0, 0.055)
+    )
+    static let insetCardHoverBackground = YGPalette.adaptive(
+        light: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.068),
+        dark: (1.0, 1.0, 1.0, 0.09)
     )
     static let wellBackground = YGPalette.adaptive(
         light: (0.059, 0.090, 0.165, 0.05),
@@ -358,6 +448,44 @@ enum YGGlassTokens {
     )
 }
 
+private struct YGSidebarVisualEffectView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != .sidebar {
+            nsView.material = .sidebar
+        }
+        if nsView.blendingMode != .behindWindow {
+            nsView.blendingMode = .behindWindow
+        }
+        if nsView.state != .followsWindowActiveState {
+            nsView.state = .followsWindowActiveState
+        }
+    }
+}
+
+/// Native macOS translucent sidebar surface with automatic opaque fallback when Reduce Transparency is enabled.
+struct YGSidebarMaterialBackground: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency {
+            YGGlassTokens.sidebarOpaqueBackground
+        } else {
+            ZStack {
+                YGSidebarVisualEffectView()
+                YGGlassTokens.sidebarMaterialTint
+            }
+        }
+    }
+}
+
 private struct InsideYGGlass: EnvironmentKey {
     static let defaultValue = false
 }
@@ -372,23 +500,41 @@ private extension EnvironmentValues {
 private struct WindowAppearanceSync: NSViewRepresentable {
     let mode: YGAppearanceMode
 
+    final class Coordinator {
+        var lastAppliedMode: YGAppearanceMode?
+        weak var lastAppliedWindow: NSWindow?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ view: NSView, context: Context) {
         let mode = self.mode
+        let coordinator = context.coordinator
+        let modeChanged = coordinator.lastAppliedMode != mode
+        let attachedWindow = view.window
+        let windowNeedsSync = attachedWindow != nil && coordinator.lastAppliedWindow !== attachedWindow
+
+        guard modeChanged || windowNeedsSync else { return }
+
+        if modeChanged {
+            coordinator.lastAppliedMode = mode
+        }
+        if let attachedWindow {
+            coordinator.lastAppliedWindow = attachedWindow
+        }
+
         DispatchQueue.main.async {
-            YGThemeStore.applyAppearance(mode)
+            if modeChanged {
+                YGThemeStore.applyAppearance(mode)
+            }
             if view.appearance != nil {
                 view.appearance = nil
             }
             if let window = view.window {
-                let target: NSAppearance?
-                switch mode {
-                case .system: target = nil
-                case .light: target = NSAppearance(named: .aqua)
-                case .dark: target = NSAppearance(named: .darkAqua)
-                }
-                YGThemeStore.applyAppearance(target, to: window)
+                coordinator.lastAppliedWindow = window
+                YGThemeStore.applyAppearance(mode, to: window)
             }
         }
     }
@@ -505,6 +651,10 @@ struct YGSwitchStyle: ToggleStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
+    private var toggleAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         let width: CGFloat = size == .large ? 40 : 30
         let height: CGFloat = size == .large ? 23 : 17
@@ -517,12 +667,12 @@ struct YGSwitchStyle: ToggleStyle {
         let knobFill: Color = on ? ygTheme.buttonText : .white
 
         Button {
-            if reduceMotion {
-                configuration.isOn.toggle()
-            } else {
-                withAnimation(.easeOut(duration: 0.16)) {
+            if let animation = toggleAnimation {
+                withAnimation(animation) {
                     configuration.isOn.toggle()
                 }
+            } else {
+                configuration.isOn.toggle()
             }
         } label: {
             ZStack(alignment: on ? .trailing : .leading) {
@@ -540,8 +690,10 @@ struct YGSwitchStyle: ToggleStyle {
             }
             .frame(width: width, height: height)
             .contentShape(Capsule())
+            .animation(toggleAnimation, value: on)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.95))
         .onHover { hovering = $0 }
         .opacity(isEnabled ? 1 : 0.45)
         .accessibilityAddTraits(.isButton)
@@ -560,6 +712,7 @@ struct YGProminentButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let radius: CGFloat = compact ? 6 : 8
+        let pressed = isEnabled && configuration.isPressed
         configuration.label
             .font(.yg(compact ? 12 : 12.5, weight: .medium))
             .foregroundStyle(ygTheme.buttonText)
@@ -570,11 +723,12 @@ struct YGProminentButtonStyle: ButtonStyle {
                     .fill(ygTheme.accent)
                     .overlay(
                         RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(Color.black.opacity(configuration.isPressed ? 0.14 : (hovering ? 0.06 : 0)))
+                            .fill(Color.black.opacity(pressed ? 0.14 : (hovering ? 0.06 : 0)))
                     )
             )
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
             .opacity(isEnabled ? 1 : 0.45)
     }
@@ -589,9 +743,10 @@ struct YGSidebarRowStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
         let fill: Color = {
-            if selected { return accent.opacity(configuration.isPressed ? 0.16 : 0.12) }
-            if configuration.isPressed { return YGGlassTokens.wellBackground.opacity(1.5) }
+            if selected { return accent.opacity(pressed ? 0.16 : 0.12) }
+            if pressed { return YGGlassTokens.wellBackground.opacity(1.5) }
             if hovering { return YGGlassTokens.wellBackground }
             return Color.clear
         }()
@@ -601,7 +756,9 @@ struct YGSidebarRowStyle: ButtonStyle {
                     .fill(fill)
             )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .scaleEffect(pressed && !reduceMotion ? 0.985 : 1)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
     }
 }
@@ -615,9 +772,10 @@ struct YGCapsuleButtonStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
+        let pressed = isEnabled && configuration.isPressed
         let fill: Color = {
             guard isEnabled else { return .clear }
-            if configuration.isPressed { return YGGlassTokens.wellBackground.opacity(1.4) }
+            if pressed { return YGGlassTokens.wellBackground.opacity(1.4) }
             if hovering { return YGGlassTokens.wellBackground.opacity(0.85) }
             return .clear
         }()
@@ -629,10 +787,31 @@ struct YGCapsuleButtonStyle: ButtonStyle {
                     Capsule().fill(fill)
                 }
             }
-            .scaleEffect(isEnabled && configuration.isPressed && !reduceMotion ? 0.96 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
             .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
+/// Reusable press-scale button style for selectable cards & tiles with immediate pointer-down compression
+/// and critically damped spring release.
+struct YGSelectableCardButtonStyle: ButtonStyle {
+    let scale: CGFloat
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(scale: CGFloat = 0.985) {
+        self.scale = scale
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = isEnabled && configuration.isPressed
+        configuration.label
+            .scaleEffect(pressed && !reduceMotion ? scale : 1)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
     }
 }
 
@@ -786,7 +965,7 @@ struct YGThemeSettingsView: View {
                             .overlay(Circle().fill(item.buttonText).frame(width: 6, height: 6).opacity(selected ? 1 : 0))
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YGSelectableCardButtonStyle(scale: 0.92))
                     .help(item.title)
                     .accessibilityLabel(item.title)
                     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -840,7 +1019,7 @@ struct YGThemeSettingsView: View {
                     .foregroundStyle(selected ? Color.primary : Color.secondary)
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.97))
         .accessibilityLabel(mode.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

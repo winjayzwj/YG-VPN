@@ -85,10 +85,7 @@ struct YGSubscriptionsView: View {
             }
 
             ScrollView(.vertical, showsIndicators: true) {
-                let columns = Array(
-                    repeating: GridItem(.flexible(minimum: 0), spacing: 10),
-                    count: 3
-                )
+                let columns = [GridItem(.adaptive(minimum: 220), spacing: 10)]
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
                     ForEach(state.subscriptions) { record in
                         subscriptionCard(record)
@@ -247,188 +244,203 @@ struct YGSubscriptionsView: View {
             return record.source == .localURL && !isRefreshing && onRefreshSubscription != nil
         }()
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
-                Image(systemName: iconName(for: record.source))
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isActive ? ygTheme.accentInk : iconColor(for: record.source))
-                    .frame(width: 18)
+        let hasRefreshBtn = record.source.isCompanyManaged || record.source == .localURL
+        let hasMoreMenu = record.source.isDeletable
+        let trailingControlsWidth: CGFloat = (hasRefreshBtn ? 28 : 0) + (hasMoreMenu ? 28 : 0)
 
-                Text(record.name)
-                    .font(.yg(13.5, weight: .semibold))
-                    .foregroundStyle(isActive ? selectedInk : Color.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(record.name)
+        return ZStack(alignment: .topTrailing) {
+            Button {
+                guard !isActive, state.switchingSubscriptionID == nil else { return }
+                onSelectSubscription?(record.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Image(systemName: iconName(for: record.source))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isActive ? ygTheme.accentInk : iconColor(for: record.source))
+                            .frame(width: 18)
 
-                sourceBadge(for: record.source)
+                        Text(record.name)
+                            .font(.yg(13.5, weight: .semibold))
+                            .foregroundStyle(isActive ? selectedInk : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(record.name)
 
-                Spacer(minLength: 4)
+                        sourceBadge(for: record.source)
 
-                if isSwitching {
-                    HStack(spacing: 4) {
-                        if !reduceMotion {
-                            ProgressView().controlSize(.mini).scaleEffect(0.72)
+                        Spacer(minLength: 4)
+
+                        if isSwitching {
+                            HStack(spacing: 4) {
+                                if !reduceMotion {
+                                    ProgressView().controlSize(.mini).scaleEffect(0.72)
+                                }
+                                Text("切换中")
+                                    .font(.yg(10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .fixedSize()
+                        } else if isActive {
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 11))
+                                Text("使用中")
+                                    .font(.yg(10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(ygTheme.accentInk)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(ygTheme.accent.opacity(0.14)))
+                            .fixedSize()
                         }
-                        Text("切换中")
-                            .font(.yg(10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
                     }
-                    .fixedSize()
-                } else if isActive {
-                    HStack(spacing: 3) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 11))
-                        Text("使用中")
-                            .font(.yg(10.5, weight: .semibold))
-                    }
-                    .foregroundStyle(ygTheme.accentInk)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(ygTheme.accent.opacity(0.14)))
-                    .fixedSize()
-                }
+                    .padding(.trailing, trailingControlsWidth)
+                    .frame(height: 24)
 
-                if record.source.isCompanyManaged || record.source == .localURL {
-                    Button {
-                        performRefresh(record)
-                    } label: {
-                        Group {
-                            if isRefreshing && !reduceMotion {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.72)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 11, weight: .medium))
+                    HStack(spacing: 6) {
+                        if record.isCompanyAssigned {
+                            let onlineCount = state.nodes.filter { $0.isConfigured && !$0.isMaintenance }.count
+                            statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
+                            if onlineCount != record.proxyCount {
+                                statChip(icon: "checkmark.circle", text: "\(onlineCount) 可用")
+                            }
+                        } else {
+                            statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
+                            statChip(icon: "square.grid.2x2", text: "\(record.groupCount) 组")
+                            if record.ruleCount > 0 {
+                                statChip(icon: "arrow.triangle.branch", text: "\(record.ruleCount) 规则")
                             }
                         }
-                        .foregroundStyle(canRefresh ? Color.secondary : Color.secondary.opacity(0.4))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
+                        Spacer(minLength: 4)
+                        if record.updatedAt > Date(timeIntervalSince1970: 1) {
+                            Text(Self.updatedFormatter.string(from: record.updatedAt))
+                                .font(.yg(10.5))
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        } else if record.isCompanyAssigned, let lastSync = state.account.lastSyncedAt {
+                            Text(Self.updatedFormatter.string(from: lastSync))
+                                .font(.yg(10.5))
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
-                    .buttonStyle(YGCapsuleButtonStyle(circular: true))
-                    .disabled(!canRefresh)
-                    .help(record.source.isCompanyManaged ? "从云端刷新公司分配与导入订阅" : "重新拉取远程订阅")
-                    .accessibilityLabel("刷新 \(record.name)")
-                }
+                    .frame(height: 16)
 
-                if record.source.isDeletable {
-                    Menu {
-                        Button("重命名…") {
-                            renameText = record.name
-                            renameError = nil
-                            renameTarget = record
+                    Group {
+                        if let usage = record.usage {
+                            usageProgressView(usage)
+                        } else if record.isCompanyAssigned && !state.account.hasSession {
+                            Text("未登录公司账号，可直接使用本地节点或导入订阅")
+                                .font(.yg(11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        } else if let host = record.sourceURL.flatMap({ URL(string: $0)?.host }) {
+                            Text(host)
+                                .font(.yg(11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Color.clear
                         }
-                        if let url = record.sourceURL, !url.isEmpty {
-                            Button("复制订阅链接") {
-                                let board = NSPasteboard.general
-                                board.clearContents()
-                                board.setString(url, forType: .string)
-                                feedbackIsError = false
-                                feedbackMessage = "已复制「\(record.name)」的订阅链接"
-                            }
-                        }
-                        if record.source == .localURL, let onToggleFetchViaProxy {
-                            Button {
-                                onToggleFetchViaProxy(record.id)
-                                feedbackIsError = false
-                                feedbackMessage = record.fetchViaProxy
-                                    ? "「\(record.name)」已设为刷新时直连拉取"
-                                    : "「\(record.name)」已设为刷新时走代理拉取"
-                            } label: {
-                                if record.fetchViaProxy {
-                                    Label("刷新时走代理", systemImage: "checkmark")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24, alignment: .bottomLeading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity, minHeight: 102, maxHeight: 102, alignment: .topLeading)
+                .modifier(YGCard(radius: 12, selected: isActive))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.985))
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+
+            if hasRefreshBtn || hasMoreMenu {
+                HStack(spacing: 2) {
+                    if hasRefreshBtn {
+                        Button {
+                            performRefresh(record)
+                        } label: {
+                            Group {
+                                if isRefreshing && !reduceMotion {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.72)
                                 } else {
-                                    Text("刷新时走代理")
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .medium))
                                 }
                             }
-                        }
-                        Divider()
-                        Button("删除订阅…", role: .destructive) {
-                            deleteTarget = record
-                        }
-                        .disabled(state.switchingSubscriptionID != nil)
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(canRefresh ? Color.secondary : Color.secondary.opacity(0.4))
                             .frame(width: 24, height: 24)
                             .contentShape(Circle())
+                        }
+                        .buttonStyle(YGCapsuleButtonStyle(circular: true))
+                        .disabled(!canRefresh)
+                        .help(record.source.isCompanyManaged ? "从云端刷新公司分配与导入订阅" : "重新拉取远程订阅")
+                        .accessibilityLabel("刷新 \(record.name)")
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("更多操作")
-                    .accessibilityLabel("\(record.name) 的更多操作")
-                }
-            }
-            .frame(height: 24)
 
-            HStack(spacing: 6) {
-                if record.isCompanyAssigned {
-                    let onlineCount = state.nodes.filter { $0.isConfigured && !$0.isMaintenance }.count
-                    statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
-                    if onlineCount != record.proxyCount {
-                        statChip(icon: "checkmark.circle", text: "\(onlineCount) 可用")
-                    }
-                } else {
-                    statChip(icon: "server.rack", text: "\(record.proxyCount) 节点")
-                    statChip(icon: "square.grid.2x2", text: "\(record.groupCount) 组")
-                    if record.ruleCount > 0 {
-                        statChip(icon: "arrow.triangle.branch", text: "\(record.ruleCount) 规则")
-                    }
-                }
-                Spacer(minLength: 4)
-                if record.updatedAt > Date(timeIntervalSince1970: 1) {
-                    Text(Self.updatedFormatter.string(from: record.updatedAt))
-                        .font(.yg(10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    if hasMoreMenu {
+                        Menu {
+                            Button("重命名…") {
+                                renameText = record.name
+                                renameError = nil
+                                renameTarget = record
+                            }
+                            if let url = record.sourceURL, !url.isEmpty {
+                                Button("复制订阅链接") {
+                                    let board = NSPasteboard.general
+                                    board.clearContents()
+                                    board.setString(url, forType: .string)
+                                    feedbackIsError = false
+                                    feedbackMessage = "已复制「\(record.name)」的订阅链接"
+                                }
+                            }
+                            if record.source == .localURL, let onToggleFetchViaProxy {
+                                Button {
+                                    onToggleFetchViaProxy(record.id)
+                                    feedbackIsError = false
+                                    feedbackMessage = record.fetchViaProxy
+                                        ? "「\(record.name)」已设为刷新时直连拉取"
+                                        : "「\(record.name)」已设为刷新时走代理拉取"
+                                } label: {
+                                    if record.fetchViaProxy {
+                                        Label("刷新时走代理", systemImage: "checkmark")
+                                    } else {
+                                        Text("刷新时走代理")
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button("删除订阅…", role: .destructive) {
+                                deleteTarget = record
+                            }
+                            .disabled(state.switchingSubscriptionID != nil)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Circle())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
                         .fixedSize()
-                } else if record.isCompanyAssigned, let lastSync = state.account.lastSyncedAt {
-                    Text(Self.updatedFormatter.string(from: lastSync))
-                        .font(.yg(10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .fixedSize()
+                        .help("更多操作")
+                        .accessibilityLabel("\(record.name) 的更多操作")
+                    }
                 }
+                .padding(.top, 11)
+                .padding(.trailing, 10)
             }
-            .frame(height: 16)
-
-            Group {
-                if let usage = record.usage {
-                    usageProgressView(usage)
-                } else if record.isCompanyAssigned && !state.account.hasSession {
-                    Text("未登录公司账号，可直接使用本地节点或导入订阅")
-                        .font(.yg(11))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                } else if let host = record.sourceURL.flatMap({ URL(string: $0)?.host }) {
-                    Text(host)
-                        .font(.yg(11))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Color.clear
-                }
-            }
-            .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24, alignment: .bottomLeading)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, minHeight: 102, maxHeight: 102, alignment: .topLeading)
-        .modifier(YGCard(radius: 12, selected: isActive))
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture {
-            guard !isActive, state.switchingSubscriptionID == nil else { return }
-            onSelectSubscription?(record.id)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     @ViewBuilder

@@ -149,8 +149,8 @@ Address = \${WG_PREFIX}.1/24
 ListenPort = \${WG_PORT}
 PrivateKey = \${SERVER_PRIV}
 SaveConfig = false
-PostUp = iptables -t nat -A POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT
-PostDown = iptables -t nat -D POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT
+PostUp = iptables -t nat -A POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t mangle -A FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -A FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+PostDown = iptables -t nat -D POSTROUTING -s \${WG_PREFIX}.0/24 -o \${DEFAULT_IF} -j MASQUERADE; iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t mangle -D FORWARD -i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu; iptables -t mangle -D FORWARD -o wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
 [Peer]
 PublicKey = \${CLIENT_PUB}
@@ -166,12 +166,15 @@ if [ -n "\${PREFERRED_HOST}" ]; then
     *:*) ENDPOINT="[\${PREFERRED_HOST}]:\${WG_PORT}" ;;
     *)   ENDPOINT="\${PREFERRED_HOST}:\${WG_PORT}" ;;
   esac
+elif [ -n "\${PUBLIC_IPV4}" ]; then
+  ENDPOINT_HOST="\${PUBLIC_IPV4}"
+  ENDPOINT="\${PUBLIC_IPV4}:\${WG_PORT}"
 elif [ -n "\${PUBLIC_IPV6}" ]; then
   ENDPOINT_HOST="\${PUBLIC_IPV6}"
   ENDPOINT="[\${PUBLIC_IPV6}]:\${WG_PORT}"
 else
-  ENDPOINT_HOST="\${PUBLIC_IPV4}"
-  ENDPOINT="\${PUBLIC_IPV4}:\${WG_PORT}"
+  echo "无法自动检测公网 IPv4/IPv6 地址，请显式指定 Endpoint 地址。" >&2
+  exit 1
 fi
 
 CLIENT_CONF="/root/yg-vpn-\${NODE_ID}-client.conf"

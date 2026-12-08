@@ -18,7 +18,7 @@ enum YGTunHelperError: LocalizedError, Equatable, Sendable {
         case .helperUnreachable(let detail):
             return detail.isEmpty ? "无法连接 TUN 后台服务，请重新安装后台服务或重启后重试。" : detail
         case .missingBundledHelper:
-            return "应用包内缺少连接组件，请重新安装 YG VPN。"
+            return "应用包内缺少连接组件，请重新安装意构加速。"
         case .authorizationCancelled:
             return "已取消管理员授权，未安装 TUN 后台服务。"
         case .installFailed(let detail):
@@ -290,7 +290,7 @@ enum YGTunHelper {
     }
 
     private static func runPrivilegedShell(_ command: String) async throws {
-        let prompt = "YG VPN 需要安装一次性后台服务，此后切换系统代理与 TUN 模式无需重复输入密码。"
+        let prompt = "意构加速需要安装一次性后台服务，此后切换系统代理与 TUN 模式无需重复输入密码。"
         let source = "do shell script \(appleScriptQuote(command)) with prompt \(appleScriptQuote(prompt)) with administrator privileges"
         try await Task.detached(priority: .userInitiated) {
             guard let script = NSAppleScript(source: source) else {
