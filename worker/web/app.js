@@ -112,18 +112,48 @@
     return item ? `${item.name} · ${item.id}` : "默认首字母";
   }
 
+  function avatarAssetUrl(id) {
+    const clean = normalizeAvatarId(id);
+    if (!clean) return "";
+    if (window.location.protocol === "file:") {
+      return `./avatars/${clean}.jpg`;
+    }
+    return `/avatars/${clean}.jpg`;
+  }
+
   function renderUserAvatar(avatarId, username, opts = {}) {
     const id = normalizeAvatarId(avatarId);
     const sizeCls = opts.size ? ` size-${opts.size}` : "";
     const extraCls = opts.extraClass ? ` ${opts.extraClass}` : "";
+    const initial = (String(username || "?").trim() || "?").slice(0, 1).toUpperCase();
     if (id) {
       const item = AVATAR_MAP.get(id);
       const alt = item ? item.name : id;
-      return `<span class="user-avatar has-photo${sizeCls}${extraCls}" title="${escapeHtml(alt)}"><img class="avatar-img" src="./avatars/${escapeHtml(id)}.jpg" alt="${escapeHtml(alt)}" loading="lazy" decoding="async" /></span>`;
+      const src = avatarAssetUrl(id);
+      return `<span class="user-avatar has-photo${sizeCls}${extraCls}" title="${escapeHtml(alt)}" data-fallback-initial="${escapeHtml(initial)}"><img class="avatar-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" loading="lazy" decoding="async" /></span>`;
     }
-    const initial = (String(username || "?").trim() || "?").slice(0, 1).toUpperCase();
     return `<span class="user-avatar${sizeCls}${extraCls}">${escapeHtml(initial)}</span>`;
   }
+
+  document.addEventListener("error", (event) => {
+    const img = event.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains("avatar-img")) {
+      return;
+    }
+    const avatarWrap = img.closest(".user-avatar");
+    if (avatarWrap) {
+      const fallback = avatarWrap.dataset.fallbackInitial || "?";
+      avatarWrap.classList.remove("has-photo");
+      avatarWrap.textContent = fallback;
+      return;
+    }
+    const thumbWrap = img.closest(".avatar-pick-thumb");
+    if (thumbWrap) {
+      const option = thumbWrap.closest("[data-pick-avatar]");
+      const code = option?.dataset.pickAvatar || "?";
+      thumbWrap.textContent = code;
+    }
+  }, true);
 
   // ================================================================
   // Decimal Byte Formatting (1000-based: B / KB / MB / GB / TB)
@@ -4778,7 +4808,7 @@
     const animalBtns = AVATAR_CATALOG.map((item) => `
       <button type="button" class="avatar-pick-option" data-pick-avatar="${escapeHtml(item.id)}" aria-pressed="${selectedId === item.id}" title="${escapeHtml(item.name)} (${escapeHtml(item.id)})">
         <span class="avatar-pick-thumb">
-          <img class="avatar-img" src="./avatars/${escapeHtml(item.id)}.jpg" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />
+          <img class="avatar-img" src="${escapeHtml(avatarAssetUrl(item.id))}" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />
         </span>
         <span class="avatar-pick-label">${escapeHtml(item.name)}</span>
       </button>
