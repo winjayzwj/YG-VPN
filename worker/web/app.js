@@ -4828,7 +4828,7 @@
         demoStore.releases = (demoStore.releases || []).filter((r) => r.id !== rel.id);
         state.releases = demoReleases();
       } else {
-        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, { method: "DELETE" });
+        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}?platform=${rel.platform}`, { method: "DELETE" });
         await loadReleases(true);
       }
       renderReleases();

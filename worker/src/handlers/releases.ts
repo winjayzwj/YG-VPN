@@ -1461,12 +1461,16 @@ export async function handleAdminDeleteRelease(
     return jsonError(c, 400, "bad_request", "无效的发布记录 ID");
   }
 
+  const rawPlatform = c.req.query("platform");
+  const platform = rawPlatform === undefined ? null : parseReleasePlatform(rawPlatform);
+  if (rawPlatform !== undefined && !platform) return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
+
   const db = services.getDb();
   try {
     const deleted = await db.withTransaction(async (tx) => {
       const res = await tx.query<AppReleaseRow>(
-        `DELETE FROM app_releases WHERE id = $1 RETURNING ${APP_RELEASE_SELECT_COLS}`,
-        [releaseId]
+        `DELETE FROM app_releases WHERE id = $1 AND ($2::text IS NULL OR platform = $2) RETURNING ${APP_RELEASE_SELECT_COLS}`,
+        [releaseId, platform]
       );
       const row = res.rows[0];
       if (!row) {

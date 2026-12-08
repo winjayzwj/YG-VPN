@@ -2533,7 +2533,7 @@ export class InMemoryControlPlaneDb implements DbPool {
       return { rows, rowCount: rows.length };
     }
 
-    if (s.includes("FROM app_releases WHERE id = $1")) {
+    if (s.startsWith("SELECT ") && s.includes("FROM app_releases WHERE id = $1")) {
       const id = String(params[0]);
       const rows = this.state.appReleases.filter((r) => r.id === id);
       return { rows, rowCount: rows.length };
@@ -2655,7 +2655,7 @@ export class InMemoryControlPlaneDb implements DbPool {
 
     if (s.startsWith("DELETE FROM app_releases WHERE id = $1")) {
       const id = String(params[0]);
-      const idx = this.state.appReleases.findIndex((r) => r.id === id);
+      const idx = this.state.appReleases.findIndex((r) => r.id === id && (params[1] == null || r.platform === params[1]));
       if (idx < 0) {
         return { rows: [], rowCount: 0 };
       }

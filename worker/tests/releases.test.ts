@@ -228,6 +228,10 @@ describe("Client App Release Push API", () => {
     expect((await req("GET", "/api/v1/client/release?platform=windows")).json.latestRelease).toBeNull();
     expect((await req("GET", "/api/v1/client/release")).json.latestRelease).toMatchObject({ id: rel1.id });
 
+    const winRecordPath = `/api/v1/admin/releases/${windowsRelease.id}`;
+    expect((await req("DELETE", `${winRecordPath}?platform=macos`, { cookie: adminCookie })).status).toBe(404);
+    expect((await req("DELETE", `${winRecordPath}?platform=windows`, { cookie: adminCookie })).status).toBe(200);
+
     // 5. Publish v1.0.4 automatically deactivates v1.0.3
     advanceMs(5_000);
     const pub2 = await req("POST", "/api/v1/admin/releases", {
