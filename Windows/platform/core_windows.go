@@ -2,7 +2,6 @@ package platform
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -70,7 +69,7 @@ func launchTUNCore(exe, dir, cfg string) (*tunCore, error) {
 	if _, e = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); e != nil {
 		return nil, e
 	}
-	attrs, e := windows.NewProcThreadAttributeList(2)
+	attrs, e := windows.NewProcThreadAttributeList(1)
 	if e != nil {
 		return nil, e
 	}
@@ -80,30 +79,7 @@ func launchTUNCore(exe, dir, cfg string) (*tunCore, error) {
 		return nil, e
 	}
 	var si windows.StartupInfoEx
-	// Diagnostic build in a disposable VM, using only the synthetic test fixture.
-	logFile, e := os.Create(filepath.Join(dir, "fixture-core.log"))
-	if e != nil {
-		return nil, e
-	}
-	defer logFile.Close()
-	stdin, e := os.Open(os.DevNull)
-	if e != nil {
-		return nil, e
-	}
-	defer stdin.Close()
-	self := windows.CurrentProcess()
-	var handles [2]windows.Handle
-	for i, f := range []*os.File{stdin, logFile} {
-		if e = windows.DuplicateHandle(self, windows.Handle(f.Fd()), self, &handles[i], 0, true, windows.DUPLICATE_SAME_ACCESS); e != nil {
-			return nil, e
-		}
-		defer windows.CloseHandle(handles[i])
-	}
-	if e = attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)); e != nil {
-		return nil, e
-	}
-	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[1]
-	si.Flags = windows.STARTF_USESHOWWINDOW | windows.STARTF_USESTDHANDLES
+	si.Flags = windows.STARTF_USESHOWWINDOW
 	si.ShowWindow = windows.SW_HIDE
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.ProcThreadAttributeList = attrs.List()
@@ -116,9 +92,11 @@ func launchTUNCore(exe, dir, cfg string) (*tunCore, error) {
 		"APPDATA=" + dir, "LOCALAPPDATA=" + dir, "PATH=" + system, "SystemRoot=" + windir,
 		"TEMP=" + dir, "TMP=" + dir, "USERPROFILE=" + dir, "WINDIR=" + windir, "", "",
 	}, "\x00")))
+	// Mihomo runs its fixed post-up hook after enabling packet handling. Its
+	// working directory is fresh and writable only by SYSTEM/Administrators.
 	cmd := windows.ComposeCommandLine([]string{exe, "-d", dir, "-f", cfg, "-post-up", "type nul > " + coreReadyFile})
 	var pi windows.ProcessInformation
-	e = windows.CreateProcess(wide(exe), wide(cmd), nil, nil, true, windows.CREATE_NEW_CONSOLE|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], wide(dir), &si.StartupInfo, &pi)
+	e = windows.CreateProcess(wide(exe), wide(cmd), nil, nil, false, windows.CREATE_NEW_CONSOLE|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], wide(dir), &si.StartupInfo, &pi)
 	runtime.KeepAlive(job)
 	if e != nil {
 		return nil, e

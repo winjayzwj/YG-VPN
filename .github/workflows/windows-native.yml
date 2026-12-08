@@ -6,12 +6,14 @@ permissions:
   contents: read
 jobs:
   native:
-    runs-on: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 14
     strategy:
       fail-fast: false
       matrix:
-        vm: [1, 2, 3]
+        include:
+          - {runner: windows-11-arm, arch: arm64, hash: 4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7}
+          - {runner: windows-2025, arch: amd64, hash: 5cfd27ad719bbec1d953805e5ffbfa9ef219a139ac2dd65eb0a00452cc17c55b}
     defaults:
       run:
         working-directory: Windows
@@ -23,20 +25,23 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
           go-version: '1.24.x'
-          architecture: arm64
+          architecture: ${{ matrix.arch }}
           cache: false
       - name: Probe release core, WinINet and Wintun repeatedly
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $exe = "YG-VPN-Windows-arm64-Setup.exe"
+          $exe = "YG-VPN-Windows-${{ matrix.arch }}-Setup.exe"
           gh release download windows-v1.0.13 -p $exe -D $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { throw "download" }
-          if ((Get-FileHash "$env:RUNNER_TEMP\$exe").Hash -ne '4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7') { throw "installer hash" }
+          if ((Get-FileHash "$env:RUNNER_TEMP\$exe").Hash -ne '${{ matrix.hash }}') { throw "installer hash" }
           $proc=Start-Process "$env:RUNNER_TEMP\$exe" -ArgumentList '/S' -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "setup $($proc.ExitCode)" }
           $env:YG_INSTALLED_CORE="$env:ProgramFiles\YG VPN\assets\mihomo.exe"
           $env:YG_CI_PROBE="$env:RUNNER_TEMP\netprobe.exe"
           go build -o $env:YG_CI_PROBE ../.github/verify/probe_windows.go
           if ($LASTEXITCODE -ne 0) {throw "probe build"}
-          go test -v -count=35 -timeout 11m -run '^TestInstalledCoreTransportSwitch$' ./platform
+          $env:YG_TUN_TEST_CORE=$env:YG_INSTALLED_CORE
+          go test -count=1 -timeout 5m ./...
+          if ($LASTEXITCODE -ne 0) { throw "native go suite" }
+          go test -v -count=25 -timeout 11m -run '^TestInstalledCoreTransportSwitch$' ./platform
