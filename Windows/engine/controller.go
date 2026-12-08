@@ -477,7 +477,7 @@ func verifyListeners(s *session, ports []int) error {
 			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("Mihomo 未能监听本机端口 %d", port)
+				return fmt.Errorf("Mihomo 未能监听本机 TCP 端口 %d: %w", port, err)
 			case <-s.process.done:
 				return errors.New("Mihomo 进程意外退出")
 			case <-time.After(50 * time.Millisecond):

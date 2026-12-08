@@ -37,13 +37,7 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 	if len(remotePort) == 0 {
 		t.Fatal("fixture didn't start")
 	}
-	l, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if e != nil {
-		t.Fatal(e)
-	}
-	mixed := l.Addr().(*net.TCPAddr).Port
-	t.Logf("test mixed port %d", mixed)
-	l.Close()
+	var mixed int
 	key, _, e := registry.CreateKey(registry.CURRENT_USER, `Software\YG VPN\CI-Transport`, registry.ALL_ACCESS)
 	if e != nil {
 		t.Fatal(e)
@@ -66,11 +60,37 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 		if e := os.Mkdir(dir, 0700); e != nil {
 			t.Fatal(e)
 		}
+		var tcp *net.TCPListener
+		var udp *net.UDPConn
+		for attempt := 0; attempt < 16; attempt++ {
+			addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: mixed}
+			tcp, e = net.ListenTCP("tcp4", addr)
+			if e != nil {
+				t.Fatal("reserve TCP", e)
+			}
+			port := tcp.Addr().(*net.TCPAddr).Port
+			udp, e = net.ListenUDP("udp4", &net.UDPAddr{IP: addr.IP, Port: port})
+			if e == nil {
+				mixed = port
+				break
+			}
+			tcp.Close()
+			if mixed != 0 {
+				t.Fatal("reserve configured UDP", e)
+			}
+		}
+		if udp == nil {
+			t.Fatal("no free TCP/UDP pair")
+		}
+		defer tcp.Close()
+		defer udp.Close()
 		cfg := fmt.Sprintf("mixed-port: %d\nmode: rule\nipv6: false\nallow-lan: false\ndns:\n  enable: false\ntun:\n  enable: %t\n  device: 'YG VPN TUN'\n  stack: mixed\n  auto-route: true\n  auto-detect-interface: true\n  route-address: [198.51.100.77/32]\nproxies:\n  - {name: fixture, type: http, server: 127.0.0.1, port: %s}\nrules:\n  - MATCH,fixture\n", mixed, tun, remotePort)
 		config := filepath.Join(dir, "config.yml")
 		if e := os.WriteFile(config, []byte(cfg), 0600); e != nil {
 			t.Fatal(e)
 		}
+		tcp.Close()
+		udp.Close()
 		child, e = launchTUNCore(core, dir, config)
 		if e != nil {
 			t.Fatal(e)

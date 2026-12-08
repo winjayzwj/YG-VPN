@@ -25,6 +25,32 @@ import (
 	"ygvpn/windows/profiles"
 )
 
+func TestMixedPortNeedsUDPAndHTTPDoesNot(t *testing.T) {
+	udp, err := net.ListenPacket("udp4", loopback(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	port := udp.LocalAddr().(*net.UDPAddr).Port
+	if _, sockets, err := holdLoopbackPort(port, true); err == nil {
+		for _, s := range sockets {
+			s.Close()
+		}
+		t.Fatal("mixed port accepted an occupied UDP socket")
+	} else if !strings.Contains(err.Error(), "UDP") {
+		t.Fatalf("wrong conflict: %v", err)
+	}
+	// A failed mixed reservation must release TCP; HTTP can use it immediately.
+	got, sockets, err := holdLoopbackPort(port, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockets[0].Close()
+	if got != port || len(sockets) != 1 {
+		t.Fatalf("HTTP reservation returned port %d and %d sockets", got, len(sockets))
+	}
+}
+
 func TestEngineAPIValidationAndDisconnectedState(t *testing.T) {
 	e := &Engine{assets: t.TempDir(), status: Status{Phase: "stopped"}}
 	mux := http.NewServeMux()

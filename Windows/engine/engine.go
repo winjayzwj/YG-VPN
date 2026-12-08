@@ -136,43 +136,48 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	opts.ControllerSecret = hex.EncodeToString(token)
 	// Reserve distinct private ports and exclude the user's explicit listeners.
 	reserved := map[int]bool{opts.MixedPort: true, opts.HTTPPort: true, opts.SocksPort: true}
-	var ports []net.Listener
+	var ports []io.Closer
 	defer func() {
 		for _, l := range ports {
 			l.Close()
 		}
 	}()
-	reserve := func() (int, error) {
+	reserve := func(withUDP bool) (int, error) {
+		var lastErr error
 		for i := 0; i < 16; i++ {
-			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			p, sockets, err := holdLoopbackPort(0, withUDP)
 			if err != nil {
-				return 0, err
+				lastErr = err
+				continue
 			}
-			p := l.Addr().(*net.TCPAddr).Port
-			ports = append(ports, l)
-			if !reserved[p] {
-				reserved[p] = true
-				return p, nil
+			if reserved[p] {
+				for _, socket := range sockets {
+					socket.Close()
+				}
+				continue
 			}
+			ports = append(ports, sockets...)
+			reserved[p] = true
+			return p, nil
 		}
-		return 0, errors.New("无法分配本地端口")
+		return 0, errors.Join(errors.New("无法分配本地端口"), lastErr)
 	}
-	controlPort, err := reserve()
+	controlPort, err := reserve(false)
 	if err != nil {
 		return err
 	}
 	opts.ControllerAddr = loopback(controlPort)
-	opts.ProbePort, err = reserve()
+	opts.ProbePort, err = reserve(false)
 	if err != nil {
 		return err
 	}
 	tunPort, dnsPort := 0, 0
 	if opts.TunEnabled {
-		tunPort, err = reserve()
+		tunPort, err = reserve(true)
 		if err != nil {
 			return err
 		}
-		dnsPort, err = reserve()
+		dnsPort, err = reserve(true)
 		if err != nil {
 			return err
 		}
@@ -340,7 +345,7 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		if err != nil {
 			return err
 		}
-		data, tunPolicy, err = rules.config(data, iface, tunPort, dnsPort, reserve)
+		data, tunPolicy, err = rules.config(data, iface, tunPort, dnsPort, func() (int, error) { return reserve(true) })
 		if err != nil {
 			return err
 		}
@@ -350,22 +355,22 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	if err = os.WriteFile(config, data, 0600); err != nil {
 		return err
 	}
-	for _, l := range ports {
-		l.Close()
-	}
-	ports = nil
 	if opts.ProxyEnabled {
 		for _, port := range []int{opts.MixedPort, opts.HTTPPort, opts.SocksPort} {
 			if port == 0 {
 				continue
 			}
-			l, bindErr := net.Listen("tcp4", loopback(port))
+			_, sockets, bindErr := holdLoopbackPort(port, port != opts.HTTPPort)
 			if bindErr != nil {
-				return fmt.Errorf("本地端口 %d 已被占用", port)
+				return bindErr
 			}
-			l.Close()
+			ports = append(ports, sockets...)
 		}
 	}
+	for _, socket := range ports {
+		socket.Close()
+	}
+	ports = nil
 	s.process, err = startChild(exe, []string{"-d", s.dir, "-f", config}, [3]*os.File{})
 	if err != nil {
 		return fmt.Errorf("启动 Mihomo: %w", err)
@@ -481,6 +486,27 @@ func copyFile(src, dst string) error {
 	_, err = io.Copy(out, in)
 	return errors.Join(err, out.Close())
 }
+
+// Mihomo closes its mixed/SOCKS TCP listener if the same-numbered UDP bind
+// fails. Reserve both sides of those listeners until the child is launched.
+func holdLoopbackPort(port int, withUDP bool) (int, []io.Closer, error) {
+	tcp, err := net.Listen("tcp4", loopback(port))
+	if err != nil {
+		return 0, nil, fmt.Errorf("本地 TCP 端口不可用: %w", err)
+	}
+	port = tcp.Addr().(*net.TCPAddr).Port
+	sockets := []io.Closer{tcp}
+	if withUDP {
+		udp, err := net.ListenPacket("udp4", loopback(port))
+		if err != nil {
+			tcp.Close()
+			return 0, nil, fmt.Errorf("本地 UDP 端口不可用: %w", err)
+		}
+		sockets = append(sockets, udp)
+	}
+	return port, sockets, nil
+}
+
 func awaitReady(s *session) error {
 	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()

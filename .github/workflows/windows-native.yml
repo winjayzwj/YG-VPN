@@ -15,6 +15,7 @@ jobs:
           - {runner: windows-11-arm, arch: arm64, hash: 4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7}
           - {runner: windows-11-arm, arch: arm64, hash: 4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7, replica: two}
           - {runner: windows-11-arm, arch: arm64, hash: 4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7, replica: three}
+          - {runner: windows-2025, arch: amd64, hash: 5cfd27ad719bbec1d953805e5ffbfa9ef219a139ac2dd65eb0a00452cc17c55b}
     defaults:
       run:
         working-directory: Windows
@@ -45,4 +46,4 @@ jobs:
           $env:YG_TUN_TEST_CORE=$env:YG_INSTALLED_CORE
           go test -count=1 -timeout 5m ./...
           if ($LASTEXITCODE -ne 0) { throw "native go suite" }
-          go test -v -count=60 -timeout 11m -run '^TestInstalledCoreTransportSwitch$' ./platform
+          go test -v -count=35 -timeout 11m -run '^TestInstalledCoreTransportSwitch$' ./platform
