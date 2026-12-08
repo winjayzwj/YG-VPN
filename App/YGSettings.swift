@@ -474,7 +474,7 @@ struct YGSettingsView: View {
         HStack(spacing: 0) {
             sidebar
             Rectangle()
-                .fill(YGGlassTokens.hairline)
+                .fill(YGGlassTokens.hairlineSubtle)
                 .frame(width: 1)
                 .ignoresSafeArea(.container, edges: .vertical)
 
@@ -762,17 +762,13 @@ struct YGSettingsView: View {
         let effectivePage: Page = page == .appearance ? .settings : page
         return VStack(alignment: .leading, spacing: 0) {
             // Brand header below traffic lights
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 YGLogo()
-                    .frame(width: 18, height: 18)
+                    .frame(width: 17, height: 17)
                 Text("意构加速")
-                    .font(.yg(14, weight: .semibold))
+                    .font(.yg(13.5, weight: .semibold))
                     .foregroundStyle(.primary)
-                Spacer(minLength: 4)
-                Text("v\(appUpdater.currentVersion)")
-                    .font(.ygMono(10, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 12)
             .padding(.top, 38)
@@ -836,13 +832,13 @@ struct YGSettingsView: View {
                 }
                 sidebarAccountCapsule
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.bottom, 12)
         }
-        .frame(width: 168)
+        .frame(width: 126)
         .frame(maxHeight: .infinity)
         .background {
-            YGSidebarMaterialBackground()
+            YGGlassTokens.canvasBackground
                 .ignoresSafeArea()
         }
         .accessibilityElement(children: .contain)
@@ -864,15 +860,15 @@ struct YGSettingsView: View {
         let title: String = {
             switch appUpdater.phase {
             case .available(let r):
-                return "发现新版 v\(r.version)"
+                return "新版 v\(r.version)"
             case let .downloading(_, progress, _, total):
-                return total > 0 ? "下载中 \(Int((progress * 100).rounded()))%" : "正在下载…"
+                return total > 0 ? "下载 \(Int((progress * 100).rounded()))%" : "下载中…"
             case .verifying:
-                return "校验安装包…"
+                return "校验中…"
             case .installing:
-                return "准备安装…"
+                return "安装中…"
             case .failed:
-                return "更新失败 · 重试"
+                return "重试更新"
             case .idle:
                 return ""
             }
@@ -968,13 +964,13 @@ struct YGSettingsView: View {
                 page = .account
             }
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 if account.hasSession {
                     ZStack(alignment: .bottomTrailing) {
                         YGAvatarView(
                             avatarID: account.avatarId,
                             fallbackInitial: account.avatarInitial,
-                            size: 24
+                            size: 22
                         )
                         if account.isExpired {
                             Circle()
@@ -1013,12 +1009,12 @@ struct YGSettingsView: View {
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .frame(minHeight: 38)
+            .frame(minHeight: 36)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(
