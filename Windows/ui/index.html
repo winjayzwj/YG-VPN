@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer">
+  <title>意构加速 · 概览</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">跳至主内容</a>
+<div class="shell">
+  <aside>
+    <header class="brand">
+      <svg viewBox="0 0 256 256" aria-hidden="true"><path d="M57.4 68.6a15 15 0 0 1 21.2-21.2l57.4 57.4 57.4-57.4a15 15 0 0 1 21.2 21.2L151 132.2V204a15 15 0 0 1-30 0v-71.8Z M61.9 103.1l30 30a14 14 0 0 1-19.8 19.8l-30-30a14 14 0 0 1 19.8-19.8Z"/></svg>
+      <strong>意构加速</strong>
+    </header>
+    <nav aria-label="主导航">
+      <a href="#overview" data-icon="overview" aria-current="page">概览</a>
+      <a href="#library" data-icon="library">节点库</a>
+      <a href="#subscriptions" data-icon="subscriptions">订阅</a>
+      <a href="#policies" data-icon="policies">分流规则</a>
+      <a href="#engine" data-icon="engine">代理与诊断</a>
+      <a href="#account" data-icon="account">账号</a>
+      <a href="#settings" data-icon="settings">设置</a>
+    </nav>
+    <footer><span class="dot"></span><span id="side-status">正在读取状态</span></footer>
+  </aside>
+  <main id="main" tabindex="-1">
+    <header class="top"><h1 id="page-title">概览</h1></header>
+    <div id="error" role="alert" hidden></div>
+    <div class="card heading" id="required-update" hidden><strong id="required-version" role="status"></strong><button type="button" id="required-install" class="primary small">安装更新…</button></div>
+
+    <section id="overview" aria-label="概览">
+      <div class="takeover-banner" id="no-takeover-banner" role="status" hidden>
+        <div class="banner-copy">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2.5 19.5h19L12 3Zm0 6.5v5m0 3h.01"/></svg>
+          <span>当前仅监听本地端口，浏览器流量未走代理</span>
+        </div>
+        <div class="banner-actions">
+          <button type="button" id="banner-enable-tun" class="banner-btn banner-btn-strong">开 TUN</button>
+          <button type="button" id="banner-enable-sysproxy" class="banner-btn">开系统代理</button>
+        </div>
+      </div>
+
+      <article class="hero-card">
+        <div class="hero-top">
+          <div class="hero-status">
+            <div class="eyebrow"><span class="dot"></span><span>连接状态</span><span id="hero-mode-pill" class="chip" hidden></span></div>
+            <h2 id="connection">正在读取…</h2>
+            <p id="active-name">—</p>
+          </div>
+          <div class="hero-actions">
+            <button type="button" id="connect" class="primary power" disabled>连接</button>
+            <button type="button" id="reconnect" class="text" hidden>重新连接</button>
+          </div>
+        </div>
+        <div class="takeover-grid">
+          <button type="button" class="takeover-pill" id="toggle-tun" data-state="off" aria-pressed="false" disabled>
+            <span class="pill-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/><path d="M9.5 12.2 11.3 14l3.5-3.8"/></svg></span>
+            <span class="pill-copy">
+              <span class="pill-title">TUN 透明代理</span>
+              <span class="pill-sub" id="tun-pill-sub">未开启 · 点击一键接管</span>
+            </span>
+            <span class="pill-badge" id="tun-pill-badge">未开启</span>
+          </button>
+          <button type="button" class="takeover-pill" id="toggle-sysproxy" data-state="off" aria-pressed="false" disabled>
+            <span class="pill-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg></span>
+            <span class="pill-copy">
+              <span class="pill-title">系统代理</span>
+              <span class="pill-sub" id="sysproxy-pill-sub">未开启 · 点击切换系统代理</span>
+            </span>
+            <span class="pill-badge" id="sysproxy-pill-badge">未开启</span>
+          </button>
+        </div>
+      </article>
+
+      <div class="telemetry-grid">
+        <article class="card telemetry-card">
+          <div class="telemetry-head">
+            <h2>实时吞吐</h2>
+            <div class="rate-pair numeric">
+              <span class="rate-item rate-down"><span class="rate-arrow" aria-hidden="true">↓</span><strong id="rx-rate">—</strong></span>
+              <span class="rate-item rate-up"><span class="rate-arrow" aria-hidden="true">↑</span><strong id="tx-rate">—</strong></span>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="throughput-canvas" aria-label="实时吞吐波形图"></canvas>
+            <span id="throughput-peak" class="chart-badge numeric" hidden></span>
+            <span id="throughput-empty" class="chart-empty">连接后实时绘制</span>
+          </div>
+          <div class="telemetry-foot numeric">
+            <span>累计下行 <strong id="down">—</strong></span>
+            <span>累计上行 <strong id="up">—</strong></span>
+          </div>
+        </article>
+
+        <article class="card telemetry-card">
+          <div class="telemetry-head">
+            <h2>链路延迟</h2>
+            <div class="latency-head-right">
+              <strong id="latency" class="latency-value numeric" data-level="none">—</strong>
+              <button type="button" class="small ghost" id="probe" disabled>测速</button>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="latency-canvas" aria-label="链路延迟柱状图"></canvas>
+            <span id="latency-empty" class="chart-empty">等待测速采样</span>
+          </div>
+          <div class="telemetry-foot numeric">
+            <span>平均 <strong id="latency-avg">—</strong></span>
+            <span>波动 <strong id="latency-range">—</strong></span>
+            <span>超时 <strong id="latency-timeouts">0</strong></span>
+          </div>
+        </article>
+      </div>
+
+      <div class="overview-bottom">
+        <article class="card compact-card">
+          <div class="heading">
+            <div class="title-with-chip">
+              <h2>本地代理端口</h2>
+              <span id="proxy-listen-badge" class="chip chip-good" hidden>监听中</span>
+            </div>
+            <a href="#settings" class="head-link">端口设置 ›</a>
+          </div>
+          <div class="proxy-addr-row">
+            <code id="endpoint" class="endpoint-code numeric">—</code>
+            <button type="button" id="copy-address" class="small" disabled>复制地址</button>
+          </div>
+          <p id="proxy-ports-detail" class="muted small-note numeric">尚未监听本地端口</p>
+          <div class="shell-copy-box">
+            <div class="shell-copy-head">
+              <span class="muted">终端代理命令</span>
+              <div class="seg-mini" role="group" aria-label="终端命令格式">
+                <button type="button" class="seg-btn is-active" data-shell="cmd">CMD set</button>
+                <button type="button" class="seg-btn" data-shell="bash">Bash export</button>
+              </div>
+            </div>
+            <div class="shell-copy-row">
+              <code id="shell-cmd-preview" class="shell-preview numeric">—</code>
+              <button type="button" id="copy-shell" class="small" disabled>复制命令</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card compact-card">
+          <div class="heading">
+            <h2>当前线路与快速切换</h2>
+            <span class="actions"><a href="#engine/groups">代理组</a><a href="#engine/diagnostics">诊断</a><a href="#library">节点库</a></span>
+          </div>
+          <label class="line compact-line"><span>使用节点</span><select id="active-select" disabled></select></label>
+          <div class="line compact-line"><span>分流模式</span><a href="#policies" id="mode-label">—</a></div>
+          <div class="line compact-line"><span>出口 IP</span><code id="exit-ip" class="numeric">—</code></div>
+          <div class="line compact-line"><span>连接时长</span><span id="uptime" class="numeric">—</span></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="library" aria-label="节点库" hidden>
+      <div class="tools"><label class="search">搜索节点<input id="find-source" type="search" placeholder="节点、批次或 YAML 分组"></label>
+        <label>排序<select id="sort-source"><option value="default">默认顺序</option><option value="name">按名称</option><option value="latency">按延迟</option></select></label>
+        <button type="button" id="import-open" class="primary">导入配置</button></div>
+      <div class="tools" id="batch-tools" hidden><label>导入批次<select id="batch-filter"></select></label>
+        <label id="group-label">YAML 分组<select id="group-filter"></select></label>
+        <button type="button" id="drop-batch" class="danger" hidden>清理此批次…</button></div>
+      <p class="muted" id="source-count"></p><div id="sources"></div>
+    </section>
+
+    <section id="policies" aria-label="分流规则" hidden>
+      <form class="card" id="policy-form"><div class="heading"><h2>路由策略</h2><span class="actions"><a href="#engine/rules">查看生效规则</a><button id="import-policy" type="button">导入规则…</button></span></div>
+        <label class="line">代理模式<select name="mode"></select></label>
+        <label class="line">规则来源<select name="ruleSource"></select></label>
+        <label class="line">未匹配的请求<select name="fallback"></select></label>
+        <label class="line"><span>AI 应用优先走 VPN</span><input type="checkbox" name="aiAppsViaVPN"></label>
+        <p id="policy-hint" class="muted"></p>
+        <div id="snapshot-fields" hidden><label>Clash 规则快照<textarea name="snapshot" rows="5" spellcheck="false" placeholder="每行一条 Clash 规则"></textarea></label>
+        <p id="snapshot-summary" class="muted" role="status"></p></div>
+        <div class="form-foot"><button type="reset">还原</button><button class="primary" type="submit">应用策略</button></div>
+      </form>
+      <article class="card"><div class="heading"><h2>自定义规则</h2><button type="button" id="add-rule">添加规则</button></div>
+        <div class="tools"><label class="search">搜索规则<input type="search" id="find-rule" placeholder="类型、条件或动作"></label></div>
+        <p class="muted">按顺序匹配，排在前面的规则优先。</p><ol id="rules"></ol>
+      </article>
+    </section>
+
+    <section id="settings" aria-label="设置" hidden>
+      <article class="card" id="appearance-card" tabindex="-1"><h2>界面外观</h2>
+        <label class="line">显示模式<select id="appearance-mode"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+        <fieldset class="swatch-group"><legend>主题色</legend><div id="swatches"></div></fieldset>
+        <label class="line">选中项文字<select id="ink"><option value="accent">主题色</option><option value="label">正文色</option></select></label>
+      </article>
+      <form class="card" id="network-form"><h2>代理与端口</h2>
+        <label class="line">本地代理<input name="proxyEnabled" type="checkbox"></label>
+        <label class="line">Windows 系统代理<input name="systemProxyEnabled" type="checkbox"></label>
+        <label class="line"><span>TUN 模式<small>接管未使用系统代理的应用流量。</small></span><input name="tunEnabled" type="checkbox"></label>
+        <div class="line"><span>TUN 后台服务</span><button type="button" id="elevate">授权启动服务</button></div>
+        <div class="ports"><label>混合端口<input name="mixedPort" type="number" min="1" max="65535" placeholder="7897"></label>
+          <label>SOCKS5 端口<input name="socksPort" type="number" min="1" max="65535" placeholder="关闭"></label>
+          <label>HTTP 端口<input name="httpPort" type="number" min="1" max="65535" placeholder="关闭"></label></div>
+        <div class="form-foot"><button type="reset">还原</button><button class="primary" type="submit">应用网络设置</button></div>
+      </form>
+      <article class="card"><h2>启动与托盘</h2>
+        <label class="line">登录 Windows 时启动<input type="checkbox" id="autostart"></label>
+        <label class="line" hidden><span>启动时连接上次节点</span><input type="checkbox" data-preference="connectOnLaunch"></label>
+        <label class="line" hidden><span>意外断开时自动重连</span><input type="checkbox" data-preference="autoReconnect"></label>
+        <label class="line" hidden><span>在托盘显示当前延迟</span><input type="checkbox" data-preference="trayLatency"></label>
+        <div class="line"><span>退出应用<small>断开连接并退出托盘程序。</small></span><button type="button" class="danger" id="quit">退出意构加速</button></div>
+      </article>
+      <article class="card">
+        <div class="heading">
+          <div class="title-with-chip"><h2>应用更新</h2><span class="version numeric" id="version"></span></div>
+          <button type="button" id="update-check">检查更新</button>
+        </div>
+        <p id="update-note">尚未检查更新</p>
+        <button type="button" id="update-install" class="primary" hidden>安装更新</button>
+      </article>
+    </section>
+
+    <section id="module-view" hidden>
+      <article id="sync-card" class="card" hidden><label class="line">启动时自动同步账号与线路<input id="auto-sync" type="checkbox" disabled></label></article>
+      <div id="module-body"></div>
+    </section>
+    <noscript>请启用 JavaScript，以便连接本机意构加速服务。</noscript>
+  </main>
+</div>
+
+<dialog id="import-dialog" aria-labelledby="import-title"><form id="import-form">
+  <h2 id="import-title">导入节点或订阅</h2>
+  <label>来源<select name="method"><option value="file">本地文件</option><option value="paste">粘贴配置</option><option value="url">订阅 URL</option></select></label>
+  <label id="import-mode-label">导入方式<select name="layout">
+    <option value="source">保留整份配置</option><option value="bulk">将 YAML 拆分为独立节点</option><option value="rules">仅提取 YAML 分流规则</option>
+  </select></label>
+  <label id="import-name-label"><span id="import-name-title">名称（可选）</span><input name="name" maxlength="80" autocomplete="off"></label>
+  <label data-method="file">配置文件<input type="file" name="file" accept=".conf,.ygnode,.yaml,.yml,.txt,.json" required></label>
+  <label data-method="paste" hidden>配置内容<textarea name="content" rows="8" spellcheck="false" autocomplete="off"></textarea></label>
+  <label data-method="url" hidden>订阅地址<input type="url" name="url" placeholder="https://" spellcheck="false" autocomplete="off"></label>
+  <label data-method="url" class="line" hidden>通过当前代理获取<input type="checkbox" name="viaProxy"></label>
+  <label id="import-with-rules" class="line" hidden><span>同时应用 YAML 中的分流规则<small>将替换本机 Clash 规则快照。</small></span><input type="checkbox" name="importRules"></label>
+  <p id="import-hint" class="muted"></p>
+  <p class="issue" role="alert"></p><div class="form-foot"><button type="button" data-close>取消</button><button type="submit" class="primary" id="import-submit">导入</button></div>
+</form></dialog>
+
+<dialog id="edit-dialog" aria-labelledby="edit-title"><form id="edit-form">
+  <h2 id="edit-title">编辑配置</h2><label>本地名称<input name="name" maxlength="80" required></label>
+  <label>配置内容<textarea name="content" rows="11" required spellcheck="false" autocomplete="off"></textarea></label>
+  <p class="muted">修改当前线路会重新应用配置。远程订阅下次刷新时会更新内容。</p>
+  <p class="issue" role="alert"></p><div class="form-foot"><button type="button" data-close>取消</button><button type="submit" class="primary">保存配置</button></div>
+</form></dialog>
+
+<dialog id="rule-dialog" aria-labelledby="rule-title"><form id="rule-form"><h2 id="rule-title">添加规则</h2>
+  <label>类型<select name="kind"></select></label><label>匹配条件<input name="value" required maxlength="500" spellcheck="false" autocomplete="off"></label>
+  <label>动作<select name="action"></select></label><p class="issue" role="alert"></p>
+  <div class="form-foot"><button type="button" data-close>取消</button><button type="submit" class="primary">保存规则</button></div>
+</form></dialog>
+
+<dialog id="action-dialog" aria-labelledby="action-title"><form id="action-form"><h2 id="action-title"></h2><p id="action-message"></p>
+  <label id="rename-label" hidden>名称<input name="name" maxlength="120" autocomplete="off"></label>
+  <p class="issue" role="alert"></p><div class="form-foot"><button type="button" data-close autofocus>取消</button><button type="submit" id="action-ok" class="primary">确认</button></div>
+</form></dialog>
+
+<div id="notice" role="status" aria-live="polite"></div>
+</body></html>

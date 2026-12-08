@@ -1,0 +1,593 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"ygvpn/windows/account"
+	"ygvpn/windows/engine"
+	"ygvpn/windows/platform"
+	"ygvpn/windows/profiles"
+)
+
+type desktop struct {
+	assetsDir      string
+	mu             sync.Mutex
+	lib            library
+	libPath        string
+	persist        func(string, library) error
+	wantConnection bool
+	fallbackID     string
+	switchDeadline time.Time
+	account        *account.Client
+	engine         *engine.Engine
+	tray           *platform.Tray
+	updater        updater
+	quit           context.CancelFunc
+	activeHash     [32]byte
+	activeRaw      []byte
+	billingID      atomic.Value
+	usage          trafficQueue
+}
+
+type sourceView struct {
+	Groups    []string `json:"groups,omitempty"`
+	BatchID   string   `json:"batchID,omitempty"`
+	BatchName string   `json:"batchName,omitempty"`
+	account.SourceInfo
+	ReadOnly bool              `json:"readOnly"`
+	Remote   bool              `json:"remote"`
+	ViaProxy bool              `json:"viaProxy"`
+	Usage    map[string]uint64 `json:"usage,omitempty"`
+}
+
+func (d *desktop) list() []sourceView {
+	items := []sourceView{}
+	for _, e := range d.lib.Entries {
+		items = append(items, sourceView{SourceInfo: account.SourceInfo{ID: e.ID, Name: e.Name, Kind: e.Kind, Format: e.Kind, UpdatedAt: e.Updated.Format(time.RFC3339)}, Groups: e.Groups, BatchID: e.BatchID, BatchName: e.BatchName, Remote: e.URL != "", ViaProxy: e.ViaProxy, Usage: e.Usage})
+	}
+	for _, s := range d.account.SourceList() {
+		items = append(items, sourceView{SourceInfo: s, ReadOnly: true})
+	}
+	return items
+}
+
+func (d *desktop) raw(l library, id string) ([]byte, error) {
+	if i := l.index(id); i >= 0 {
+		return []byte(l.Entries[i].Data), nil
+	}
+	m, err := d.account.Sources()
+	if err != nil {
+		return nil, err
+	}
+	if b, ok := m[id]; ok {
+		return b, nil
+	}
+	return nil, errors.New("请先选择可用的节点或订阅")
+}
+
+func (d *desktop) start(l library) error {
+	b, err := d.raw(l, l.Selected)
+	if err != nil {
+		return err
+	}
+	opts := l.Settings
+	opts.ProfileID = l.Selected
+	opts.ControlPlaneURL = d.account.ServerURL()
+	if err := d.engine.Start(b, opts); err != nil {
+		return err
+	}
+	d.billingID.Store(d.account.BillingIdentity())
+	d.wantConnection = true
+	d.activeHash = sha256.Sum256(b)
+	d.activeRaw = slices.Clone(b)
+	return nil
+}
+
+func (d *desktop) refreshTray() {
+	if d.tray == nil {
+		return
+	}
+	s := "未连接"
+	st := d.engine.Status()
+	active := st.Running
+	if active {
+		s = "已连接"
+		for _, v := range d.list() {
+			if v.ID == d.lib.Selected {
+				s += " · " + v.Name
+				break
+			}
+		}
+	}
+	if ms := st.LatencyMS; active && d.lib.TrayLatency && ms > 0 {
+		s += fmt.Sprintf(" · %d ms", ms)
+	}
+	d.tray.SetStatus(s, active)
+}
+
+func (d *desktop) reconcile() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer d.refreshTray()
+	b, err := d.raw(d.lib, d.lib.Selected)
+	if owner, ok := d.billingID.Load().(string); ok && owner != "" && strings.HasPrefix(d.lib.Selected, "node:") && owner != d.account.BillingIdentity() {
+		d.wantConnection = false
+		d.fallbackID = ""
+		d.billingID.Store("")
+		_ = d.engine.Stop()
+	}
+	if err != nil {
+		d.wantConnection = false
+		if d.engine.Status().Running {
+			_ = d.engine.Stop()
+		}
+		d.lib.Selected = ""
+		for _, v := range d.list() {
+			if d.lib.Selected == "" || v.IsDefault {
+				d.lib.Selected = v.ID
+			}
+		}
+		if _, err = d.raw(d.lib, d.lib.Selected); err != nil {
+			d.lib.Selected = ""
+		}
+		return
+	}
+	if d.engine.Status().Running && sha256.Sum256(b) != d.activeHash {
+		if !d.subscriptionUpdateNeedsReconnect(b) {
+			d.activeHash = sha256.Sum256(b)
+			return
+		}
+		if err = d.start(d.lib); err != nil {
+			_ = d.engine.Stop()
+			d.notify("线路更新", err)
+		}
+	}
+}
+
+func (d *desktop) subscriptionUpdateNeedsReconnect(nextRaw []byte) bool {
+	if len(d.activeRaw) == 0 {
+		return true
+	}
+	saved, _ := d.engine.OfflineSelections(d.lib.Selected)
+	opts := d.lib.Settings
+	opts.ProfileID = d.lib.Selected
+	opts.ControlPlaneURL = d.account.ServerURL()
+	opts.SavedGroupSelections = saved
+	prevRes, err1 := profiles.Compile(d.activeRaw, opts)
+	nextRes, err2 := profiles.Compile(nextRaw, opts)
+	if err1 != nil || err2 != nil || prevRes.Format != "clash" || nextRes.Format != "clash" {
+		return true
+	}
+	return profiles.SubscriptionUpdateRequiresReconnect(prevRes, nextRes, saved, nil)
+}
+
+func (d *desktop) notify(title string, err error) {
+	if err != nil && d.tray != nil {
+		_ = d.tray.Notify(title, err.Error())
+	}
+}
+
+// apply updates both the running connection and the saved selection, rolling back on failure.
+func (d *desktop) apply(next library, reconnect bool) error {
+	previous := d.lib
+	old := d.engine.Status()
+	wasActive := old.Running && reconnect
+	verifiedPrevious := wasActive && (old.LatencyMS > 0 || old.ExitIP != "")
+	if wasActive {
+		if _, err := d.raw(next, next.Selected); err == nil {
+			if err := d.start(next); err != nil {
+				if current := d.engine.Status(); current.Running && current.StartedAt.Equal(old.StartedAt) {
+					return err
+				}
+				if recoverErr := d.start(previous); recoverErr != nil {
+					return errors.Join(err, fmt.Errorf("恢复原连接失败: %w", recoverErr))
+				}
+				return err
+			}
+		} else if err := d.engine.Stop(); err != nil {
+			return err
+		}
+	}
+	if next.Selected == "" {
+		next.Resume = false
+	}
+	if err := d.persist(d.libPath, next); err != nil {
+		if wasActive {
+			if restoreErr := d.start(previous); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
+		}
+		return err
+	}
+	if next.Selected == "" {
+		d.wantConnection = false
+	}
+	if next.Selected != previous.Selected {
+		d.fallbackID = ""
+		if verifiedPrevious && next.Selected != "" {
+			d.fallbackID = previous.Selected
+			d.switchDeadline = time.Now().Add(75 * time.Second)
+		}
+	}
+	d.lib = next
+	return nil
+}
+
+type sourceInput struct {
+	ImportRules bool   `json:"importRules,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Content     string `json:"content"`
+	URL         string `json:"url"`
+	ViaProxy    *bool  `json:"viaProxy"`
+}
+
+func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) (any, error) {
+	l := d.lib
+	l.Entries = slices.Clone(l.Entries)
+	i := l.index(p.ID)
+	switch action {
+	case "bulk":
+		return d.bulk(p)
+	case "drop-group":
+		if p.ID == "" {
+			return nil, errors.New("没有选中导入记录")
+		}
+		before := len(l.Entries)
+		l.Entries = slices.DeleteFunc(l.Entries, func(v entry) bool { return v.BatchID == p.ID })
+		if before == len(l.Entries) {
+			return nil, errors.New("没有此导入记录")
+		}
+		active := d.lib.index(l.Selected) >= 0 && l.index(l.Selected) < 0
+		if active {
+			l.Selected = ""
+		}
+		return nil, d.apply(l, active)
+	case "package":
+		var data []byte
+		var name string
+		if i >= 0 {
+			e := l.Entries[i]
+			name, data = e.Name, []byte(e.Data)
+		} else if strings.HasPrefix(p.ID, "node:") {
+			for _, s := range d.account.SourceList() {
+				if s.ID == p.ID {
+					name = s.Name
+					break
+				}
+			}
+			var err error
+			data, err = d.raw(l, p.ID)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, errors.New("请选择可导出的节点")
+		}
+		out, err := profiles.ExportNode(data, name)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"name": name, "format": "ygnode", "content": string(out)}, nil
+	case "select":
+		if _, err := d.raw(l, p.ID); err != nil {
+			return nil, err
+		}
+		if l.Selected == p.ID {
+			return nil, nil
+		}
+		l.Selected = p.ID
+		return nil, d.apply(l, true)
+	case "delete", "rename", "export", "refresh", "replace":
+		if i < 0 {
+			return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
+		}
+	default:
+		if action != "import" {
+			return nil, errors.New("未知线路操作")
+		}
+	}
+
+	switch action {
+	case "delete":
+		l.Entries = slices.Delete(l.Entries, i, i+1)
+		active := l.Selected == p.ID
+		if active {
+			l.Selected = ""
+			// Deleting the active source disconnects instead of routing to a different provider.
+		}
+		return nil, d.apply(l, active)
+	case "rename":
+		n := displayName(p.Name)
+		if n == "" {
+			return nil, errors.New("请输入名称")
+		}
+		l.Entries[i].Name = n
+		return nil, d.apply(l, false)
+	case "export":
+		v := l.Entries[i]
+		return map[string]any{"name": v.Name, "format": v.Kind, "content": v.Data}, nil
+	}
+
+	e := entry{Name: displayName(p.Name), URL: strings.TrimSpace(p.URL), Data: p.Content}
+	if action == "refresh" {
+		e = l.Entries[i]
+		if e.URL == "" {
+			return nil, errors.New("该来源没有订阅地址")
+		}
+	}
+	if action == "replace" {
+		e = l.Entries[i]
+		e.Data = p.Content
+		if n := displayName(p.Name); n != "" {
+			e.Name = n
+		}
+	}
+	if p.ViaProxy != nil {
+		e.ViaProxy = *p.ViaProxy
+	}
+	if e.URL != "" && action != "replace" {
+		if action == "import" && e.Data != "" {
+			return nil, errors.New("请选择订阅地址或配置内容中的一项")
+		}
+		port := 0
+		if d.engine.Status().Running && e.ViaProxy {
+			port = l.Settings.MixedPort
+			if port == 0 {
+				port = l.Settings.HTTPPort
+			}
+		}
+		b, name, usage, err := fetchSubscription(ctx, e.URL, port)
+		if err != nil {
+			return nil, err
+		}
+		e.Data = string(b)
+		e.Usage = usage
+		if e.Name == "" {
+			e.Name = name
+		}
+	}
+	if len(e.Data) == 0 || len(e.Data) > profileLimit {
+		return nil, errors.New("每份配置须在 16 MiB 以内且包含有效节点")
+	}
+	opts := profiles.DefaultOptions()
+	result, err := profiles.Compile([]byte(e.Data), opts)
+	if err != nil {
+		return nil, err
+	}
+	if e.Name == "" {
+		e.Name = displayName(result.Name)
+	}
+	switch result.Format {
+	case "wg-quick":
+		e.Kind = "conf"
+	case "ygnode":
+		e.Kind = "ygnode"
+	default:
+		e.Kind = "yaml"
+	}
+	if e.Name == "" {
+		e.Name = strings.ToUpper(e.Kind) + " 配置"
+	}
+	e.Updated = time.Now()
+	if action == "import" {
+		if len(l.Entries) >= 512 {
+			return nil, errors.New("本地节点库已满")
+		}
+		e.ID, err = newID()
+		if err != nil {
+			return nil, err
+		}
+		l.Entries = append(l.Entries, e)
+		if l.Selected == "" {
+			l.Selected = e.ID
+		}
+	} else {
+		l.Entries[i] = e
+	}
+	return map[string]string{"id": e.ID}, d.apply(l, action != "import" && l.Selected == e.ID)
+}
+
+func (d *desktop) probe(ctx context.Context, id string) (any, error) {
+	d.mu.Lock()
+	b, err := d.raw(d.lib, id)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	p, err := profiles.Compile(b, profiles.DefaultOptions())
+	if err != nil {
+		return nil, err
+	}
+	host := p.EndpointHost
+	if host == "" {
+		return nil, errors.New("此订阅包含代理组，请在代理页面对具体节点测速")
+	}
+	if p.EndpointPort > 0 && (p.ProtocolType == "vless" || p.ProtocolType == "trojan" || p.ProtocolType == "http" || p.ProtocolType == "socks5") {
+		start := time.Now()
+		dial := net.Dialer{Timeout: 4 * time.Second}
+		c, err := dial.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(p.EndpointPort)))
+		if err != nil {
+			return nil, errors.New("目标 TCP 端口未响应")
+		}
+		c.Close()
+		return map[string]any{"latencyMs": max(1, time.Since(start).Milliseconds()), "method": "TCP"}, nil
+	}
+	ms, err := pingHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"latencyMs": ms, "method": "ICMP"}, nil
+}
+
+func (d *desktop) register(mux *http.ServeMux) {
+	d.account.Register(mux)
+	d.engine.Register(mux)
+	d.previewRoutes(mux)
+	mux.HandleFunc("GET /fonts/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		switch name {
+		case "Ubuntu-Regular.ttf", "Ubuntu-Medium.ttf", "Ubuntu-Bold.ttf", "UbuntuMono-Regular.ttf", "UbuntuMono-Bold.ttf":
+			w.Header().Set("Content-Type", "font/ttf")
+			http.ServeFile(w, r, filepath.Join(d.assetsDir, "Fonts", name))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		reply(w, map[string]any{"sources": d.list(), "selected": d.lib.Selected, "settings": d.lib.Settings, "connected": d.engine.Status().Running, "autoSyncOnLaunch": d.lib.AutoSyncOnLaunch, "connectOnLaunch": d.lib.ConnectOnLaunch, "autoReconnect": d.lib.AutoReconnect, "trayLatency": d.lib.TrayLatency, "autostart": platform.GetAutostart(), "update": d.updater.info(), "version": version, "traffic": d.engine.Status()}, nil)
+	})
+	mux.HandleFunc("POST /api/source/{action}", func(w http.ResponseWriter, r *http.Request) {
+		var p sourceInput
+		if err := decode(r, &p); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		action := r.PathValue("action")
+		if action == "probe" {
+			result, err := d.probe(r.Context(), p.ID)
+			reply(w, result, err)
+			return
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		result, err := d.editSource(r.Context(), action, p)
+		d.refreshTray()
+		reply(w, result, err)
+	})
+	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		next := d.lib
+		next.Settings.Rules = slices.Clone(next.Settings.Rules)
+		next.Settings.PolicyRules = slices.Clone(next.Settings.PolicyRules)
+		if err := decode(r, &next.Settings); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		err := validateOptions(next.Settings)
+		if err == nil {
+			err = d.apply(next, true)
+		}
+		d.refreshTray()
+		reply(w, nil, err)
+	})
+	mux.HandleFunc("POST /api/preferences", func(w http.ResponseWriter, r *http.Request) {
+		var p struct{ AutoSyncOnLaunch, ConnectOnLaunch, AutoReconnect, TrayLatency *bool }
+		err := decode(r, &p)
+		if err == nil {
+			d.mu.Lock()
+			next := d.lib
+			if p.AutoSyncOnLaunch != nil {
+				next.AutoSyncOnLaunch = *p.AutoSyncOnLaunch
+			}
+			if p.ConnectOnLaunch != nil {
+				next.ConnectOnLaunch = *p.ConnectOnLaunch
+			}
+			if p.AutoReconnect != nil {
+				next.AutoReconnect = *p.AutoReconnect
+			}
+			if p.TrayLatency != nil {
+				next.TrayLatency = *p.TrayLatency
+			}
+			err = d.apply(next, false)
+			d.mu.Unlock()
+		}
+		reply(w, nil, err)
+	})
+	mux.HandleFunc("POST /api/reconnect", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		err := d.start(d.lib)
+		d.refreshTray()
+		d.mu.Unlock()
+		reply(w, nil, err)
+	})
+	mux.HandleFunc("POST /api/connect", func(w http.ResponseWriter, r *http.Request) { reply(w, nil, d.connect(true)) })
+	mux.HandleFunc("POST /api/disconnect", func(w http.ResponseWriter, r *http.Request) { reply(w, nil, d.connect(false)) })
+	mux.HandleFunc("POST /api/autostart", func(w http.ResponseWriter, r *http.Request) {
+		var v struct{ Enabled bool }
+		err := decode(r, &v)
+		if err == nil {
+			err = platform.SetAutostart(v.Enabled)
+		}
+		reply(w, nil, err)
+	})
+	mux.HandleFunc("POST /api/elevate", func(w http.ResponseWriter, r *http.Request) { reply(w, nil, platform.RequestTUNElevation()) })
+	mux.HandleFunc("POST /api/update/check", func(w http.ResponseWriter, r *http.Request) {
+		res, err := d.updater.check(r.Context())
+		reply(w, res, err)
+	})
+	mux.HandleFunc("POST /api/update/install", func(w http.ResponseWriter, r *http.Request) {
+		err := d.updater.install(r.Context())
+		reply(w, nil, err)
+		if err == nil {
+			d.quit()
+		}
+	})
+	mux.HandleFunc("POST /api/quit", func(w http.ResponseWriter, r *http.Request) { reply(w, nil, nil); d.quit() })
+}
+
+func (d *desktop) connect(enable bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer d.refreshTray()
+	if enable {
+		if !d.engine.Status().Running {
+			if err := d.start(d.lib); err != nil {
+				return err
+			}
+		}
+	} else {
+		d.wantConnection = false
+		d.fallbackID = ""
+		if err := d.engine.Stop(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateOptions(o profiles.Options) error {
+	if err := profiles.ValidateOptions(o); err != nil {
+		return err
+	}
+	if o.SystemProxyEnabled && o.MixedPort == 0 && o.HTTPPort == 0 {
+		return errors.New("Windows 系统代理需要 HTTP 或混合端口")
+	}
+	return nil
+}
+
+func newDesktop(dir, assets string, quit context.CancelFunc) (*desktop, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "library.dpapi")
+	lib, err := readLibrary(path)
+	if err != nil {
+		return nil, err
+	}
+	a, err := account.New(dir)
+	if err != nil {
+		return nil, err
+	}
+	e, err := engine.New(dir, assets)
+	if err != nil {
+		return nil, err
+	}
+	return &desktop{assetsDir: assets, lib: lib, libPath: path, persist: saveLibrary, account: a, engine: e, quit: quit}, nil
+}

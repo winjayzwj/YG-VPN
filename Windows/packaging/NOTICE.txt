@@ -1,0 +1,16 @@
+YG VPN for Windows
+
+Mihomo v1.19.34 is an unmodified, separately launched upstream binary.
+https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34
+licenses/Mihomo.txt contains its GPLv3 license. The release source and dependency
+versions are available at the exact upstream revision:
+https://github.com/MetaCubeX/mihomo/tree/0455d0d28c4526937380505153e65a843d8612e8
+
+Wintun 0.14.1 is the unmodified architecture-specific DLL from WireGuard LLC.
+https://www.wintun.net/  See licenses/Wintun.txt for the binary license.
+
+GeoData/ contains the project's MetaCubeX data. ThirdPartyNotices.txt records
+upstream data attribution and licenses. Fonts/UFL.txt covers the Ubuntu fonts.
+ThirdPartyNotices.txt also contains the project's shared notices, including
+components specific to the macOS distribution. Go module license and notice
+files for the Windows executable are under licenses/Go/.

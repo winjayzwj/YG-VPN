@@ -327,10 +327,19 @@ describe("Client App Release Push API", () => {
 
   it("streams release DMG assets from R2 via GET/HEAD and rejects invalid filenames", async () => {
     const payload = new TextEncoder().encode("fake-dmg-binary-content");
+    const channelPayload = new TextEncoder().encode("fake-channel-zip-content");
     const env: WorkerEnv = {
       YG_TOKEN_SECRET: "yg-test-token-secret-at-least-32-chars!!",
       RELEASES_BUCKET: {
         async head(key: string) {
+          if (key === "YG-VPN-Windows-Channel.zip") {
+            return {
+              key,
+              size: channelPayload.byteLength,
+              httpEtag: '"etag-win-ch"',
+              httpMetadata: { contentType: "application/zip" },
+            };
+          }
           if (!["YG-VPN-1.0.3-macOS-arm64.dmg", "YG-Windows.msi", "YG-Windows.exe"].includes(key)) return null;
           return {
             key,
@@ -340,6 +349,20 @@ describe("Client App Release Push API", () => {
           };
         },
         async get(key: string) {
+          if (key === "YG-VPN-Windows-Channel.zip") {
+            return {
+              key,
+              size: channelPayload.byteLength,
+              httpEtag: '"etag-win-ch"',
+              httpMetadata: { contentType: "application/zip" },
+              body: new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(channelPayload);
+                  controller.close();
+                },
+              }),
+            };
+          }
           if (!["YG-VPN-1.0.3-macOS-arm64.dmg", "YG-Windows.msi", "YG-Windows.exe"].includes(key)) return null;
           return {
             key,
@@ -386,6 +409,7 @@ describe("Client App Release Push API", () => {
       env
     );
     expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
     expect(await getRes.text()).toBe("fake-dmg-binary-content");
 
     for (const name of ["YG-Windows.msi", "YG-Windows.exe"]) {
@@ -397,6 +421,19 @@ describe("Client App Release Push API", () => {
         expect((await winDownload.arrayBuffer()).byteLength).toBe(method === "HEAD" ? 0 : payload.byteLength);
       }
     }
+
+    const channelRes = await app.fetch(
+      new Request(
+        `${BASE_URL}/api/v1/client/release/download/YG-VPN-Windows-Channel.zip`,
+        { method: "GET" }
+      ),
+      env
+    );
+    expect(channelRes.status).toBe(200);
+    expect(channelRes.headers.get("content-type")).toBe("application/zip");
+    expect(channelRes.headers.get("cache-control")).toBe("no-store");
+    expect(channelRes.headers.get("cdn-cache-control")).toBe("no-store");
+    expect(await channelRes.text()).toBe("fake-channel-zip-content");
 
     const missingRes = await app.fetch(
       new Request(

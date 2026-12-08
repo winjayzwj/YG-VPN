@@ -930,7 +930,13 @@ export async function handleClientDownloadReleaseAsset(
       headers.set("ETag", obj.httpEtag || obj.etag || "");
     }
     headers.set("Content-Disposition", `attachment; filename="${filename}"`);
-    headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    const isMutableChannel = /-Channel\.zip$/i.test(filename);
+    if (isMutableChannel) {
+      headers.set("Cache-Control", "no-store");
+      headers.set("CDN-Cache-Control", "no-store");
+    } else {
+      headers.set("Cache-Control", "public, max-age=31536000, immutable");
+    }
     headers.set("X-Content-Type-Options", "nosniff");
 
     return new Response(isHead ? null : obj.body, {

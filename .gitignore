@@ -28,6 +28,7 @@ Vendor/Mihomo/yg-mihomo
 worker/node_modules/
 worker/.wrangler/
 worker/dist/
+.dev.vars
 worker/.dev.vars
 !worker/.dev.vars.example
 

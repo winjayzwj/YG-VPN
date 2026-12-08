@@ -1,0 +1,5 @@
+.cache/
+dist/
+*.exe
+*.test
+*.syso

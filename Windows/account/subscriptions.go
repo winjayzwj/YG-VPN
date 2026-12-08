@@ -1,0 +1,246 @@
+package account
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+func subURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" || u.User != nil || u.Fragment != "" {
+		return nil, bad("请输入有效的 HTTP 或 HTTPS 订阅网址")
+	}
+	return u, nil
+}
+
+var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
+var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+
+func publicAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, bad("无法解析订阅服务器地址")
+	}
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || carrierNAT.Contains(ip) || thisNetwork.Contains(ip) {
+			return nil, bad("订阅网址须指向公网服务器")
+		}
+	}
+	return ips, nil
+}
+
+func subscriptionClient(proxyPort int) *http.Client {
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	tr := &http.Transport{TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 20 * time.Second, DisableKeepAlives: true, MaxResponseHeaderBytes: 64 << 10}
+	if proxyPort != 0 {
+		tr.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))})
+	} else {
+		// Dial exactly the validated address, including after every redirect.
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := publicAddresses(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				var conn net.Conn
+				conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return nil, err
+		}
+	}
+	return &http.Client{Timeout: 30 * time.Second, Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return bad("订阅服务器重定向次数过多")
+		}
+		if _, err := subURL(req.URL.String()); err != nil {
+			return err
+		}
+		if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return bad("订阅重定向要求降低连接安全性")
+		}
+		req.Header.Del("Referer")
+		if proxyPort != 0 {
+			_, err := publicAddresses(req.Context(), req.URL.Hostname())
+			return err
+		}
+		return nil
+	}}
+}
+
+func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, error) {
+	u, err := subURL(raw)
+	if err != nil {
+		return source{}, err
+	}
+	if proxyPort < 0 || proxyPort > 65535 {
+		return source{}, bad("本机代理端口无效")
+	}
+	if proxyPort != 0 {
+		if _, err = publicAddresses(ctx, u.Hostname()); err != nil {
+			return source{}, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	if err != nil {
+		return source{}, bad("订阅网址无效")
+	}
+	req.Header.Set("User-Agent", "clash-verge/v2.0.0 mihomo/1.19")
+	req.Header.Set("Accept", "application/yaml, text/yaml, text/plain, */*")
+	// Separate transport, no cookie jar and no account or local-controller headers.
+	client := subscriptionClient(proxyPort)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return source{}, &problem{502, "subscription_unreachable", "无法连接订阅服务器，请检查网址、网络或代理"}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return source{}, &problem{502, "subscription_http", fmt.Sprintf("订阅服务器返回 HTTP %d", resp.StatusCode)}
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxYAML+1))
+	if err != nil {
+		return source{}, bad("读取订阅内容失败")
+	}
+	name := u.Hostname()
+	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil {
+		base := path.Base(strings.ReplaceAll(params["filename"], "\\", "/"))
+		if validName(base) && base != "." {
+			name = strings.TrimSuffix(base, path.Ext(base))
+			if !validName(name) {
+				name = base
+			}
+		}
+	}
+	item := source{SourceInfo: SourceInfo{Name: name, Host: u.Hostname(), Kind: "url", Format: "yaml", ProxyPort: proxyPort, UpdatedAt: time.Now().UTC().Format(time.RFC3339)}, URL: u.String(), Data: string(b)}
+	if err = inspectYAML(item.Data, &item.SourceInfo); err != nil {
+		return source{}, err
+	}
+	for _, part := range strings.Split(resp.Header.Get("Subscription-Userinfo"), ";") {
+		key, val, ok := strings.Cut(part, "=")
+		n, err := strconv.ParseUint(strings.TrimSpace(val), 10, 63)
+		if !ok || err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "upload":
+			item.UploadBytes = n
+		case "download":
+			item.DownloadBytes = n
+		case "total":
+			item.TotalBytes = n
+		case "expire":
+			if n > 0 && n <= 253402300799 {
+				item.ExpireAt = time.Unix(int64(n), 0).UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	return item, nil
+}
+
+func validName(name string) bool {
+	return strings.TrimSpace(name) != "" && len([]rune(name)) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
+}
+
+// Older callers supplied just the port. New callers can prefer the proxy
+// while temporarily fetching directly when the desktop has no proxy listener.
+func subscriptionProxy(old SourceInfo, p input) (port int, preferred bool) {
+	port, preferred = old.ProxyPort, old.ViaProxy || old.ProxyPort != 0
+	if p.ProxyPort != nil {
+		port = *p.ProxyPort
+		preferred = port != 0
+	}
+	if p.ViaProxy != nil {
+		preferred = *p.ViaProxy
+	}
+	if !preferred {
+		port = 0
+	}
+	return port, preferred
+}
+
+func (c *Client) subscription(ctx context.Context, s *state, action string, p input) error {
+	i := slices.IndexFunc(s.Local, func(item source) bool { return item.ID == p.ID })
+	name := strings.TrimSpace(p.Name)
+	if name != "" && !validName(name) {
+		return bad("订阅名称无效")
+	}
+	if action == "subscriptions/import" {
+		if (p.URL == "") == (p.YAML == "") {
+			return bad("请选择文件或输入订阅网址")
+		}
+		var item source
+		if p.URL != "" {
+			var err error
+			port, preferred := subscriptionProxy(SourceInfo{}, p)
+			item, err = fetchSubscription(ctx, p.URL, port)
+			if err != nil {
+				return err
+			}
+			item.ViaProxy = preferred
+		} else {
+			item = source{SourceInfo: SourceInfo{Name: "本地订阅", Kind: "file", Format: "yaml", UpdatedAt: time.Now().UTC().Format(time.RFC3339)}, Data: p.YAML}
+			if err := inspectYAML(p.YAML, &item.SourceInfo); err != nil {
+				return err
+			}
+		}
+		id, err := uuid()
+		if err != nil {
+			return err
+		}
+		item.ID = "local:" + id
+		if name != "" {
+			item.Name = name
+		}
+		s.Local = append(s.Local, item)
+		return c.save(*s, true)
+	}
+	if i < 0 {
+		return &problem{404, "not_found", "找不到可编辑的本机订阅"}
+	}
+	switch action {
+	case "subscriptions/rename":
+		if !validName(name) {
+			return bad("请输入订阅名称")
+		}
+		s.Local[i].Name = name
+	case "subscriptions/delete":
+		s.Local = slices.Delete(s.Local, i, i+1)
+	case "subscriptions/refresh":
+		old := s.Local[i]
+		if old.Kind != "url" {
+			return bad("该订阅没有远程网址")
+		}
+		port, preferred := subscriptionProxy(old.SourceInfo, p)
+		item, err := fetchSubscription(ctx, old.URL, port)
+		if err != nil {
+			return err
+		}
+		item.ID = old.ID
+		item.Name = old.Name
+		item.ViaProxy = preferred
+		s.Local[i] = item
+	default:
+		return bad("未知的订阅操作")
+	}
+	return c.save(*s, true)
+}
