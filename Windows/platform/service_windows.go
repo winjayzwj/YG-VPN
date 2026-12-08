@@ -262,7 +262,17 @@ func tunReady(dir string) error {
 			return err
 		}
 		for _, addr := range addrs {
-			if ip, ok := addr.(*net.IPNet); ok && ip.IP.To4() != nil {
+			ip, ok := addr.(*net.IPNet)
+			if !ok || ip.IP.To4() == nil {
+				continue
+			}
+			// Addrs also lists tentative addresses which Windows cannot use
+			// as a source for the first routed connection.
+			row := windows.MibUnicastIpAddressRow{InterfaceIndex: uint32(nic.Index)}
+			sa := (*windows.RawSockaddrInet4)(unsafe.Pointer(&row.Address))
+			sa.Family = windows.AF_INET
+			copy(sa.Addr[:], ip.IP.To4())
+			if windows.GetUnicastIpAddressEntry(&row) == nil && row.DadState == windows.IpDadStatePreferred && row.SkipAsSource == 0 {
 				return nil
 			}
 		}

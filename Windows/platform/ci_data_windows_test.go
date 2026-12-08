@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -63,9 +64,16 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 		var tcp *net.TCPListener
 		var udp *net.UDPConn
 		for attempt := 0; attempt < 16; attempt++ {
-			addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: mixed}
+			preferred := mixed
+			if mixed == 0 && attempt > 0 {
+				preferred = 1024 + mathrand.IntN(65536-1024)
+			}
+			addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: preferred}
 			tcp, e = net.ListenTCP("tcp4", addr)
 			if e != nil {
+				if mixed == 0 {
+					continue
+				}
 				t.Fatal("reserve TCP", e)
 			}
 			port := tcp.Addr().(*net.TCPAddr).Port

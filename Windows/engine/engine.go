@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -145,7 +146,13 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	reserve := func(withUDP bool) (int, error) {
 		var lastErr error
 		for i := 0; i < 16; i++ {
-			p, sockets, err := holdLoopbackPort(0, withUDP)
+			candidate := 0
+			if withUDP && i > 0 {
+				// Windows can assign consecutive free TCP ports inside an entire
+				// UDP exclusion range. Try another unprivileged port independently.
+				candidate = 1024 + mathrand.IntN(65536-1024)
+			}
+			p, sockets, err := holdLoopbackPort(candidate, withUDP)
 			if err != nil {
 				lastErr = err
 				continue

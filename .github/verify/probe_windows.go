@@ -88,13 +88,23 @@ func check(path string) error {
 	}
 	defer d.NewProc("InternetCloseHandle").Call(r)
 	var buf [256]byte
-	var got uint32
-	ok, _, e := d.NewProc("InternetReadFile").Call(r, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&got)))
-	if ok == 0 {
-		return e
+	var body []byte
+	for len(body) < 1024 {
+		var got uint32
+		ok, _, e := d.NewProc("InternetReadFile").Call(r, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&got)))
+		if ok == 0 {
+			return e
+		}
+		if got == 0 {
+			break
+		}
+		body = append(body, buf[:got]...)
 	}
-	if string(buf[:got]) != marker+probePath+path {
-		return fmt.Errorf("WinINet %s returned an unexpected origin response", path)
+	if string(body) != marker+probePath+path {
+		var code, sz uint32
+		sz = 4
+		d.NewProc("HttpQueryInfoW").Call(r, 0x20000000|19, uintptr(unsafe.Pointer(&code)), uintptr(unsafe.Pointer(&sz)), 0)
+		return fmt.Errorf("unexpected fixture body for %s (HTTP %d, received %d bytes)", path, code, len(body))
 	}
 	fmt.Println("PASS WinINet -> selected Mihomo upstream -> fixture origin:", path)
 	return nil
