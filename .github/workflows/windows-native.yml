@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        vm: [1, 2]
+        vm: [1, 2, 3]
     defaults:
       run:
         working-directory: Windows
@@ -39,4 +39,4 @@ jobs:
           $env:YG_CI_PROBE="$env:RUNNER_TEMP\netprobe.exe"
           go build -o $env:YG_CI_PROBE ../.github/verify/probe_windows.go
           if ($LASTEXITCODE -ne 0) {throw "probe build"}
-          go test -v -count=8 -timeout 8m -run '^TestInstalledCoreTransportSwitch$' ./platform
+          go test -v -count=35 -timeout 11m -run '^TestInstalledCoreTransportSwitch$' ./platform

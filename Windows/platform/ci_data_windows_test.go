@@ -2,6 +2,7 @@ package platform
 
 import (
 	"fmt"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 	"net"
 	"os"
@@ -86,6 +87,13 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 					listened = true
 				}
 				if !tun || tunActive() {
+					var idx uint32
+					if tun {
+						e := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: [4]byte{198, 51, 100, 77}}, &idx)
+						nic, _ := net.InterfaceByName(tunDevice)
+						a, _ := nic.Addrs()
+						t.Logf("READY candidate targetRoute=%d tun=%d addrs=%v queryErr=%v", idx, nic.Index, a, e)
+					}
 					t.Logf("tun=%t READY %.3fs", tun, time.Since(start).Seconds())
 					if time.Since(start) > 10*time.Second {
 						t.Errorf("took longer than original 10s budget")
@@ -109,7 +117,9 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 	check := func(stage string) {
 		output, e := exec.Command(probe, stage).CombinedOutput()
 		if e != nil {
-			t.Fatalf("%s: %v: %s", stage, e, output)
+			nics, _ := net.Interfaces()
+			content, _ := os.ReadFile(filepath.Join(work, "true", "fixture-core.log"))
+			t.Fatalf("%s: %v: %s nics=%v core=%s", stage, e, output, nics, content)
 		}
 		t.Log(string(output))
 	}
