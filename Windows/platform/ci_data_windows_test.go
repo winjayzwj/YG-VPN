@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -41,6 +42,7 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 		t.Fatal(e)
 	}
 	mixed := l.Addr().(*net.TCPAddr).Port
+	t.Logf("test mixed port %d", mixed)
 	l.Close()
 	key, _, e := registry.CreateKey(registry.CURRENT_USER, `Software\YG VPN\CI-Transport`, registry.ALL_ACCESS)
 	if e != nil {
@@ -107,6 +109,18 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 				iface = true
 			}
 			if i == 99 || i == 439 {
+				rows, _ := exec.Command("netstat", "-ano", "-p", "udp").Output()
+				for _, row := range strings.Split(string(rows), "\n") {
+					if strings.Contains(row, fmt.Sprintf(":%d ", mixed)) {
+						t.Logf("UDP ENDPOINT %s", row)
+					}
+				}
+				rows, _ = exec.Command("netstat", "-ano", "-p", "tcp").Output()
+				for _, row := range strings.Split(string(rows), "\n") {
+					if strings.Contains(row, fmt.Sprintf(":%d ", mixed)) {
+						t.Logf("TCP ENDPOINT %s", row)
+					}
+				}
 				b, _ := os.ReadFile(filepath.Join(dir, "fixture-core.log"))
 				t.Logf("budget: tun=%t mixedReady=%t ifaceSeen=%t logs=%s", tun, listened, iface, string(b))
 			}
