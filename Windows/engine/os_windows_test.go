@@ -50,7 +50,7 @@ func TestWindowsKillOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := startChild(exe, []string{"-test.run=^TestWindowsKillOnClose$", "engine-child-wait"}, [3]*os.File{})
+	p, err := startChild(exe, filepath.Dir(exe), []string{"-test.run=^TestWindowsKillOnClose$", "engine-child-wait"}, [3]*os.File{})
 	if err != nil {
 		t.Fatal(err)
 	}

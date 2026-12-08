@@ -108,7 +108,8 @@ func TestInstalledCoreTransportSwitch(t *testing.T) {
 					t.Logf("tun=%t mixed port ready %.3fs", tun, time.Since(start).Seconds())
 					listened = true
 				}
-				if !tun || tunReady(dir) == nil {
+				_, markerErr := os.Stat(filepath.Join(dir, MihomoReadyFile))
+				if markerErr == nil && (!tun || tunReady(dir) == nil) {
 					var idx uint32
 					if tun {
 						e := windows.GetBestInterfaceEx(&windows.SockaddrInet4{Addr: [4]byte{198, 51, 100, 77}}, &idx)

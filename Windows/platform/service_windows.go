@@ -249,7 +249,7 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 }
 
 func tunReady(dir string) error {
-	if _, err := os.Stat(filepath.Join(dir, coreReadyFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, MihomoReadyFile)); err != nil {
 		if os.IsNotExist(err) {
 			return errors.New("TUN 核心尚未完成启动")
 		}

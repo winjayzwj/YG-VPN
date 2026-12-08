@@ -371,7 +371,7 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		socket.Close()
 	}
 	ports = nil
-	s.process, err = startChild(exe, []string{"-d", s.dir, "-f", config}, [3]*os.File{})
+	s.process, err = startChild(exe, s.dir, platform.MihomoArgs(s.dir, config), [3]*os.File{})
 	if err != nil {
 		return fmt.Errorf("启动 Mihomo: %w", err)
 	}
@@ -508,13 +508,18 @@ func holdLoopbackPort(port int, withUDP bool) (int, []io.Closer, error) {
 }
 
 func awaitReady(s *session) error {
-	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	readyFile := filepath.Join(s.dir, platform.MihomoReadyFile)
 	for {
+		_, markerErr := os.Stat(readyFile)
+		if markerErr != nil && !os.IsNotExist(markerErr) {
+			return markerErr
+		}
 		var v struct{ Version string }
-		if s.control.get(ctx, "/version", &v) == nil && v.Version != "" {
+		if markerErr == nil && s.control.get(ctx, "/version", &v) == nil && v.Version != "" {
 			return nil
 		}
 		select {
@@ -523,6 +528,9 @@ func awaitReady(s *session) error {
 		case <-s.bridgeDone:
 			return errors.New("中继已退出")
 		case <-ctx.Done():
+			if markerErr != nil {
+				return errors.New("等待 Mihomo 完成初始化超时")
+			}
 			return errors.New("等待本地控制器超时")
 		case <-tick.C:
 		}

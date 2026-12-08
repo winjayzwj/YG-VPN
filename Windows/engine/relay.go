@@ -243,7 +243,7 @@ func relayStartSSH(ssh string, args []string) (parent [3]*os.File, proc *child, 
 			parent[i], ends[i] = w, r
 		}
 	}
-	proc, err = startChild(ssh, args, ends)
+	proc, err = startChild(ssh, filepath.Dir(ssh), args, ends)
 	return
 }
 

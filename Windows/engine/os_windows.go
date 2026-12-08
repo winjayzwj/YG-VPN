@@ -43,7 +43,7 @@ func protectDirectory(path string) error {
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }
 
-func startChild(exe string, args []string, stdio [3]*os.File) (*child, error) {
+func startChild(exe, dir string, args []string, stdio [3]*os.File) (*child, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -100,7 +100,7 @@ func startChild(exe string, args []string, stdio [3]*os.File) (*child, error) {
 	if err != nil {
 		return nil, err
 	}
-	workdir, err := windows.UTF16PtrFromString(filepath.Dir(exe))
+	workdir, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return nil, err
 	}

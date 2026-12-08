@@ -25,6 +25,34 @@ import (
 	"ygvpn/windows/profiles"
 )
 
+func TestControllerAloneCannotAnnounceReady(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"test"}`)
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &session{dir: t.TempDir(), ctx: ctx, control: controller{server.URL, "test", server.Client()}, process: &child{done: make(chan struct{})}}
+	result := make(chan error, 1)
+	go func() { result <- awaitReady(s) }()
+	select {
+	case err := <-result:
+		t.Fatalf("returned before core initialization: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, platform.MihomoReadyFile), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ready core was not detected")
+	}
+}
+
 func TestMixedPortNeedsUDPAndHTTPDoesNot(t *testing.T) {
 	udp, err := net.ListenPacket("udp4", loopback(0))
 	if err != nil {
