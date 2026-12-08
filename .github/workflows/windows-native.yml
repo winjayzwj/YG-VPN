@@ -1,0 +1,42 @@
+name: ARM64 network startup diagnosis
+on:
+  push:
+    branches: [codex/arm64-native-verification-1209]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-11-arm
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: [1, 2]
+    defaults:
+      run:
+        working-directory: Windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.24.x'
+          architecture: arm64
+          cache: false
+      - name: Probe release core, WinINet and Wintun repeatedly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "YG-VPN-Windows-arm64-Setup.exe"
+          gh release download windows-v1.0.13 -p $exe -D $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "download" }
+          if ((Get-FileHash "$env:RUNNER_TEMP\$exe").Hash -ne '4f43efc0ef34f2cbe44b5746900698e5bf858dc04e787243dd0f776538d7e2d7') { throw "installer hash" }
+          $proc=Start-Process "$env:RUNNER_TEMP\$exe" -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "setup $($proc.ExitCode)" }
+          $env:YG_INSTALLED_CORE="$env:ProgramFiles\YG VPN\assets\mihomo.exe"
+          $env:YG_CI_PROBE="$env:RUNNER_TEMP\netprobe.exe"
+          go build -o $env:YG_CI_PROBE ../.github/verify/probe_windows.go
+          if ($LASTEXITCODE -ne 0) {throw "probe build"}
+          go test -v -count=8 -timeout 8m -run '^TestInstalledCoreTransportSwitch$' ./platform
