@@ -157,7 +157,7 @@ func StartTUN(ctx context.Context, socksPort int, excludeIPs []string, dnsPort i
 	if st.State != svc.Running && st.State != svc.StartPending {
 		return nil, errors.New("请先通过意构加速的 TUN 授权按钮启动服务")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, tunStartTimeout+6*time.Second)
 	defer cancel()
 	var h windows.Handle
 	for {

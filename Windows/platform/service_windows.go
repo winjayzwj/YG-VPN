@@ -21,6 +21,8 @@ import (
 
 type tunService struct{}
 
+const tunStartTimeout = 30 * time.Second
+
 func RunTUNService() error { return svc.Run(serviceName, tunService{}) }
 
 func (tunService) Execute(args []string, requests <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
@@ -188,16 +190,20 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 	// Registered before child.close() so LIFO teardown stops TUN first, then flushes stale Fake-IP DNS entries.
 	defer func() { _ = FlushDNSCache() }()
 	defer child.close()
-	timeout := time.Now().Add(12 * time.Second)
-	for !tunActive() {
+	timeout := time.Now().Add(tunStartTimeout)
+	for {
 		if e = child.alive(); e != nil {
 			return e
+		}
+		readyErr := tunReady(dir)
+		if readyErr == nil {
+			break
 		}
 		if _, e = readPipe(h); e != nil {
 			return e
 		}
 		if time.Now().After(timeout) {
-			return errors.New("TUN adapter did not become ready")
+			return readyErr
 		}
 		select {
 		case <-ctx.Done():
@@ -241,6 +247,29 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 		}
 	}
 }
+
+func tunReady(dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, coreReadyFile)); err != nil {
+		if os.IsNotExist(err) {
+			return errors.New("TUN 核心尚未完成启动")
+		}
+		return err
+	}
+	nic, err := net.InterfaceByName(tunDevice)
+	if err == nil && nic.Flags&net.FlagUp != 0 {
+		addrs, err := nic.Addrs()
+		if err != nil {
+			return err
+		}
+		for _, addr := range addrs {
+			if ip, ok := addr.(*net.IPNet); ok && ip.IP.To4() != nil {
+				return nil
+			}
+		}
+	}
+	return errors.New("TUN 核心已启动，但虚拟网卡尚无可用的 IPv4 地址")
+}
+
 func tunActive() bool {
 	i, e := net.InterfaceByName(tunDevice)
 	if e != nil || i.Flags&net.FlagUp == 0 {

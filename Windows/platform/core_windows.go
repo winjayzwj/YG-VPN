@@ -17,6 +17,8 @@ type tunCore struct {
 	pid          uint32
 }
 
+const coreReadyFile = "core.ready"
+
 func (c *tunCore) alive() error {
 	r, e := windows.WaitForSingleObject(c.process, 0)
 	if e != nil {
@@ -114,7 +116,7 @@ func launchTUNCore(exe, dir, cfg string) (*tunCore, error) {
 		"APPDATA=" + dir, "LOCALAPPDATA=" + dir, "PATH=" + system, "SystemRoot=" + windir,
 		"TEMP=" + dir, "TMP=" + dir, "USERPROFILE=" + dir, "WINDIR=" + windir, "", "",
 	}, "\x00")))
-	cmd := windows.ComposeCommandLine([]string{exe, "-d", dir, "-f", cfg})
+	cmd := windows.ComposeCommandLine([]string{exe, "-d", dir, "-f", cfg, "-post-up", "type nul > " + coreReadyFile})
 	var pi windows.ProcessInformation
 	e = windows.CreateProcess(wide(exe), wide(cmd), nil, nil, true, windows.CREATE_NEW_CONSOLE|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], wide(dir), &si.StartupInfo, &pi)
 	runtime.KeepAlive(job)
