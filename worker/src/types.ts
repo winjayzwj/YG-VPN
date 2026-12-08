@@ -459,11 +459,11 @@ export interface AuditLogView {
   createdAt: string;
 }
 
-export type AppReleasePlatform = "macos";
+export type AppReleasePlatform = "macos" | "windows";
 
 export interface AppReleaseRow {
   id: string;
-  platform: AppReleasePlatform | string;
+  platform: AppReleasePlatform;
   version: string;
   build: number | string;
   download_url: string;

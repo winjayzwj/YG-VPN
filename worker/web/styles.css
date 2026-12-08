@@ -735,11 +735,25 @@ html[data-booting="1"] #screen-login {
   color: var(--lg-foreground);
 }
 
-.lg-segmented button[aria-pressed="true"] {
+.lg-segmented button[aria-pressed="true"],
+.lg-segmented button[aria-selected="true"] {
   background: var(--lg-segment-thumb);
   color: var(--lg-foreground);
   font-weight: 600;
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.10), 0 0 0 0.5px rgb(0 0 0 / 0.04);
+}
+
+#release-platform-tabs {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+
+#release-platform-tabs button:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  #release-platform-tabs [aria-selected="true"] { border: 1px solid ButtonText; }
 }
 
 /* Glisse Liquid Glass Switch */

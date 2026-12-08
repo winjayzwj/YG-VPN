@@ -2498,6 +2498,9 @@ export class InMemoryControlPlaneDb implements DbPool {
     }
 
     // ---- APP_RELEASES TABLE ----
+    if (s === "LOCK TABLE app_releases IN SHARE ROW EXCLUSIVE MODE") {
+      return { rows: [], rowCount: 0 };
+    }
     if (
       s.includes("FROM app_releases WHERE platform = $1 AND is_active = TRUE")
     ) {
@@ -2583,7 +2586,7 @@ export class InMemoryControlPlaneDb implements DbPool {
         publishedBy,
       ] = params as [
         string,
-        string,
+        AppReleaseRow["platform"],
         string,
         number,
         string,

@@ -171,7 +171,7 @@ describe("JWT & Refresh Token interoperability", () => {
       .digest("base64url");
     expect(parts[3]).toBe(expectedSig);
 
-    expect(tm.validateRefreshToken(token)).toEqual({ kind: "ok", value: hash });
+    expect(tm.validateRefreshToken(token)).toEqual({ kind: "ok", value: { hash, platform: "macos" } });
 
     nowMs += 3600 * 1000;
     expect(tm.validateRefreshToken(token)).toEqual({ kind: "expired" });

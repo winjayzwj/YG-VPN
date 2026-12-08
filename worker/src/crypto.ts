@@ -6,6 +6,8 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 
+import type { AppReleasePlatform } from "./types.js";
+
 export const SCRYPT_N = 32768;
 export const SCRYPT_R = 8;
 export const SCRYPT_P = 1;
@@ -19,8 +21,8 @@ export const PBKDF2_SALT_SIZE = 16;
 export const MAX_FAILED_LOGIN_ATTEMPTS = 5;
 export const ACCOUNT_LOCKOUT_MS = 15 * 60 * 1000;
 
-export const MACOS_ACCESS_TOKEN_TTL_SEC = 15 * 60;
-export const MACOS_REFRESH_TOKEN_TTL_SEC = 30 * 24 * 60 * 60;
+export const CLIENT_ACCESS_TOKEN_TTL_SEC = 15 * 60;
+export const CLIENT_REFRESH_TOKEN_TTL_SEC = 30 * 24 * 60 * 60;
 export const ADMIN_SESSION_TTL_SEC = 7 * 24 * 60 * 60;
 export const ADMIN_SESSION_PREFIX = "ygas_";
 
@@ -34,7 +36,7 @@ export interface TokenClaims {
   usr: string;
   adm: boolean;
   did?: string;
-  typ: "macos" | "web-admin";
+  typ: AppReleasePlatform | "web-admin";
   iat: number;
   exp: number;
   jti: string;
@@ -484,7 +486,7 @@ export class TokenManager {
     }
 
     const rawTyp = rawClaims["typ"];
-    if (rawTyp !== "web-admin" && rawTyp !== "macos") {
+    if (rawTyp !== "web-admin" && rawTyp !== "macos" && rawTyp !== "windows") {
       return { kind: "invalid" };
     }
 
@@ -504,19 +506,20 @@ export class TokenManager {
     return { kind: "ok", value: claims };
   }
 
-  generateRefreshToken(ttlSeconds: number): { token: string; hash: string } {
+  generateRefreshToken(ttlSeconds: number, platform: AppReleasePlatform = "macos"): { token: string; hash: string } {
     const rnd = new Uint8Array(32);
     crypto.getRandomValues(rnd);
     const exp = Math.floor(this.nowFn().getTime() / 1000) + ttlSeconds;
-    const body = `ygr1.${exp}.${encodeBase64Url(rnd)}`;
+    const prefix = platform === "windows" ? "ygr1-windows" : "ygr1";
+    const body = `${prefix}.${exp}.${encodeBase64Url(rnd)}`;
     const sig = this.signBytes(`refresh:${body}`);
     const token = `${body}.${encodeBase64Url(sig)}`;
     return { token, hash: hashRefreshToken(token) };
   }
 
-  validateRefreshToken(token: string): TokenVerifyResult<string> {
+  validateRefreshToken(token: string): TokenVerifyResult<{ hash: string; platform: AppReleasePlatform }> {
     const parts = token.split(".");
-    if (parts.length !== 4 || parts[0] !== "ygr1") {
+    if (parts.length !== 4 || (parts[0] !== "ygr1" && parts[0] !== "ygr1-windows")) {
       return { kind: "invalid" };
     }
     const expStr = parts[1] ?? "";
@@ -544,6 +547,6 @@ export class TokenManager {
     if (nowSec >= exp) {
       return { kind: "expired" };
     }
-    return { kind: "ok", value: hashRefreshToken(token) };
+    return { kind: "ok", value: { hash: hashRefreshToken(token), platform: parts[0] === "ygr1-windows" ? "windows" : "macos" } };
   }
 }

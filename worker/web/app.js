@@ -651,6 +651,7 @@
     stats: null,
     auditLogs: [],
     releases: [],
+    releasePlatform: "macos",
     adminSessions: [],
     cacheStats: null,
     activeTab: TAB_TITLES[readSavedTab()] ? readSavedTab() : "accounts",
@@ -885,7 +886,7 @@
       state.accounts = demoStore.accounts;
       state.stats = computeDemoStats();
       state.auditLogs = demoStore.auditLogs;
-      state.releases = demoStore.releases || (demoStore.releases = [
+      demoStore.releases ??= [
         {
           id: "rel_demo_103",
           platform: "macos",
@@ -900,7 +901,8 @@
           publishedAt: new Date(Date.now() - 3600_000).toISOString(),
           updatedAt: new Date(Date.now() - 3600_000).toISOString()
         }
-      ]);
+      ];
+      state.releases = demoReleases();
       state.lastSyncedAt = new Date();
       renderAll();
       if (!silent) notify("已刷新本地演示数据");
@@ -4291,9 +4293,45 @@
   // ================================================================
   // TAB 5: Client App Releases Push & Management
   // ================================================================
+  const releasePlatformNames = { macos: "macOS", windows: "Windows" };
+  const platformTabs = [...document.querySelectorAll("#release-platform-tabs [role=tab]")];
+  const releasePanel = document.getElementById("release-panel");
+  let releaseListRequest = 0;
+
+  function demoReleases(platform = state.releasePlatform) {
+    return (demoStore.releases || []).filter(r => r.platform === platform);
+  }
+
+  for (const [index, tab] of platformTabs.entries()) {
+    tab.addEventListener("click", () => {
+      if (tab.dataset.platform === state.releasePlatform) return;
+      state.releasePlatform = tab.dataset.platform;
+      for (const item of platformTabs) {
+        item.setAttribute("aria-selected", String(item === tab));
+        item.tabIndex = item === tab ? 0 : -1;
+      }
+      releasePanel.setAttribute("aria-labelledby", tab.id);
+      state.releases = [];
+      renderReleases();
+      loadReleases();
+    });
+    tab.addEventListener("keydown", event => {
+      const targets = {
+        ArrowLeft: (index + platformTabs.length - 1) % platformTabs.length,
+        ArrowRight: (index + 1) % platformTabs.length,
+        Home: 0, End: platformTabs.length - 1
+      };
+      if (!Object.hasOwn(targets, event.key)) return;
+      event.preventDefault();
+      platformTabs[targets[event.key]].focus();
+    });
+  }
+
   async function loadReleases(silent = true) {
+    const request = ++releaseListRequest;
+    const platform = state.releasePlatform;
     if (state.mode === "demo") {
-      state.releases = demoStore.releases || [];
+      state.releases = demoReleases();
       renderReleases();
       if (!silent) notify("已刷新版本推送列表");
       return;
@@ -4301,21 +4339,29 @@
 
     const refreshBtn = document.getElementById("btn-refresh-releases");
     const listEl = document.getElementById("releases-list");
-    if (!state.releases.length && listEl) {
+    releasePanel.setAttribute("aria-busy", "true");
+    if (!state.releases.length) {
       listEl.innerHTML = skeletonHTML(2);
+      document.getElementById("releases-summary-text").textContent = "";
+      document.getElementById("releases-active-meta").textContent = "";
     }
     if (!silent) setButtonLoading(refreshBtn, true, "刷新中…");
     try {
-      const data = await apiRequest("/api/v1/admin/releases");
-      state.releases = Array.isArray(data.releases) ? data.releases : [];
+      const data = await apiRequest(`/api/v1/admin/releases?platform=${platform}`);
+      if (request !== releaseListRequest) return;
+      if (data.platform !== platform) throw new Error("服务端返回的平台与所选平台不符");
+      state.releases = data.releases.filter(rel => rel.platform === platform);
       renderReleases();
       if (!silent) notify("已刷新版本推送列表");
     } catch (err) {
-      if (err.status !== 401) {
-        notify(err.message || "加载版本推送列表失败");
-      }
+      if (request !== releaseListRequest) return;
+      if (!state.releases.length) listEl.textContent = "版本列表加载失败，请刷新重试";
+      if (err.status !== 401) notify(err.message || "加载版本推送列表失败");
     } finally {
-      if (!silent) setButtonLoading(refreshBtn, false);
+      if (request === releaseListRequest) {
+        releasePanel.removeAttribute("aria-busy");
+        setButtonLoading(refreshBtn, false);
+      }
     }
   }
 
@@ -4335,7 +4381,7 @@
     if (!releases.length) {
       container.innerHTML = `
         <div class="empty-state empty-state-cta">
-          <div>暂未推送客户端更新</div>
+          <div>暂无 ${releasePlatformNames[state.releasePlatform]} 版本</div>
           <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-release">${PLUS_ICON_SVG}<span>推送新版本</span></button>
         </div>
       `;
@@ -4403,7 +4449,7 @@
 
     summaryEl.textContent = `共 ${releases.length} 条发布记录`;
     activeMetaEl.textContent = activeRelease
-      ? `当前推送：macOS v${activeRelease.version} (Build ${activeRelease.build})`
+      ? `当前推送：${releasePlatformNames[state.releasePlatform]} v${activeRelease.version} (Build ${activeRelease.build})`
       : "当前无生效推送";
 
     container.querySelectorAll("[data-toggle-release]").forEach((btn) => {
@@ -4429,7 +4475,7 @@
         if (!rel) return;
         openConfirmDialog({
           title: `删除发布记录 v${rel.version}`,
-          message: `确定要删除 macOS v${rel.version}（Build ${rel.build}）的发布记录吗？`,
+          message: `确定要删除 ${releasePlatformNames[rel.platform]} v${rel.version}（Build ${rel.build}）的发布记录吗？`,
           note: rel.isActive ? "该版本当前正在推送，删除后客户端将不再收到此版本更新提示。" : "仅移除历史记录，不影响已安装的客户端。",
           confirmText: "删除",
           onConfirm: () => deleteRelease(rel)
@@ -4499,6 +4545,7 @@
 
   async function fetchGithubLatestIntoReleaseDialog() {
     const seq = ++releaseGithubFetchSeq;
+    const platform = releaseDialog.dataset.platform;
     releaseGithubDraft = null;
     releaseFormError.textContent = "";
     setReleaseGithubBannerState("loading", "正在自动拉取 GitHub 最新版本与配置…", "拉取完成后将自动填充版本号、安装包链接、SHA-256 与更新说明");
@@ -4508,9 +4555,11 @@
     try {
       let gh;
       if (state.mode === "demo") {
+        if (platform === "windows") throw new Error("演示数据中没有 Windows 安装包");
         await new Promise((r) => setTimeout(r, 220));
         const nextBuild = Math.max(1, ...state.releases.map((r) => Number(r.build) || 0)) + 1;
         gh = {
+          platform,
           repo: "winjayzwj/YG-VPN",
           tagName: "v1.0.3",
           version: "1.0.3",
@@ -4528,14 +4577,14 @@
           }
         };
       } else {
-        const data = await apiRequest("/api/v1/admin/releases/github-latest");
+        const data = await apiRequest(`/api/v1/admin/releases/github-latest?platform=${platform}`);
         gh = data.github;
       }
 
       if (seq !== releaseGithubFetchSeq || !releaseDialog.open || document.getElementById("rel-id").value.trim()) {
         return;
       }
-      if (!gh || !gh.version) {
+      if (!gh || !gh.version || gh.platform !== platform) {
         throw new Error("未获取到有效的 GitHub Release 配置");
       }
       applyGithubCandidateToForm(gh);
@@ -4550,7 +4599,7 @@
         err?.message || "请检查网络或确认 Worker 已配置 GITHUB_TOKEN"
       );
     } finally {
-      if (releaseGithubRefetchBtn) {
+      if (seq === releaseGithubFetchSeq && releaseGithubRefetchBtn) {
         setButtonLoading(releaseGithubRefetchBtn, false);
       }
     }
@@ -4561,7 +4610,12 @@
     releaseGithubFetchSeq++;
     releaseGithubDraft = null;
     const isEdit = Boolean(rel);
-    document.getElementById("release-dialog-title").textContent = isEdit ? `编辑版本 v${rel.version}` : "推送客户端新版本";
+    const platform = rel?.platform || state.releasePlatform;
+    releaseDialog.dataset.platform = platform;
+    const label = releasePlatformNames[platform];
+    setButtonLoading(document.getElementById("release-submit-btn"), false);
+    setButtonLoading(releaseGithubRefetchBtn, false);
+    document.getElementById("release-dialog-title").textContent = isEdit ? `编辑 ${label} v${rel.version}` : `推送 ${label} 新版本`;
     document.getElementById("release-submit-btn").textContent = isEdit ? "保存修改" : "一键发布";
     document.getElementById("rel-id").value = isEdit ? rel.id : "";
     document.getElementById("rel-version").value = isEdit ? rel.version : "";
@@ -4588,11 +4642,13 @@
   async function quickPublishGithubLatest() {
     const btn = document.getElementById("btn-github-quick-publish");
     if (!btn || btn.disabled) return;
+    const platform = state.releasePlatform;
     setButtonLoading(btn, true, "正在同步 GitHub…");
     try {
       if (state.mode === "demo") {
+        if (platform === "windows") throw new Error("演示数据中没有 Windows 安装包");
         await new Promise((r) => setTimeout(r, 350));
-        const list = demoStore.releases || (demoStore.releases = []);
+        const list = demoReleases(platform);
         list.forEach((r) => { r.isActive = false; });
         const nextBuild = Math.max(1, ...list.map((r) => Number(r.build) || 0)) + 1;
         const created = {
@@ -4609,16 +4665,15 @@
           publishedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         };
-        list.unshift(created);
-        state.releases = [...list];
-        renderReleases();
-        notify(`已从 GitHub 一键发布 v${created.version}（Build ${created.build}）`);
+        demoStore.releases.unshift(created);
+        await loadReleases();
+        notify(`已从 GitHub 发布 ${releasePlatformNames[platform]} v${created.version}（Build ${created.build}）`);
         return;
       }
 
       const data = await apiRequest("/api/v1/admin/releases/github-publish", {
         method: "POST",
-        body: { platform: "macos", isActive: true, forceUpdate: false }
+        body: { platform, isActive: true, forceUpdate: false }
       });
       await loadReleases(true);
       renderReleases();
@@ -4627,7 +4682,7 @@
       const mirrorTip = gh?.r2Mirrored
         ? (gh.reusedR2Cache ? " · R2 命中缓存" : " · 安装包已同步至 R2")
         : "";
-      notify(`已从 GitHub 一键发布 v${rel?.version || ""}（Build ${rel?.build || 1}）${mirrorTip}`);
+      notify(`已从 GitHub 发布 ${releasePlatformNames[platform]} v${rel?.version || ""}（Build ${rel?.build || 1}）${mirrorTip}`);
     } catch (err) {
       if (err?.status !== 401) {
         notify(err?.message || "从 GitHub 一键发布失败");
@@ -4646,6 +4701,7 @@
     e.preventDefault();
     releaseFormError.textContent = "";
     const id = document.getElementById("rel-id").value.trim();
+    const platform = releaseDialog.dataset.platform;
     const version = document.getElementById("rel-version").value.trim().replace(/^[vV]/, "");
     const build = Math.max(1, Number.parseInt(document.getElementById("rel-build").value, 10) || 1);
     const downloadUrl = document.getElementById("rel-download-url").value.trim();
@@ -4659,7 +4715,7 @@
       return;
     }
     if (!/^https:\/\/\S+$/i.test(downloadUrl)) {
-      releaseFormError.textContent = "请填写有效的 https:// DMG 下载地址";
+      releaseFormError.textContent = "请填写有效的 HTTPS 安装包下载地址";
       return;
     }
     if (sha256 && !/^[0-9a-f]{64}$/.test(sha256)) {
@@ -4672,6 +4728,9 @@
       Boolean(releaseGithubDraft) &&
       downloadUrl === releaseGithubDraft.downloadUrl;
 
+    const formRequest = ++releaseGithubFetchSeq;
+    setButtonLoading(releaseGithubRefetchBtn, false);
+    releaseGithubRefetchBtn.disabled = true;
     const submitBtn = document.getElementById("release-submit-btn");
     const loadingText = id
       ? "保存中…"
@@ -4680,16 +4739,16 @@
         : "发布中…";
     setButtonLoading(submitBtn, true, loadingText);
     try {
-      const payload = { platform: "macos", version, build, downloadUrl, sha256, releaseNotes, forceUpdate, isActive };
+      const payload = { platform, version, build, downloadUrl, sha256, releaseNotes, forceUpdate, isActive };
       let mirrorTip = "";
       if (state.mode === "demo") {
-        const list = demoStore.releases || (demoStore.releases = []);
+        const list = demoReleases(platform);
         if (isActive) list.forEach((r) => { r.isActive = false; });
         if (id) {
           const item = list.find((r) => r.id === id);
           if (item) Object.assign(item, payload, { updatedAt: new Date().toISOString() });
         } else {
-          list.unshift({
+          demoStore.releases.unshift({
             id: `rel_demo_${Date.now().toString(36)}`,
             ...payload,
             publishedBy: state.currentUser?.username || "winjay",
@@ -4697,7 +4756,7 @@
             updatedAt: new Date().toISOString()
           });
         }
-        state.releases = [...list];
+        await loadReleases();
       } else if (id) {
         await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(id)}`, { method: "PATCH", body: payload });
         await loadReleases(true);
@@ -4705,7 +4764,7 @@
         const res = await apiRequest("/api/v1/admin/releases/github-publish", {
           method: "POST",
           body: {
-            platform: "macos",
+            platform,
             tagName: releaseGithubDraft.tagName,
             version,
             build,
@@ -4724,12 +4783,15 @@
         await loadReleases(true);
       }
       renderReleases();
-      releaseDialog.close();
-      notify(isActive ? `已向客户端推送 v${version}${mirrorTip}` : `已保存版本 v${version}${mirrorTip}`);
+      if (formRequest === releaseGithubFetchSeq) releaseDialog.close();
+      notify(`${isActive ? "已推送" : "已保存"} ${releasePlatformNames[platform]} v${version}${mirrorTip}`);
     } catch (err) {
-      releaseFormError.textContent = err.message || "提交版本信息失败";
+      if (formRequest === releaseGithubFetchSeq) releaseFormError.textContent = err.message || "提交版本信息失败";
     } finally {
-      setButtonLoading(submitBtn, false);
+      if (formRequest === releaseGithubFetchSeq) {
+        setButtonLoading(submitBtn, false);
+        releaseGithubRefetchBtn.disabled = false;
+      }
     }
   });
 
@@ -4741,13 +4803,13 @@
     renderReleases();
     try {
       if (state.mode === "demo") {
-        if (nextActive) state.releases.forEach((r) => { r.isActive = false; });
+        if (nextActive) demoReleases(rel.platform).forEach((r) => { r.isActive = false; });
         rel.isActive = nextActive;
         rel.updatedAt = new Date().toISOString();
       } else {
         await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, {
           method: "PATCH",
-          body: { isActive: nextActive }
+          body: { platform: rel.platform, isActive: nextActive }
         });
         await loadReleases(true);
       }
@@ -4764,7 +4826,7 @@
     try {
       if (state.mode === "demo") {
         demoStore.releases = (demoStore.releases || []).filter((r) => r.id !== rel.id);
-        state.releases = [...demoStore.releases];
+        state.releases = demoReleases();
       } else {
         await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, { method: "DELETE" });
         await loadReleases(true);

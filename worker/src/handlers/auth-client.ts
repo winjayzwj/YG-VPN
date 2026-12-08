@@ -3,8 +3,8 @@ import {
   ACCOUNT_LOCKOUT_MS,
   ADMIN_SESSION_PREFIX,
   ADMIN_SESSION_TTL_SEC,
-  MACOS_ACCESS_TOKEN_TTL_SEC,
-  MACOS_REFRESH_TOKEN_TTL_SEC,
+  CLIENT_ACCESS_TOKEN_TTL_SEC,
+  CLIENT_REFRESH_TOKEN_TTL_SEC,
   MAX_FAILED_LOGIN_ATTEMPTS,
   TokenManager,
   dummyVerifyPassword,
@@ -67,6 +67,7 @@ import type { TcpProbeFn } from "../node-probe.js";
 import type {
   AdminCurrentUserView,
   AdminRow,
+  AppReleasePlatform,
   AdminSessionRow,
   ClientNodeView,
   ClientSubscriptionView,
@@ -81,6 +82,7 @@ import {
   formatRFC3339,
   isValidUUID,
   isValidUsername,
+  parseReleasePlatform,
   toDate,
   validateNodeId,
 } from "../validation.js";
@@ -357,7 +359,7 @@ export async function authenticateAdmin(
   }
 
   const { claims } = check;
-  if (claims.typ === "macos" || claims.typ !== "web-admin" || !claims.adm) {
+  if (claims.typ !== "web-admin" || !claims.adm) {
     return {
       ok: false,
       response: jsonError(c, 403, "forbidden", "需要管理员权限"),
@@ -419,7 +421,7 @@ export async function authenticateClient(
   }
 
   const { claims } = check;
-  if (claims.typ !== "macos") {
+  if (claims.typ !== "macos" && claims.typ !== "windows") {
     return {
       ok: false,
       response: jsonError(c, 403, "forbidden", "管理员令牌不能访问 VPN 客户端接口"),
@@ -735,6 +737,7 @@ async function handleClientLogin(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices,
   tokens: TokenManager,
+  clientType: AppReleasePlatform,
   req: Record<string, unknown>,
   identifier: string,
   password: string
@@ -811,7 +814,7 @@ async function handleClientLogin(
         action: "auth.account_locked",
         targetType: "user",
         targetId: user.id,
-        detail: { clientType: "macos", attempts },
+        detail: { clientType, attempts },
       });
       return jsonErrorWithRemaining(
         c,
@@ -841,8 +844,8 @@ async function handleClientLogin(
   }
 
   const rawDeviceName = (getStringField(req, "deviceName") ?? "").trim();
-  const deviceName = rawDeviceName || "macOS Device";
-  const osVersion = (getStringField(req, "osVersion") ?? "").trim();
+  const deviceName = rawDeviceName || (clientType === "windows" ? "Windows Device" : "macOS Device");
+  const osVersion = (getStringField(req, "osVersion") ?? "").trim() || (clientType === "windows" ? "Windows" : "");
   const wgPublicKey = (getStringField(req, "wgPublicKey") ?? "").trim();
 
   type ClientLoginTxOutcome =
@@ -899,7 +902,7 @@ async function handleClientLogin(
       );
 
       const { token: refreshToken, hash: refreshHash } =
-        tokens.generateRefreshToken(MACOS_REFRESH_TOKEN_TTL_SEC);
+        tokens.generateRefreshToken(CLIENT_REFRESH_TOKEN_TTL_SEC, clientType);
 
       const existingRes = await tx.query<DeviceRow>(
         `SELECT ${DEVICE_SELECT_COLS}
@@ -956,9 +959,9 @@ async function handleClientLogin(
           usr: lockedUser.username,
           adm: false,
           did: dev.id,
-          typ: "macos",
+          typ: clientType,
         },
-        MACOS_ACCESS_TOKEN_TTL_SEC
+        CLIENT_ACCESS_TOKEN_TTL_SEC
       );
 
       await writeAuditLog(tx, {
@@ -969,7 +972,7 @@ async function handleClientLogin(
         targetType: "device",
         targetId: dev.id,
         detail: {
-          clientType: "macos",
+          clientType,
           deviceName: dev.device_name,
           osVersion: dev.os_version,
           tunnelIP: dev.tunnel_ip,
@@ -1034,7 +1037,7 @@ export async function handleLogin(
 
   const rawClientType = (getStringField(req, "clientType") ?? "").trim();
   const clientType = rawClientType === "" ? "macos" : rawClientType;
-  if (clientType !== "macos" && clientType !== "web-admin") {
+  if (clientType !== "macos" && clientType !== "windows" && clientType !== "web-admin") {
     return jsonError(c, 400, "bad_request", "不支持的客户端类型");
   }
 
@@ -1049,7 +1052,7 @@ export async function handleLogin(
     return jsonError(c, 500, "internal_error", "认证服务密钥未正确配置");
   }
 
-  return handleClientLogin(c, services, tokens, req, identifier, password);
+  return handleClientLogin(c, services, tokens, clientType, req, identifier, password);
 }
 
 export async function handleRefresh(
@@ -1104,7 +1107,7 @@ export async function handleRefresh(
          FROM devices
          WHERE refresh_token_hash = $1 AND revoked_at IS NULL AND refresh_token_hash <> ''
          FOR UPDATE`,
-        [validated.value]
+        [validated.value.hash]
       );
       const dev = devRes.rows[0];
       if (!dev) {
@@ -1144,7 +1147,7 @@ export async function handleRefresh(
       }
 
       const { token: newRefresh, hash: newHash } =
-        tokens.generateRefreshToken(MACOS_REFRESH_TOKEN_TTL_SEC);
+        tokens.generateRefreshToken(CLIENT_REFRESH_TOKEN_TTL_SEC, validated.value.platform);
 
       const updRes = await tx.query<{ last_seen_at: Date | string }>(
         `UPDATE devices
@@ -1165,9 +1168,9 @@ export async function handleRefresh(
           usr: user.username,
           adm: false,
           did: dev.id,
-          typ: "macos",
+          typ: validated.value.platform,
         },
-        MACOS_ACCESS_TOKEN_TTL_SEC
+        CLIENT_ACCESS_TOKEN_TTL_SEC
       );
 
       return {
@@ -1346,6 +1349,10 @@ export async function handleClientSync(
   const db = services.getDb();
   const { claims, user } = auth;
   let device = auth.device;
+  const platform = parseReleasePlatform(c.req.query("platform") ?? claims.typ);
+  if (!platform || platform !== claims.typ) {
+    return jsonError(c, 400, "bad_request", "同步平台与当前登录客户端不匹配");
+  }
 
   try {
     const seenRes = await db.query<{ last_seen_at: Date | string }>(
@@ -1441,7 +1448,7 @@ export async function handleClientSync(
         periodMonth,
         baseNodes.map((n) => n.id)
       ),
-      getActiveAppRelease(db, "macos"),
+      getActiveAppRelease(db, platform),
     ]);
 
     const nodes: ClientNodeView[] = baseNodes.map((n) => {

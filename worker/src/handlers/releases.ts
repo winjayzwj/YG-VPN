@@ -20,6 +20,7 @@ import {
   readJsonObject,
   readResponseTextLimited,
 } from "../http.js";
+import { parseReleasePlatform } from "../validation.js";
 import { validatePublicHttpUrl } from "../net-guard.js";
 import type {
   AppReleasePlatform,
@@ -32,7 +33,10 @@ import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const RELEASE_ID_RE = /^[a-z0-9][a-z0-9_-]{3,63}$/;
-const RELEASE_ASSET_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:dmg|zip)$/;
+const RELEASE_ASSET_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(?:dmg|zip|exe|msi)$/;
+const PLATFORM_LABEL = { macos: "macOS", windows: "Windows" };
+const WINDOWS_FILENAME = /(?:^|[._ -])(?:windows|win(?:32|64)?)(?:[._ -]|$)/i;
+const MACOS_FILENAME = /(?:^|[._ -])(?:mac(?:os|osx)?|osx|darwin)(?:[._ -]|$)|\.app\.zip$/i;
 const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const GITHUB_TAG_RE = /^[A-Za-z0-9._+-]{1,80}$/;
 const DEFAULT_GITHUB_REPO = "winjayzwj/YG-VPN";
@@ -67,6 +71,7 @@ interface GithubReleaseRaw {
 }
 
 export interface GithubLatestReleaseCandidate {
+  platform: AppReleasePlatform;
   repo: string;
   tagName: string;
   releaseName: string;
@@ -99,14 +104,6 @@ interface FixedLengthStreamCtor {
   new (expectedLength: number): TransformStream<Uint8Array, Uint8Array>;
 }
 
-function normalizePlatform(raw: string | undefined): AppReleasePlatform | null {
-  const trimmed = (raw ?? "").trim().toLowerCase();
-  if (!trimmed || trimmed === "macos") {
-    return "macos";
-  }
-  return null;
-}
-
 export function normalizeReleaseVersion(raw: string): string | null {
   const cleaned = raw.trim().replace(/^[vV]/, "");
   if (!cleaned || cleaned.length > 32 || !SEMVER_RE.test(cleaned)) {
@@ -115,7 +112,7 @@ export function normalizeReleaseVersion(raw: string): string | null {
   return cleaned;
 }
 
-export function validateReleaseDownloadUrl(raw: string): string | null {
+export function validateReleaseDownloadUrl(raw: string, platform: AppReleasePlatform = "macos"): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 1024) {
     return null;
@@ -125,7 +122,11 @@ export function validateReleaseDownloadUrl(raw: string): string | null {
     if (parsed.protocol !== "https:") {
       return null;
     }
-    if (!parsed.hostname) {
+    const filename = decodeURIComponent(parsed.pathname.split("/").pop() ?? "");
+    const wrongPlatform = platform === "windows"
+      ? /\.(?:dmg|pkg)$/i.test(filename) || MACOS_FILENAME.test(filename)
+      : /\.(?:exe|msi|msix|msixbundle)$/i.test(filename) || WINDOWS_FILENAME.test(filename);
+    if (!parsed.hostname || wrongPlatform) {
       return null;
     }
     return parsed.toString();
@@ -155,15 +156,15 @@ export function normalizeGithubRepo(raw: string | undefined): string | null {
 
 export function buildMirroredAssetFilename(
   originalName: string,
-  version: string
+  version: string,
+  platform: AppReleasePlatform = "macos"
 ): string {
   const cleanName = originalName
     .trim()
     .replace(/[^A-Za-z0-9._-]/g, "-")
     .replace(/-+/g, "-");
-  const lower = cleanName.toLowerCase();
-  const ext = lower.endsWith(".dmg") ? "dmg" : "zip";
-  const stem = cleanName.replace(/\.(?:dmg|zip)$/i, "") || "YG-VPN-macOS-arm64";
+  const ext = cleanName.split(".").pop()?.toLowerCase() ?? "";
+  const stem = cleanName.slice(0, -(ext.length + 1));
 
   let candidate: string;
   if (stem.includes(version)) {
@@ -175,8 +176,12 @@ export function buildMirroredAssetFilename(
   }
 
   candidate = candidate.replace(/-+/g, "-");
-  if (!RELEASE_ASSET_FILENAME_RE.test(candidate)) {
-    candidate = `YG-VPN-v${version}-macOS-arm64.${ext}`;
+  if (platform === "windows" && !WINDOWS_FILENAME.test(candidate)) {
+    candidate = `Windows-${candidate}`;
+  }
+  if (candidate.includes("..") || !RELEASE_ASSET_FILENAME_RE.test(candidate)) {
+    const suffix = platform === "macos" ? "macOS-arm64" : "Windows";
+    candidate = `YG-VPN-v${version}-${suffix}.${ext}`;
   }
   return candidate;
 }
@@ -264,35 +269,34 @@ export function extractCleanReleaseNotes(
     : finalText;
 }
 
-function selectMacOSReleaseAsset(
-  assets: readonly GithubReleaseAssetRaw[]
-): GithubReleaseAssetRaw | null {
-  const valid = assets.filter(
-    (a) =>
-      a &&
-      typeof a.name === "string" &&
-      typeof a.url === "string" &&
-      typeof a.browser_download_url === "string" &&
-      /\.(?:dmg|zip)$/i.test(a.name) &&
-      !a.name.toLowerCase().endsWith(".dSYM.zip".toLowerCase())
-  );
-  if (valid.length === 0) {
-    return null;
+function selectReleaseAsset(assets: readonly GithubReleaseAssetRaw[], platform: AppReleasePlatform) {
+  function score(asset: GithubReleaseAssetRaw): number {
+    const name = asset?.name?.toLowerCase();
+    if (!name || !asset.url || !asset.browser_download_url ||
+        /(?:^|[._ -])(?:dsym|pdb|symbols?|debug|uninstall(?:er)?|linux)(?:[._ -]|$)/.test(name)) return 0;
+    if (platform === "windows") {
+      if (MACOS_FILENAME.test(name)) return 0;
+      if (name.endsWith(".msi")) return 100;
+      if (name.endsWith(".exe")) return 90;
+      return name.endsWith(".zip") && WINDOWS_FILENAME.test(name) ? 40 : 0;
+    }
+    if (WINDOWS_FILENAME.test(name)) return 0;
+    if (name.endsWith(".dmg")) return 100;
+    if (name.endsWith(".app.zip")) return 60;
+    return name.endsWith(".zip") && MACOS_FILENAME.test(name) ? 40 : 0;
   }
+  return assets.map(asset => ({ asset, rank: score(asset) }))
+    .filter(entry => entry.rank > 0)
+    .sort((a, b) => {
+      const preferredArch = platform === "macos" ? /universal|arm64|apple/i : /x64|amd64|x86_64/i;
+      return b.rank - a.rank || Number(preferredArch.test(b.asset.name)) - Number(preferredArch.test(a.asset.name));
+    })[0]?.asset;
+}
 
-  const score = (asset: GithubReleaseAssetRaw): number => {
-    const lower = asset.name.toLowerCase();
-    let s = 0;
-    if (lower.endsWith(".dmg")) s += 100;
-    else if (lower.endsWith(".app.zip")) s += 60;
-    else if (lower.endsWith(".zip")) s += 40;
-    if (lower.includes("arm64") || lower.includes("apple")) s += 20;
-    if (lower.includes("macos") || lower.includes("darwin")) s += 10;
-    if (lower.includes("yg-vpn")) s += 5;
-    return s;
-  };
-
-  return [...valid].sort((a, b) => score(b) - score(a))[0] ?? null;
+function releaseContentType(filename: string): string {
+  if (/\.dmg$/i.test(filename)) return "application/x-apple-diskimage";
+  if (/\.zip$/i.test(filename)) return "application/zip";
+  return "application/octet-stream";
 }
 
 function buildGithubHeaders(
@@ -427,6 +431,7 @@ async function fetchGithubAssetFollowingRedirects(
 async function fetchGithubReleaseCandidate(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices,
+  platform: AppReleasePlatform,
   requestedTag?: string
 ): Promise<
   | { ok: true; candidate: GithubLatestReleaseCandidate }
@@ -461,99 +466,64 @@ async function fetchGithubReleaseCandidate(
     ? `${GITHUB_API_ORIGIN}/repos/${repo}/releases/tags/${encodeURIComponent(cleanTag)}`
     : `${GITHUB_API_ORIGIN}/repos/${repo}/releases/latest`;
 
-  let primaryRes: Response;
+  let status: number;
+  const get = (url: string) => fetchWithTimeout(fetchFn, url, { method: "GET", headers }, GITHUB_API_TIMEOUT_MS);
   try {
-    primaryRes = await fetchWithTimeout(
-      fetchFn,
-      primaryUrl,
-      { method: "GET", headers },
-      GITHUB_API_TIMEOUT_MS
-    );
-  } catch {
-    return {
-      ok: false,
-      status: 502,
-      code: "bad_gateway",
-      error: "连接 GitHub Releases API 超时，请稍后重试",
-    };
-  }
+    const primary = await get(primaryUrl);
+    status = primary.status;
+    if (primary.ok) release = await primary.json() as GithubReleaseRaw;
+    else await primary.body?.cancel();
 
-  if (primaryRes.ok) {
-    try {
-      release = (await primaryRes.json()) as GithubReleaseRaw;
-    } catch {
-      return {
-        ok: false,
-        status: 502,
-        code: "bad_gateway",
-        error: "解析 GitHub Release 响应失败",
-      };
-    }
-  } else {
-    const status = primaryRes.status;
-    await primaryRes.body?.cancel().catch(() => {});
-
-    // When /releases/latest returns 404 (e.g. only prereleases exist or private repo without token),
-    // try listing recent releases if no explicit tag was requested.
-    if (!cleanTag && status === 404) {
-      try {
-        const listRes = await fetchWithTimeout(
-          fetchFn,
-          `${GITHUB_API_ORIGIN}/repos/${repo}/releases?per_page=5`,
-          { method: "GET", headers },
-          GITHUB_API_TIMEOUT_MS
-        );
-        if (listRes.ok) {
-          const list = (await listRes.json()) as GithubReleaseRaw[];
-          release =
-            Array.isArray(list)
-              ? (list.find((r) => r && !r.draft) ?? null)
-              : null;
-        } else {
-          await listRes.body?.cancel().catch(() => {});
+    // Clients can ship under different tags. Keep an explicit tag pinned to its own assets.
+    if (!cleanTag && (status === 404 || (primary.ok && !selectReleaseAsset(release?.assets ?? [], platform)))) {
+      release = null;
+      let prerelease: GithubReleaseRaw | null = null;
+      for (let page = 1; ; page++) {
+        const response = await get(`${GITHUB_API_ORIGIN}/repos/${repo}/releases?per_page=100&page=${page}`);
+        if (!response.ok) {
+          status = response.status;
+          await response.body?.cancel();
+          break;
         }
-      } catch {
-        // Fall through to error message below
+        const entries = await response.json() as GithubReleaseRaw[];
+        for (const entry of entries) {
+          if (entry.draft || !selectReleaseAsset(entry.assets ?? [], platform)) continue;
+          if (!entry.prerelease) {
+            release = entry;
+            break;
+          }
+          if (platform === "macos" && primary.status === 404) prerelease ??= entry;
+        }
+        status = 200;
+        if (release || !response.headers.get("link")?.includes('rel="next"')) {
+          release ??= prerelease;
+          break;
+        }
       }
     }
-
-    if (!release) {
-      if ((status === 404 || status === 401 || status === 403) && !token) {
-        return {
-          ok: false,
-          status: 400,
-          code: "github_token_required",
-          error: `无法访问 ${repo} 的 GitHub Releases（HTTP ${status}）。私有仓库请先执行 wrangler secret put GITHUB_TOKEN 配置只读 Token（Contents: Read）。`,
-        };
-      }
-      if (status === 401 || status === 403) {
-        return {
-          ok: false,
-          status: 502,
-          code: "github_auth_failed",
-          error: `GitHub Token 鉴权失败或额度受限（HTTP ${status}），请检查 GITHUB_TOKEN 是否具有 ${repo} 的 Contents 只读权限。`,
-        };
-      }
-      if (status === 404) {
-        return {
-          ok: false,
-          status: 404,
-          code: "not_found",
-          error: cleanTag
-            ? `GitHub 仓库 ${repo} 中未找到标签 ${cleanTag} 对应的 Release`
-            : `GitHub 仓库 ${repo} 暂无已发布的 Release`,
-        };
-      }
-      return {
-        ok: false,
-        status: 502,
-        code: "bad_gateway",
-        error: `拉取 GitHub Releases 失败（HTTP ${status}）`,
-      };
-    }
+  } catch {
+    return { ok: false, status: 502, code: "bad_gateway", error: "读取 GitHub Releases 失败，请稍后重试" };
   }
 
-  if (!release || typeof release.tag_name !== "string") {
+  if (status < 200 || status >= 300) {
+    if ([401, 403, 404].includes(status) && !token) {
+      return { ok: false, status: 400, code: "github_token_required",
+        error: `无法访问 ${repo} 的 GitHub Releases（HTTP ${status}）。私有仓库需要具有 Contents: Read 权限的 GITHUB_TOKEN。` };
+    }
+    if (status === 401 || status === 403) {
+      return { ok: false, status: 502, code: "github_auth_failed", error: `GitHub Token 鉴权失败或额度受限（HTTP ${status}）` };
+    }
+    if (status === 404) {
+      return { ok: false, status: 404, code: "not_found", error: `在 ${repo} 中未找到 Release ${cleanTag}`.trim() };
+    }
+    return { ok: false, status: 502, code: "bad_gateway", error: `拉取 GitHub Releases 失败（HTTP ${status}）` };
+  }
+
+  if (!release || release.draft) {
+    return { ok: false, status: 404, code: "not_found", error: `GitHub 中没有已发布的 ${PLATFORM_LABEL[platform]} 安装包` };
+  }
+
+  if (typeof release.tag_name !== "string") {
     return {
       ok: false,
       status: 502,
@@ -563,7 +533,7 @@ async function fetchGithubReleaseCandidate(
   }
 
   const version =
-    normalizeReleaseVersion(release.tag_name) ??
+    normalizeReleaseVersion(release.tag_name.replace(/^(?:windows|macos)[-_]/i, "")) ??
     normalizeReleaseVersion(release.name ?? "");
   if (!version) {
     return {
@@ -575,13 +545,13 @@ async function fetchGithubReleaseCandidate(
   }
 
   const assets = Array.isArray(release.assets) ? release.assets : [];
-  const pkgAsset = selectMacOSReleaseAsset(assets);
+  const pkgAsset = selectReleaseAsset(assets, platform);
   if (!pkgAsset) {
     return {
       ok: false,
       status: 400,
       code: "bad_request",
-      error: `GitHub Release ${release.tag_name} 中未找到 macOS 安装包（.dmg 或 .zip）`,
+      error: `GitHub Release ${release.tag_name} 中未找到 ${PLATFORM_LABEL[platform]} 安装包`,
     };
   }
 
@@ -631,7 +601,7 @@ async function fetchGithubReleaseCandidate(
   }
 
   const db = services.getDb();
-  const existingReleases = await listAppReleases(db, "macos", 30);
+  const existingReleases = await listAppReleases(db, platform, 30);
   const existingSameVersion =
     existingReleases.find((r) => r.version === version) ?? null;
   const maxExistingBuild = existingReleases.reduce(
@@ -649,7 +619,7 @@ async function fetchGithubReleaseCandidate(
       ? Math.max(1, Number(existingSameVersion.build) || 1)
       : Math.max(1, maxExistingBuild + 1));
 
-  const r2Filename = buildMirroredAssetFilename(pkgAsset.name, version);
+  const r2Filename = buildMirroredAssetFilename(pkgAsset.name, version, platform);
   const bucket = c.env.RELEASES_BUCKET;
   let r2Mirrored = false;
   if (bucket) {
@@ -672,13 +642,12 @@ async function fetchGithubReleaseCandidate(
     ? `${origin}/api/v1/client/release/download/${r2Filename}`
     : pkgAsset.browser_download_url;
 
-  const contentType = pkgAsset.name.toLowerCase().endsWith(".dmg")
-    ? "application/x-apple-diskimage"
-    : pkgAsset.content_type || "application/zip";
+  const contentType = releaseContentType(pkgAsset.name);
 
   return {
     ok: true,
     candidate: {
+      platform,
       repo,
       tagName: release.tag_name,
       releaseName: (release.name ?? "").trim() || `YG VPN ${release.tag_name}`,
@@ -826,6 +795,7 @@ async function insertAppReleaseRecord(
 
   const inserted = await db.withTransaction(async (tx) => {
     if (params.isActive) {
+      await tx.query("LOCK TABLE app_releases IN SHARE ROW EXCLUSIVE MODE");
       await tx.query(
         `UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE`,
         [params.platform]
@@ -883,9 +853,9 @@ export async function handleClientGetRelease(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
 ): Promise<Response> {
-  const platform = normalizePlatform(c.req.query("platform"));
+  const platform = parseReleasePlatform(c.req.query("platform"));
   if (!platform) {
-    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台版本查询");
+    return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
   const db = services.getDb();
@@ -902,9 +872,9 @@ export async function handleClientListReleases(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
 ): Promise<Response> {
-  const platform = normalizePlatform(c.req.query("platform"));
+  const platform = parseReleasePlatform(c.req.query("platform"));
   if (!platform) {
-    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台版本日志查询");
+    return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
   const rawLimit = (c.req.query("limit") ?? "").trim();
@@ -953,11 +923,8 @@ export async function handleClientDownloadReleaseAsset(
       return jsonError(c, 404, "not_found", "安装包文件不存在");
     }
 
-    const defaultContentType = filename.toLowerCase().endsWith(".dmg")
-      ? "application/x-apple-diskimage"
-      : "application/zip";
     const headers = new Headers();
-    headers.set("Content-Type", obj.httpMetadata?.contentType || defaultContentType);
+    headers.set("Content-Type", obj.httpMetadata?.contentType || releaseContentType(filename));
     headers.set("Content-Length", String(obj.size));
     if (obj.httpEtag || obj.etag) {
       headers.set("ETag", obj.httpEtag || obj.etag || "");
@@ -984,9 +951,9 @@ export async function handleAdminListReleases(
     return auth.response;
   }
 
-  const platform = normalizePlatform(c.req.query("platform"));
+  const platform = parseReleasePlatform(c.req.query("platform"));
   if (!platform) {
-    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台");
+    return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
   const db = services.getDb();
@@ -1014,9 +981,9 @@ export async function handleAdminPublishRelease(
   }
   const req = parsed.data;
 
-  const platform = normalizePlatform(getStringField(req, "platform") ?? "macos");
+  const platform = parseReleasePlatform(req["platform"]);
   if (!platform) {
-    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台");
+    return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
   const version = normalizeReleaseVersion(getStringField(req, "version") ?? "");
@@ -1030,14 +997,14 @@ export async function handleAdminPublishRelease(
   }
 
   const downloadUrl = validateReleaseDownloadUrl(
-    getStringField(req, "downloadUrl") ?? ""
+    getStringField(req, "downloadUrl") ?? "", platform
   );
   if (!downloadUrl) {
     return jsonError(
       c,
       400,
       "bad_request",
-      "下载地址无效，必须为可访问的 https:// 链接"
+      "请填写所选平台安装包的 HTTPS 下载地址"
     );
   }
 
@@ -1096,8 +1063,10 @@ export async function handleAdminFetchGithubLatestRelease(
     return auth.response;
   }
 
+  const platform = parseReleasePlatform(c.req.query("platform"));
+  if (!platform) return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   const tag = c.req.query("tag");
-  const result = await fetchGithubReleaseCandidate(c, services, tag);
+  const result = await fetchGithubReleaseCandidate(c, services, platform, tag);
   if (!result.ok) {
     return jsonError(c, result.status, result.code, result.error);
   }
@@ -1137,15 +1106,16 @@ export async function handleAdminPublishGithubRelease(
   }
   const req = parsed.data;
 
-  const platform = normalizePlatform(getStringField(req, "platform") ?? "macos");
+  const platform = parseReleasePlatform(req["platform"]);
   if (!platform) {
-    return jsonError(c, 400, "bad_request", "暂仅支持 macos 平台");
+    return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
   const requestedTag = getStringField(req, "tagName");
   const candidateRes = await fetchGithubReleaseCandidate(
     c,
     services,
+    platform,
     requestedTag
   );
   if (!candidateRes.ok) {
@@ -1241,7 +1211,7 @@ export async function handleAdminPublishGithubRelease(
     r2Key = mirrorRes.r2Key;
     finalDownloadUrl = `${getRequestOrigin(c)}/api/v1/client/release/download/${mirrorRes.r2Key}`;
   } else {
-    const validated = validateReleaseDownloadUrl(candidate.browserDownloadUrl);
+    const validated = validateReleaseDownloadUrl(candidate.browserDownloadUrl, platform);
     if (!validated) {
       return jsonError(c, 502, "bad_gateway", "GitHub 安装包下载地址无效");
     }
@@ -1309,105 +1279,110 @@ export async function handleAdminUpdateRelease(
   const db = services.getDb();
 
   try {
-    const existingRes = await db.query<AppReleaseRow>(
-      `SELECT ${APP_RELEASE_SELECT_COLS} FROM app_releases WHERE id = $1`,
-      [releaseId]
-    );
-    const existing = existingRes.rows[0];
-    if (!existing) {
-      return jsonError(c, 404, "not_found", "发布记录不存在");
-    }
-
-    let nextVersion = existing.version;
-    if (req["version"] !== undefined) {
-      const normalized = normalizeReleaseVersion(
-        getStringField(req, "version") ?? ""
+    const response = await db.withTransaction(async (tx) => {
+      await tx.query("LOCK TABLE app_releases IN SHARE ROW EXCLUSIVE MODE");
+      const existingRes = await tx.query<AppReleaseRow>(
+        `SELECT ${APP_RELEASE_SELECT_COLS} FROM app_releases WHERE id = $1`,
+        [releaseId]
       );
-      if (!normalized) {
-        return jsonError(
-          c,
-          400,
-          "bad_request",
-          "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        return jsonError(c, 404, "not_found", "发布记录不存在");
+      }
+
+      if (req["platform"] !== undefined && parseReleasePlatform(req["platform"]) !== existing.platform) {
+        return jsonError(c, 400, "bad_request", "不能更改发布记录所属平台");
+      }
+
+      let nextVersion = existing.version;
+      if (req["version"] !== undefined) {
+        const normalized = normalizeReleaseVersion(
+          getStringField(req, "version") ?? ""
         );
+        if (!normalized) {
+          return jsonError(
+            c,
+            400,
+            "bad_request",
+            "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
+          );
+        }
+        nextVersion = normalized;
       }
-      nextVersion = normalized;
-    }
 
-    let nextBuild = Math.max(1, Number(existing.build) || 1);
-    if (req["build"] !== undefined) {
-      const b = getIntField(req, "build");
-      if (b === undefined || b < 1 || b > 999_999) {
-        return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
+      let nextBuild = Math.max(1, Number(existing.build) || 1);
+      if (req["build"] !== undefined) {
+        const b = getIntField(req, "build");
+        if (b === undefined || b < 1 || b > 999_999) {
+          return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
+        }
+        nextBuild = b;
       }
-      nextBuild = b;
-    }
 
-    let nextUrl = existing.download_url;
-    if (req["downloadUrl"] !== undefined) {
-      const validated = validateReleaseDownloadUrl(
-        getStringField(req, "downloadUrl") ?? ""
-      );
-      if (!validated) {
-        return jsonError(
-          c,
-          400,
-          "bad_request",
-          "下载地址无效，必须为可访问的 https:// 链接"
+      let nextUrl = existing.download_url;
+      if (req["downloadUrl"] !== undefined) {
+        const validated = validateReleaseDownloadUrl(
+          getStringField(req, "downloadUrl") ?? "", existing.platform
         );
+        if (!validated) {
+          return jsonError(
+            c,
+            400,
+            "bad_request",
+            "请填写所选平台安装包的 HTTPS 下载地址"
+          );
+        }
+        nextUrl = validated;
       }
-      nextUrl = validated;
-    }
 
-    let nextSha256 = existing.sha256;
-    if (req["sha256"] !== undefined) {
-      const normalized = normalizeReleaseSha256(
-        getStringField(req, "sha256") ?? ""
-      );
-      if (normalized === null) {
-        return jsonError(
-          c,
-          400,
-          "bad_request",
-          "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
+      let nextSha256 = existing.sha256;
+      if (req["sha256"] !== undefined) {
+        const normalized = normalizeReleaseSha256(
+          getStringField(req, "sha256") ?? ""
         );
+        if (normalized === null) {
+          return jsonError(
+            c,
+            400,
+            "bad_request",
+            "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
+          );
+        }
+        nextSha256 = normalized;
       }
-      nextSha256 = normalized;
-    }
 
-    let nextNotes = existing.release_notes;
-    if (req["releaseNotes"] !== undefined) {
-      const notes = (getStringField(req, "releaseNotes") ?? "").trim();
-      if (notes.length > MAX_RELEASE_NOTES_LEN) {
-        return jsonError(
-          c,
-          400,
-          "bad_request",
-          `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
-        );
+      let nextNotes = existing.release_notes;
+      if (req["releaseNotes"] !== undefined) {
+        const notes = (getStringField(req, "releaseNotes") ?? "").trim();
+        if (notes.length > MAX_RELEASE_NOTES_LEN) {
+          return jsonError(
+            c,
+            400,
+            "bad_request",
+            `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
+          );
+        }
+        nextNotes = notes;
       }
-      nextNotes = notes;
-    }
 
-    let nextForce = Boolean(existing.force_update);
-    if (req["forceUpdate"] !== undefined) {
-      const f = getBooleanField(req, "forceUpdate");
-      if (f === undefined) {
-        return jsonError(c, 400, "bad_request", "forceUpdate 必须为布尔值");
+      let nextForce = Boolean(existing.force_update);
+      if (req["forceUpdate"] !== undefined) {
+        const f = getBooleanField(req, "forceUpdate");
+        if (f === undefined) {
+          return jsonError(c, 400, "bad_request", "forceUpdate 必须为布尔值");
+        }
+        nextForce = f;
       }
-      nextForce = f;
-    }
 
-    let nextActive = Boolean(existing.is_active);
-    if (req["isActive"] !== undefined) {
-      const a = getBooleanField(req, "isActive");
-      if (a === undefined) {
-        return jsonError(c, 400, "bad_request", "isActive 必须为布尔值");
+      let nextActive = Boolean(existing.is_active);
+      if (req["isActive"] !== undefined) {
+        const a = getBooleanField(req, "isActive");
+        if (a === undefined) {
+          return jsonError(c, 400, "bad_request", "isActive 必须为布尔值");
+        }
+        nextActive = a;
       }
-      nextActive = a;
-    }
 
-    const updated = await db.withTransaction(async (tx) => {
       if (nextActive && !existing.is_active) {
         await tx.query(
           `UPDATE app_releases SET is_active = FALSE, updated_at = NOW() WHERE platform = $1 AND is_active = TRUE AND id <> $2`,
@@ -1455,6 +1430,7 @@ export async function handleAdminUpdateRelease(
         targetType: "release",
         targetId: row.id,
         detail: {
+          platform: existing.platform,
           version: nextVersion,
           build: nextBuild,
           isActive: nextActive,
@@ -1462,11 +1438,10 @@ export async function handleAdminUpdateRelease(
         },
       });
 
-      return row;
+      return jsonOk(c, { release: appReleaseToView(row) }, 200);
     });
-
-    await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
-    return jsonOk(c, { release: appReleaseToView(updated) }, 200);
+    if (response.ok) await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
+    return response;
   } catch {
     return jsonError(c, 500, "internal_error", "更新版本推送记录失败");
   }
@@ -1505,7 +1480,7 @@ export async function handleAdminDeleteRelease(
         action: "admin.release_deleted",
         targetType: "release",
         targetId: row.id,
-        detail: { version: row.version, build: Number(row.build) || 1 },
+        detail: { platform: row.platform, version: row.version, build: Number(row.build) || 1 },
       });
       return row;
     });

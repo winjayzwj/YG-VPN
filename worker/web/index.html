@@ -444,6 +444,10 @@
           <div class="console-header">
             <div class="header-copy">
               <h1 class="console-title" id="releases-heading" tabindex="-1">版本推送</h1>
+              <div class="lg-segmented" id="release-platform-tabs" role="tablist" aria-label="客户端平台">
+                <button type="button" role="tab" id="release-tab-macos" data-platform="macos" aria-controls="release-panel" aria-selected="true">macOS</button>
+                <button type="button" role="tab" id="release-tab-windows" data-platform="windows" aria-controls="release-panel" aria-selected="false" tabindex="-1">Windows</button>
+              </div>
             </div>
             <div class="toolbar">
               <button type="button" class="lg-button" data-size="md" data-variant="filled" id="btn-github-quick-publish">一键发布 GitHub 最新</button>
@@ -455,18 +459,20 @@
             </div>
           </div>
 
-          <div class="lg-glass list-card" role="table" aria-label="客户端版本推送列表">
-            <div class="release-list-head" role="row">
-              <span role="columnheader">版本与说明</span>
-              <span role="columnheader">状态</span>
-              <span role="columnheader">安装包与校验</span>
-              <span role="columnheader">发布信息</span>
-              <span role="columnheader"><span class="sr-only">操作</span></span>
-            </div>
-            <div id="releases-list" role="rowgroup"></div>
-            <div class="list-footer">
-              <span id="releases-summary-text"></span>
-              <span class="mono" id="releases-active-meta"></span>
+          <div id="release-panel" role="tabpanel" aria-labelledby="release-tab-macos" tabindex="0">
+            <div class="lg-glass list-card" role="table" aria-label="客户端版本推送列表">
+              <div class="release-list-head" role="row">
+                <span role="columnheader">版本与说明</span>
+                <span role="columnheader">状态</span>
+                <span role="columnheader">安装包与校验</span>
+                <span role="columnheader">发布信息</span>
+                <span role="columnheader"><span class="sr-only">操作</span></span>
+              </div>
+              <div id="releases-list" role="rowgroup"></div>
+              <div class="list-footer">
+                <span id="releases-summary-text"></span>
+                <span class="mono" id="releases-active-meta"></span>
+              </div>
             </div>
           </div>
         </section>
@@ -1062,12 +1068,12 @@
           </div>
         </div>
         <div class="field">
-          <label for="rel-download-url">macOS DMG 下载地址（HTTPS）</label>
-          <input id="rel-download-url" type="url" class="lg-input mono" required placeholder="https://github.com/winjayzwj/YG-VPN/releases/download/v1.0.3/YG-VPN-macOS-arm64.dmg" autocomplete="off" spellcheck="false" />
+          <label for="rel-download-url">安装包下载地址（HTTPS）</label>
+          <input id="rel-download-url" type="url" class="lg-input mono" required placeholder="https://…" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
-          <label for="rel-sha256">DMG SHA-256 校验值（建议填写，客户端自动校验）</label>
-          <input id="rel-sha256" type="text" class="lg-input mono" placeholder="64 位十六进制 SHA-256，可由 release-macos.sh 输出直接复制" autocomplete="off" spellcheck="false" />
+          <label for="rel-sha256">安装包 SHA-256 校验值（建议填写）</label>
+          <input id="rel-sha256" type="text" class="lg-input mono" placeholder="64 位十六进制 SHA-256" autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
           <label for="rel-notes">更新说明</label>
@@ -1076,7 +1082,7 @@
         <div class="field release-checks" style="margin-bottom:0;">
           <label class="release-check-item">
             <input type="checkbox" id="rel-active" checked />
-            <span>立即设为当前推送版本（客户端左下角自动显示更新）</span>
+            <span>立即向此平台推送</span>
           </label>
           <label class="release-check-item">
             <input type="checkbox" id="rel-force" />

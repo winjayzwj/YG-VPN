@@ -1292,7 +1292,7 @@ export async function pgCachePurgeExpired(q: DbQueryable): Promise<number> {
 export function appReleaseToView(row: AppReleaseRow): AppReleaseView {
   return {
     id: row.id,
-    platform: "macos",
+    platform: row.platform,
     version: row.version,
     build: Math.max(1, Number(row.build) || 1),
     downloadUrl: row.download_url,

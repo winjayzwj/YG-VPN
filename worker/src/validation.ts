@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import type { RelayConfig } from "./types.js";
+import type { AppReleasePlatform, RelayConfig } from "./types.js";
 
 const NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const UUID_RE =
@@ -8,6 +8,11 @@ const USERNAME_RE = /^[a-zA-Z0-9._@-]{2,64}$/;
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const RFC3339_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function parseReleasePlatform(raw: unknown = "macos"): AppReleasePlatform | null {
+  const platform = typeof raw === "string" ? raw.trim().toLowerCase() : null;
+  return platform === "macos" || platform === "windows" ? platform : null;
+}
 
 export function isValidUUID(s: string): boolean {
   return UUID_RE.test(s);
