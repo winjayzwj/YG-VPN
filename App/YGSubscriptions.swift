@@ -409,6 +409,7 @@ struct YGCloudSubscriptionReconcileResult: Equatable, Sendable {
     let changed: Bool
     let activeSubRevoked: Bool
     let activeSubUpdated: Bool
+    let activeSubRequiresReconnect: Bool
     let failedSubscriptions: [YGCloudSubscriptionFailure]
 }
 
@@ -627,6 +628,8 @@ final class YGSubscriptionStore {
     @discardableResult
     func reconcileCloudSubscriptions(
         _ payloads: [YGCloudSubscriptionPayload],
+        liveGroupSelections: [String: String] = [:],
+        runningActiveSubscription: (id: String, parsed: YGYAMLSubscriptionParseResult)? = nil,
         scriptURL: URL? = nil
     ) async -> YGCloudSubscriptionReconcileResult {
         let existingCloudByID = Dictionary(
@@ -639,6 +642,7 @@ final class YGSubscriptionStore {
         var nextCloud: [YGSubscriptionRecord] = []
         var seenIDs = Set<String>()
         var activeSubUpdated = false
+        var activeSubRequiresReconnect = false
         var failedSubscriptions: [YGCloudSubscriptionFailure] = []
 
         for payload in payloads {
@@ -716,6 +720,24 @@ final class YGSubscriptionStore {
 
             // New or updated cloud subscription: validate YAML, write 0600 file, cache parsed result.
             do {
+                let isActiveUpdate = (state.activeSubscriptionID == recordID && existing?.contentHash != computedHash)
+                var previousParsedForActive: YGYAMLSubscriptionParseResult?
+                if isActiveUpdate {
+                    if let running = runningActiveSubscription, running.id == recordID {
+                        previousParsedForActive = running.parsed
+                    } else if let existing,
+                              let cached = parseCache[recordID],
+                              cached.contentHash == existing.contentHash {
+                        previousParsedForActive = cached.result
+                    } else if existingFileExists,
+                              let oldFileURL = yamlFileURL(for: existing?.yamlFileName) {
+                        previousParsedForActive = try? await YGYAMLImporter.parseSubscription(
+                            at: oldFileURL,
+                            scriptURL: scriptURL
+                        )
+                    }
+                }
+
                 let parsed = try await YGYAMLImporter.parseSubscriptionData(
                     rawData,
                     fileName: "\(cleanName).yaml",
@@ -725,8 +747,14 @@ final class YGSubscriptionStore {
                 try writeSubscriptionYAML(rawData, fileName: fileName)
                 parseCache[recordID] = CachedParseEntry(contentHash: computedHash, result: parsed)
 
-                if state.activeSubscriptionID == recordID && existing?.contentHash != computedHash {
+                if isActiveUpdate && state.activeSubscriptionID == recordID {
                     activeSubUpdated = true
+                    activeSubRequiresReconnect = Self.subscriptionUpdateRequiresReconnect(
+                        previous: previousParsedForActive,
+                        updated: parsed,
+                        savedSelections: savedGroupSelections(for: recordID),
+                        liveGroupSelections: liveGroupSelections
+                    )
                 }
 
                 let record = YGSubscriptionRecord(
@@ -798,8 +826,213 @@ final class YGSubscriptionStore {
             changed: changed,
             activeSubRevoked: activeSubRevoked,
             activeSubUpdated: activeSubUpdated,
+            activeSubRequiresReconnect: activeSubRequiresReconnect,
             failedSubscriptions: failedSubscriptions
         )
+    }
+
+    /// Evaluates whether updating an active subscription from `previous` to `updated` actually affects
+    /// the user's currently active outbound nodes/groups or routing rules and therefore requires restarting Mihomo.
+    ///
+    /// Pure airport status/traffic pseudo-node renames (e.g. `2.00 G | 500.00 G`, `Traffic Reset: ...`)
+    /// or changes limited to unselected proxies return `false` so live Google/browser sessions stay intact.
+    nonisolated static func subscriptionUpdateRequiresReconnect(
+        previous: YGYAMLSubscriptionParseResult?,
+        updated: YGYAMLSubscriptionParseResult,
+        savedSelections: [String: String],
+        liveGroupSelections: [String: String] = [:]
+    ) -> Bool {
+        guard let previous else { return true }
+        guard previous.primaryGroupName == updated.primaryGroupName else { return true }
+        guard (previous.ruleProvidersYAML ?? "") == (updated.ruleProvidersYAML ?? "") else { return true }
+        guard previous.rawRules == updated.rawRules else { return true }
+
+        let builtinActions: Set<String> = [
+            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"
+        ]
+        func isBuiltin(_ name: String) -> Bool {
+            builtinActions.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        }
+
+        let oldProxiesByName = Dictionary(uniqueKeysWithValues: previous.proxies.map { ($0.proxyName, $0) })
+        let newProxiesByName = Dictionary(uniqueKeysWithValues: updated.proxies.map { ($0.proxyName, $0) })
+        let oldGroupsByName = Dictionary(uniqueKeysWithValues: previous.proxyGroups.map { ($0.name, $0) })
+        let newGroupsByName = Dictionary(uniqueKeysWithValues: updated.proxyGroups.map { ($0.name, $0) })
+        let oldGroupNames = previous.proxyGroupNames
+        let providersChanged = (previous.proxyProvidersYAML ?? "") != (updated.proxyProvidersYAML ?? "")
+
+        func isStaticProxyUnchanged(_ proxyName: String) -> Bool {
+            guard let oldProxy = oldProxiesByName[proxyName],
+                  let newProxy = newProxiesByName[proxyName] else {
+                return false
+            }
+            return oldProxy.type == newProxy.type
+                && oldProxy.server == newProxy.server
+                && oldProxy.port == newProxy.port
+                && oldProxy.proxyYAML == newProxy.proxyYAML
+        }
+
+        func groupContainsMember(_ group: YGYAMLProxyGroup, member: String) -> Bool {
+            if group.proxies.contains(member) {
+                return true
+            }
+            if group.hasIncludeAll {
+                return newProxiesByName[member] != nil || newGroupsByName[member] != nil || isBuiltin(member)
+            }
+            return false
+        }
+
+        func firstNonInfoMember(in group: YGYAMLProxyGroup) -> String? {
+            if let real = group.proxies.first(where: { member in
+                oldGroupNames.contains(member) || isBuiltin(member) || !YGMihomoEngine.isAirportInfoProxyName(member)
+            }) {
+                return real
+            }
+            return group.proxies.first
+        }
+
+        var effectiveSelections: [String: String] = [:]
+        for (group, proxy) in savedSelections {
+            let trimmed = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !group.isEmpty, !trimmed.isEmpty {
+                effectiveSelections[group] = trimmed
+            }
+        }
+        for (group, proxy) in liveGroupSelections {
+            let trimmed = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !group.isEmpty, !trimmed.isEmpty {
+                effectiveSelections[group] = trimmed
+            }
+        }
+
+        var queue: [String] = []
+        var queued = Set<String>()
+        func enqueueGroup(_ name: String) {
+            if !name.isEmpty, oldGroupsByName[name] != nil, queued.insert(name).inserted {
+                queue.append(name)
+            }
+        }
+
+        enqueueGroup(previous.primaryGroupName)
+        if let googleGroup = YGMihomoEngine.electGoogleAuthGroupName(in: previous) {
+            enqueueGroup(googleGroup)
+        }
+        for groupName in effectiveSelections.keys {
+            enqueueGroup(groupName)
+        }
+        for group in previous.proxyGroups where YGMihomoEngine.isGoogleEcosystemGroupName(group.name) {
+            enqueueGroup(group.name)
+        }
+
+        var cursor = 0
+        while cursor < queue.count {
+            let groupName = queue[cursor]
+            cursor += 1
+
+            guard let oldGroup = oldGroupsByName[groupName] else { continue }
+            guard let newGroup = newGroupsByName[groupName] else {
+                return true
+            }
+            let oldType = oldGroup.type.lowercased()
+            let newType = newGroup.type.lowercased()
+            if oldType != newType {
+                return true
+            }
+
+            if oldType == "select" || oldType == "selector" {
+                let activeTarget: String?
+                if let explicit = effectiveSelections[groupName], !explicit.isEmpty {
+                    activeTarget = explicit
+                } else {
+                    activeTarget = firstNonInfoMember(in: oldGroup)
+                }
+                guard let target = activeTarget, !target.isEmpty else {
+                    if oldGroup.hasIncludeAll && providersChanged {
+                        return true
+                    }
+                    continue
+                }
+                if isBuiltin(target) {
+                    if !groupContainsMember(newGroup, member: target) {
+                        return true
+                    }
+                    continue
+                }
+                if oldGroupsByName[target] != nil {
+                    if !groupContainsMember(newGroup, member: target) {
+                        return true
+                    }
+                    enqueueGroup(target)
+                    continue
+                }
+                if oldProxiesByName[target] != nil {
+                    // Ignore pseudo info node if it was somehow first in an unselected group.
+                    if YGMihomoEngine.isAirportInfoProxyName(target) && effectiveSelections[groupName] == nil {
+                        continue
+                    }
+                    guard groupContainsMember(newGroup, member: target),
+                          isStaticProxyUnchanged(target) else {
+                        return true
+                    }
+                    continue
+                }
+                // Dynamic member (e.g. from proxy-providers).
+                if providersChanged {
+                    return true
+                }
+            } else {
+                // Automatic strategy group (fallback / url-test / load-balance / smart / relay).
+                if oldGroup.hasIncludeAll && providersChanged {
+                    return true
+                }
+                if oldType != "relay",
+                   let liveNow = liveGroupSelections[groupName]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !liveNow.isEmpty {
+                    if isBuiltin(liveNow) {
+                        if !groupContainsMember(newGroup, member: liveNow) {
+                            return true
+                        }
+                    } else if oldGroupsByName[liveNow] != nil {
+                        if !groupContainsMember(newGroup, member: liveNow) {
+                            return true
+                        }
+                        enqueueGroup(liveNow)
+                    } else if oldProxiesByName[liveNow] != nil {
+                        guard groupContainsMember(newGroup, member: liveNow),
+                              isStaticProxyUnchanged(liveNow) else {
+                            return true
+                        }
+                    } else if providersChanged {
+                        return true
+                    }
+                    continue
+                }
+
+                // Without a live selection (or for relay chains), ensure every real member of the strategy group still exists unchanged.
+                let realMembers = oldGroup.proxies.filter { member in
+                    oldGroupNames.contains(member) || isBuiltin(member) || !YGMihomoEngine.isAirportInfoProxyName(member)
+                }
+                for member in realMembers {
+                    if isBuiltin(member) {
+                        if !groupContainsMember(newGroup, member: member) {
+                            return true
+                        }
+                    } else if oldGroupsByName[member] != nil {
+                        if !groupContainsMember(newGroup, member: member) {
+                            return true
+                        }
+                        enqueueGroup(member)
+                    } else if oldProxiesByName[member] != nil {
+                        guard groupContainsMember(newGroup, member: member),
+                              isStaticProxyUnchanged(member) else {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
+        return false
     }
 
     /// Removes all company-imported cloud subscriptions on sign-out while keeping local subscriptions intact.

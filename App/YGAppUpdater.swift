@@ -327,23 +327,18 @@ final class YGAppUpdater: ObservableObject {
             lastCheckedAt = Date()
         }
 
-        guard let normalized = try? YGAuthClient.normalizeServerURL(serverURL),
-              let listURL = URL(string: "\(normalized)/api/v1/client/releases?platform=macos&limit=30") else {
+        guard let normalized = try? YGAuthClient.normalizeServerURL(serverURL) else {
             historyError = "控制面服务器地址无效，无法拉取版本日志。"
             return
         }
 
-        var request = URLRequest(url: listURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 12
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                historyError = "无法连接控制面服务器。"
-                return
-            }
+            let (data, http) = try await YGAuthClient.sendControlPlaneData(
+                baseURL: normalized,
+                path: "/api/v1/client/releases?platform=macos&limit=30",
+                method: "GET",
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
 
             if (200...299).contains(http.statusCode) {
                 let decoded = try JSONDecoder().decode(YGClientReleaseListResponse.self, from: data)
@@ -355,14 +350,14 @@ final class YGAppUpdater: ObservableObject {
             }
 
             // Backward-compatible fallback for older control planes that only expose /api/v1/client/release.
-            if http.statusCode == 404,
-               let fallbackURL = URL(string: "\(normalized)/api/v1/client/release?platform=macos") {
-                var fallbackReq = URLRequest(url: fallbackURL)
-                fallbackReq.httpMethod = "GET"
-                fallbackReq.timeoutInterval = 12
-                fallbackReq.cachePolicy = .reloadIgnoringLocalCacheData
-                let (fbData, fbResp) = try await URLSession.shared.data(for: fallbackReq)
-                if let fbHTTP = fbResp as? HTTPURLResponse, (200...299).contains(fbHTTP.statusCode) {
+            if http.statusCode == 404 {
+                let (fbData, fbHTTP) = try await YGAuthClient.sendControlPlaneData(
+                    baseURL: normalized,
+                    path: "/api/v1/client/release?platform=macos",
+                    method: "GET",
+                    cachePolicy: .reloadIgnoringLocalCacheData
+                )
+                if (200...299).contains(fbHTTP.statusCode) {
                     let decoded = try JSONDecoder().decode(YGClientReleaseResponse.self, from: fbData)
                     releaseHistory = decoded.latestRelease.map { [$0] } ?? []
                     historyError = nil
@@ -373,6 +368,8 @@ final class YGAppUpdater: ObservableObject {
             }
 
             historyError = "拉取版本日志失败（HTTP \(http.statusCode)）。"
+        } catch is CancellationError {
+            return
         } catch {
             historyError = "拉取版本日志失败：\(error.localizedDescription)"
         }
@@ -386,19 +383,18 @@ final class YGAppUpdater: ObservableObject {
             lastCheckedAt = Date()
         }
 
-        guard let normalized = try? YGAuthClient.normalizeServerURL(serverURL),
-              let url = URL(string: "\(normalized)/api/v1/client/release?platform=macos") else {
+        guard let normalized = try? YGAuthClient.normalizeServerURL(serverURL) else {
             return
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 12
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let (data, http) = try await YGAuthClient.sendControlPlaneData(
+                baseURL: normalized,
+                path: "/api/v1/client/release?platform=macos",
+                method: "GET",
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            guard (200...299).contains(http.statusCode) else {
                 return
             }
             let decoded = try JSONDecoder().decode(YGClientReleaseResponse.self, from: data)
@@ -537,6 +533,60 @@ final class YGAppUpdater: ObservableObject {
     }
 
     private func downloadDMG(from remoteURL: URL, to localURL: URL, release: YGAppReleasePayload) async throws {
+        let attempts = YGAuthClient.downloadAttempts(for: remoteURL)
+        var lastError: Error?
+
+        for (index, attempt) in attempts.enumerated() {
+            try Task.checkCancellation()
+            if index > 0 {
+                try? FileManager.default.removeItem(at: localURL)
+                if case .downloading = phase {
+                    phase = .downloading(release: release, progress: 0, receivedBytes: 0, totalBytes: -1)
+                }
+            }
+
+            let config: URLSessionConfiguration
+            switch attempt.transport {
+            case .direct:
+                config = YGAuthClient.makeDirectSessionConfiguration(requestTimeout: 15, resourceTimeout: 600)
+            case .systemProxy:
+                config = YGAuthClient.makeSystemProxySessionConfiguration(requestTimeout: 20, resourceTimeout: 600)
+            }
+
+            do {
+                try await downloadDMGAttempt(
+                    from: attempt.url,
+                    to: localURL,
+                    release: release,
+                    configuration: config
+                )
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError {
+                if urlError.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+                lastError = urlError
+                if YGAuthClient.shouldFallback(for: urlError) {
+                    continue
+                }
+                throw urlError
+            } catch {
+                // HTTP 4xx/5xx or filesystem errors indicate transport succeeded or local failure; do not fallback.
+                throw error
+            }
+        }
+
+        throw lastError ?? YGAppUpdateError.downloadFailed("无法连接更新包服务器")
+    }
+
+    private func downloadDMGAttempt(
+        from remoteURL: URL,
+        to localURL: URL,
+        release: YGAppReleasePayload,
+        configuration: URLSessionConfiguration
+    ) async throws {
         let delegate = YGDMGDownloadDelegate(destinationURL: localURL) { [weak self] received, total in
             let progress: Double = total > 0 ? min(1, max(0, Double(received) / Double(total))) : 0
             Task { @MainActor [weak self] in
@@ -551,10 +601,7 @@ final class YGAppUpdater: ObservableObject {
                 }
             }
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 600
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         activeDownloadSession = session
         defer {
             session.finishTasksAndInvalidate()

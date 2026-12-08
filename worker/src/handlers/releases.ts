@@ -337,7 +337,7 @@ function getRequestOrigin(c: Context<{ Bindings: WorkerEnv }>): string {
           : "https:";
     return `${proto}//${url.host}`;
   } catch {
-    return "https://yg-vpn.juvymark1.workers.dev";
+    return "https://vpn.zelya.ai";
   }
 }
 

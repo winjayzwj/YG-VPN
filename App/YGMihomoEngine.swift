@@ -257,7 +257,10 @@ final class YGMihomoEngine {
             }
         }
 
-        let runtimeDir = try prepareRuntimeDirectory()
+        let runtimeDir = try prepareRuntimeDirectory(
+            useHelper: useHelperForLaunch,
+            selectedCacheOwner: nil
+        )
         let configURL = runtimeDir.appendingPathComponent("config.yaml", isDirectory: false)
         let socketPath = makeControlSocketPath(in: runtimeDir)
         let probePort = Self.allocateLoopbackPort(excluding: Set(neededPorts + listeningPorts(for: launchSettings)))
@@ -399,7 +402,15 @@ final class YGMihomoEngine {
             }
         }
 
-        let runtimeDir = try prepareRuntimeDirectory()
+        let selectedCacheOwner = Self.makeSelectedCacheOwnerToken(
+            subscriptionID: subscriptionID,
+            primaryGroup: primaryGroup,
+            savedSelections: savedGroupSelections
+        )
+        let runtimeDir = try prepareRuntimeDirectory(
+            useHelper: useHelperForLaunch,
+            selectedCacheOwner: selectedCacheOwner
+        )
         let configURL = runtimeDir.appendingPathComponent("config.yaml", isDirectory: false)
         let socketPath = makeControlSocketPath(in: runtimeDir)
         let probePort = Self.allocateLoopbackPort(excluding: Set(neededPorts + listeningPorts(for: launchSettings)))
@@ -890,6 +901,9 @@ final class YGMihomoEngine {
 
         await stopMihomoInstance()
         try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
+        if !settings.tunEnabled {
+            Self.removeUnwritableCacheDBIfNeeded(in: runtimeDir)
+        }
 
         do {
             try writeConfigFile(newYAML, to: configURL)
@@ -966,6 +980,12 @@ final class YGMihomoEngine {
         }
         try await Self.putProxySelection(socketPath: socketPath, group: group, proxy: proxy)
         activeSubscriptionGroupSelections[group] = proxy
+        // Immediately close only stale connections routed through this group so browser sessions
+        // never send mixed-IP concurrent requests while unrelated long-lived sessions stay alive.
+        if let closeWarning = await Self.closeConnections(socketPath: socketPath, matchingGroup: group) {
+            Self.log.warning("\(closeWarning, privacy: .public)")
+        }
+        syncLiveSubscriptionConfigFile()
 
         var affectsPrimaryExit = (group == primaryProbeProxyName)
         if !affectsPrimaryExit {
@@ -1015,14 +1035,24 @@ final class YGMihomoEngine {
               (mihomoProcess?.isRunning == true || runningUnderHelper) else {
             return
         }
+        var appliedAny = false
         for (group, proxy) in selections where !group.isEmpty && !proxy.isEmpty {
             activeSubscriptionGroupSelections[group] = proxy
+            appliedAny = true
         }
-        await Self.replaySavedGroupSelections(
+        let replayedGroups = await Self.replaySavedGroupSelections(
             socketPath: socketPath,
             parsed: parsed,
             selections: selections
         )
+        if !replayedGroups.isEmpty {
+            if let closeWarning = await Self.closeConnections(socketPath: socketPath, matchingGroups: replayedGroups) {
+                Self.log.warning("\(closeWarning, privacy: .public)")
+            }
+        }
+        if appliedAny {
+            syncLiveSubscriptionConfigFile()
+        }
     }
 
     /// Measures a single proxy delay via `GET /proxies/{name}/delay`.
@@ -1095,6 +1125,7 @@ final class YGMihomoEngine {
             }
             if let configPath = self.configFileURL?.path {
                 Self.log.notice("post-wake tunnel stalled; forcing mihomo reload to refresh sockets")
+                self.syncLiveSubscriptionConfigFile()
                 do {
                     try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configPath)
                     let targetGroup = self.primaryProbeProxyName
@@ -1213,7 +1244,46 @@ final class YGMihomoEngine {
         }
     }
 
-    private func prepareRuntimeDirectory() throws -> URL {
+    private nonisolated static let selectedCacheOwnerFileName = ".selected-cache-owner"
+
+    nonisolated static func makeSelectedCacheOwnerToken(
+        subscriptionID: String,
+        primaryGroup: String,
+        savedSelections: [String: String]
+    ) -> String {
+        let sortedPairs = savedSelections
+            .filter { !$0.key.isEmpty && !$0.value.isEmpty }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "\n")
+        let material = "\(subscriptionID)\n\(primaryGroup)\n\(sortedPairs)"
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func writeSelectedCacheOwner(_ token: String?, in runtimeDir: URL) {
+        let fm = FileManager.default
+        let ownerURL = runtimeDir.appendingPathComponent(selectedCacheOwnerFileName, isDirectory: false)
+        guard let token else {
+            try? fm.removeItem(at: ownerURL)
+            return
+        }
+        try? Data(token.utf8).write(to: ownerURL, options: [.atomic])
+        _ = Darwin.chmod(ownerURL.path, mode_t(0o600))
+    }
+
+    private nonisolated static func removeUnwritableCacheDBIfNeeded(in runtimeDir: URL) {
+        let fm = FileManager.default
+        let cacheDBURL = runtimeDir.appendingPathComponent("cache.db", isDirectory: false)
+        if fm.fileExists(atPath: cacheDBURL.path) && !fm.isWritableFile(atPath: cacheDBURL.path) {
+            try? fm.removeItem(at: cacheDBURL)
+        }
+    }
+
+    private func prepareRuntimeDirectory(
+        useHelper: Bool = false,
+        selectedCacheOwner: String? = nil
+    ) throws -> URL {
         let fm = FileManager.default
         let runtimeDir = defaultRuntimeDirectoryURL()
 
@@ -1229,6 +1299,27 @@ final class YGMihomoEngine {
                 if name == "config.yaml" || name.hasPrefix(".config-") || name.hasPrefix("ctl-") || name == "c.sock" {
                     try? fm.removeItem(at: item)
                 }
+            }
+        }
+
+        // Keep Mihomo's `cache.db` across restarts only when launching the exact same subscription
+        // with unchanged saved selections; clear stale or root-owned unwritable `cache.db` so
+        // cold starts always honor the freshly ordered YAML from millisecond 0.
+        let cacheDBURL = runtimeDir.appendingPathComponent("cache.db", isDirectory: false)
+        let ownerURL = runtimeDir.appendingPathComponent(Self.selectedCacheOwnerFileName, isDirectory: false)
+        if let selectedCacheOwner {
+            let existingOwner = (try? String(contentsOf: ownerURL, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingOwner != selectedCacheOwner {
+                try? fm.removeItem(at: cacheDBURL)
+            } else if !useHelper {
+                Self.removeUnwritableCacheDBIfNeeded(in: runtimeDir)
+            }
+            Self.writeSelectedCacheOwner(selectedCacheOwner, in: runtimeDir)
+        } else {
+            Self.writeSelectedCacheOwner(nil, in: runtimeDir)
+            if !useHelper {
+                Self.removeUnwritableCacheDBIfNeeded(in: runtimeDir)
             }
         }
 
@@ -1285,6 +1376,7 @@ final class YGMihomoEngine {
             return
         }
         syncBundledGeoData(to: runtimeDir)
+        syncLiveSubscriptionConfigFile()
         do {
             try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
             let targetGroup = primaryProbeProxyName
@@ -1776,11 +1868,12 @@ final class YGMihomoEngine {
     private nonisolated static func buildCommonMihomoHeaderLines(
         settings: YGSettings,
         runtimeDir: URL,
-        controlPlaneDirect: (rule: String, fakeIPFilterHost: String?)?,
+        controlPlaneDirects: [(rule: String, fakeIPFilterHost: String?)],
         extraFakeIPFilterHosts: [String],
         tunExcludeCIDRs: [String] = [],
         probePort: Int?,
-        probeListenerProxy: String
+        probeListenerProxy: String,
+        storeSelected: Bool = false
     ) throws -> [String] {
         let mihomoMode: String
         switch settings.mode {
@@ -1805,8 +1898,10 @@ final class YGMihomoEngine {
             "+.msftconnecttest.com",
             "+.msftncsi.com"
         ]
-        if let cpHost = controlPlaneDirect?.fakeIPFilterHost, !fakeIPFilters.contains(cpHost) {
-            fakeIPFilters.append(cpHost)
+        for entry in controlPlaneDirects {
+            if let cpHost = entry.fakeIPFilterHost, !cpHost.isEmpty, !fakeIPFilters.contains(cpHost) {
+                fakeIPFilters.append(cpHost)
+            }
         }
         for host in extraFakeIPFilterHosts {
             if !host.isEmpty, !fakeIPFilters.contains(host) {
@@ -1831,7 +1926,7 @@ final class YGMihomoEngine {
         lines.append("mode: \(mihomoMode)")
         lines.append("log-level: warning")
         lines.append("ipv6: true")
-        lines.append("tcp-concurrent: true")
+        lines.append("tcp-concurrent: false")
         lines.append("unified-delay: true")
         lines.append("find-process-mode: strict")
         lines.append("keep-alive-interval: 15")
@@ -1843,7 +1938,7 @@ final class YGMihomoEngine {
         lines.append("  asn: \"disabled:\"")
         lines.append("  geosite: \"disabled:\"")
         lines.append("profile:")
-        lines.append("  store-selected: false")
+        lines.append("  store-selected: \(storeSelected ? "true" : "false")")
         lines.append("  store-fake-ip: false")
         lines.append("sniffer:")
         lines.append("  enable: true")
@@ -1953,7 +2048,7 @@ final class YGMihomoEngine {
         }
 
         let extra = try extraProxyLines(nodeID: currentNodeID)
-        let controlPlaneDirect = Self.controlPlaneDirectRule(for: currentControlPlaneURL ?? YGAuthClient.savedServerURL)
+        let controlPlaneDirects = Self.controlPlaneDirectRules(for: currentControlPlaneURL ?? YGAuthClient.savedServerURL)
 
         var extraHosts: [String] = []
         if let peerHostname = peer?.endpoint?.hostname(), !peerHostname.isEmpty {
@@ -1982,11 +2077,12 @@ final class YGMihomoEngine {
         var lines = try Self.buildCommonMihomoHeaderLines(
             settings: settings,
             runtimeDir: runtimeDir,
-            controlPlaneDirect: controlPlaneDirect,
+            controlPlaneDirects: controlPlaneDirects,
             extraFakeIPFilterHosts: extraHosts,
             tunExcludeCIDRs: tunExcludeCIDRs,
             probePort: exitProbePort,
-            probeListenerProxy: "YG"
+            probeListenerProxy: "YG",
+            storeSelected: false
         )
 
         if let tunnelConfig, let peer, let server, let port {
@@ -2027,7 +2123,8 @@ final class YGMihomoEngine {
                 lines.append("  - name: \"YG\"")
                 lines.append("    type: fallback")
                 lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-                lines.append("    interval: 120")
+                lines.append("    interval: 600")
+                lines.append("    max-failed-times: 3")
                 lines.append("    lazy: true")
                 if !sanitizedExtra.names.isEmpty {
                     lines.append("    proxies:")
@@ -2054,7 +2151,8 @@ final class YGMihomoEngine {
             lines.append("  - name: \"YG\"")
             lines.append("    type: fallback")
             lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-            lines.append("    interval: 120")
+            lines.append("    interval: 600")
+            lines.append("    max-failed-times: 3")
             lines.append("    lazy: true")
             lines.append("    proxies:")
             for proxyName in sanitizedExtra.names {
@@ -2063,18 +2161,54 @@ final class YGMihomoEngine {
         }
 
         lines.append("rules:")
-        if let cpRule = controlPlaneDirect?.rule {
-            lines.append("  - \(try Self.yamlQuote(cpRule))")
+        var emittedControlPlaneRules = Set<String>()
+        for entry in controlPlaneDirects where emittedControlPlaneRules.insert(entry.rule).inserted {
+            lines.append("  - \(try Self.yamlQuote(entry.rule))")
         }
         for rule in rules {
             let normalizedRule = Self.ensureIPCIDRNoResolve(rule)
-            if let cpRule = controlPlaneDirect?.rule, normalizedRule == cpRule {
+            if emittedControlPlaneRules.contains(normalizedRule) {
                 continue
             }
             lines.append("  - \(try Self.yamlQuote(normalizedRule))")
         }
 
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func syncLiveSubscriptionConfigFile() {
+        guard let parsed = activeSubscriptionParsed,
+              let subID = activeSubscriptionID,
+              let settings = effectiveRuntimeSettings ?? routing,
+              let runtimeDir = workDirURL,
+              let configURL = configFileURL else {
+            return
+        }
+        let primaryGroup = parsed.primaryGroupName
+        guard let customRules = try? Self.formatCustomRulesForSubscription(settings.rules, proxyAction: primaryGroup) else {
+            return
+        }
+        let providerSubdir = resolveSubscriptionProviderSubdir(
+            for: subID,
+            in: runtimeDir,
+            useHelper: runningUnderHelper || settings.tunEnabled
+        )
+        if let syncedYAML = try? buildSubscriptionConfigYAML(
+            subscriptionID: subID,
+            parsed: parsed,
+            settings: settings,
+            customRules: customRules,
+            runtimeDir: runtimeDir,
+            providerSubdir: providerSubdir
+        ) {
+            try? writeConfigFile(syncedYAML, to: configURL)
+            let owner = Self.makeSelectedCacheOwnerToken(
+                subscriptionID: subID,
+                primaryGroup: primaryGroup,
+                savedSelections: activeSubscriptionGroupSelections
+            )
+            Self.writeSelectedCacheOwner(owner, in: runtimeDir)
+        }
     }
 
     private func buildSubscriptionConfigYAML(
@@ -2093,7 +2227,8 @@ final class YGMihomoEngine {
             runtimeDir: runtimeDir,
             providerSubdir: providerSubdir,
             controlPlaneURL: currentControlPlaneURL ?? YGAuthClient.savedServerURL,
-            probePort: exitProbePort
+            probePort: exitProbePort,
+            savedGroupSelections: activeSubscriptionGroupSelections
         )
     }
 
@@ -2105,11 +2240,12 @@ final class YGMihomoEngine {
         runtimeDir: URL,
         providerSubdir: String? = nil,
         controlPlaneURL: String? = nil,
-        probePort: Int? = nil
+        probePort: Int? = nil,
+        savedGroupSelections: [String: String] = [:]
     ) throws -> String {
         let primaryGroup = parsed.primaryGroupName
         let resolvedSubdir = providerSubdir ?? subscriptionProviderSubdir(for: subscriptionID)
-        let controlPlaneDirect = controlPlaneURL.flatMap { controlPlaneDirectRule(for: $0) }
+        let controlPlaneDirects = controlPlaneDirectRules(for: controlPlaneURL)
 
         var extraHosts: [String] = []
         for proxy in parsed.proxies {
@@ -2122,10 +2258,11 @@ final class YGMihomoEngine {
         var lines = try buildCommonMihomoHeaderLines(
             settings: settings,
             runtimeDir: runtimeDir,
-            controlPlaneDirect: controlPlaneDirect,
+            controlPlaneDirects: controlPlaneDirects,
             extraFakeIPFilterHosts: extraHosts,
             probePort: probePort,
-            probeListenerProxy: primaryGroup
+            probeListenerProxy: primaryGroup,
+            storeSelected: true
         )
 
         if !parsed.proxiesYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2141,8 +2278,12 @@ final class YGMihomoEngine {
 
         let trimmedGroupsYAML = parsed.proxyGroupsYAML.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedGroupsYAML.isEmpty {
+            let orderedGroupsYAML = try rewriteSubscriptionProxyGroupsYAML(
+                parsed: parsed,
+                savedGroupSelections: savedGroupSelections
+            )
             lines.append("proxy-groups:")
-            lines.append(parsed.proxyGroupsYAML)
+            lines.append(orderedGroupsYAML)
         }
 
         if let ruleProvidersYAML = parsed.ruleProvidersYAML,
@@ -2151,23 +2292,37 @@ final class YGMihomoEngine {
             lines.append(scopeProviderPaths(in: ruleProvidersYAML, providerSubdir: resolvedSubdir))
         }
 
-        // Rules order: 1) control plane direct rule on top -> 2) user's custom settings.rules -> 3) subscription's rawRules.
+        // Rules order:
+        // 1) control plane direct rules on top
+        // 2) user's custom settings.rules
+        // 3) unified Google Auth/Session rules (pin all login/OAuth domains to one exit group)
+        // 4) subscription's rawRules
         lines.append("rules:")
-        var emittedControlPlaneRule: String?
-        if let cpRule = controlPlaneDirect?.rule {
-            lines.append("  - \(try yamlQuote(cpRule))")
-            emittedControlPlaneRule = cpRule
+        var emittedTopRules = Set<String>()
+        for entry in controlPlaneDirects where emittedTopRules.insert(entry.rule).inserted {
+            lines.append("  - \(try yamlQuote(entry.rule))")
         }
         for rule in customRules {
-            if let cpRule = emittedControlPlaneRule, rule == cpRule {
+            if !emittedTopRules.insert(rule).inserted {
                 continue
             }
             lines.append("  - \(try yamlQuote(rule))")
         }
+
+        let googleAuthTarget = electGoogleAuthGroupName(in: parsed)
+            ?? (primaryGroup != "GLOBAL" ? primaryGroup : nil)
+        if let googleAuthTarget {
+            for authRule in googleAuthSessionRules(target: googleAuthTarget) {
+                if emittedTopRules.insert(authRule).inserted {
+                    lines.append("  - \(try yamlQuote(authRule))")
+                }
+            }
+        }
+
         var hasMatchRule = false
         for rule in parsed.rawRules {
             let normalizedRule = ensureIPCIDRNoResolve(rule)
-            if let cpRule = emittedControlPlaneRule, normalizedRule == cpRule {
+            if emittedTopRules.contains(normalizedRule) {
                 continue
             }
             let upper = normalizedRule.uppercased()
@@ -2181,6 +2336,486 @@ final class YGMihomoEngine {
         }
 
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    // MARK: - Subscription Anti-Drift Ordering & Google Session Pinning
+
+    private nonisolated static let airportInfoKeywords: [String] = [
+        "traffic reset", "expire date", "expired:", "expire:", "expiring",
+        "next reset", "days left", "remaining traffic", "traffic remaining",
+        "data remaining", "used traffic", "traffic used",
+        "official site", "official website", "latest url", "update sub", "sub update",
+        "剩余流量", "已用流量", "流量剩余", "流量重置", "下次重置", "距离重置",
+        "重置流量", "重置剩余", "套餐到期", "到期时间", "过期时间", "有效期至",
+        "账号到期", "订阅到期", "最新网址", "最新官网", "官网地址", "官方群组",
+        "防失联", "更新订阅", "订阅更新", "联系客服", "官网通知"
+    ]
+
+    private nonisolated static let airportQuotaRatioRegex = try? NSRegularExpression(
+        pattern: #"(?i)\b\d+(?:\.\d+)?\s*(?:[kmgt]?i?b|[kmgt])\s*[|/]\s*\d+(?:\.\d+)?\s*(?:[kmgt]?i?b|[kmgt])\b"#
+    )
+    private nonisolated static let airportQuotaPipePrefixRegex = try? NSRegularExpression(
+        pattern: #"(?i)(?:^|[\s:：|\[\(])\d+(?:\.\d+)?\s*(?:gb|tb|mb|g)\s*\|"#
+    )
+    private nonisolated static let airportExpireDateRegex = try? NSRegularExpression(
+        pattern: #"(?i)\bexp(?:ire|ires|ired)?\s*[:：\-]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"#
+    )
+    private nonisolated static let standaloneAIGroupRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[^a-z0-9])ai(?:$|[^a-z0-9])"#
+    )
+
+    /// Returns true if a proxy name looks like an airport status/quota/expiry informational pseudo-node
+    /// (e.g. `2.00 G | 500.00 G`, `Traffic Reset：12 Days Left`, `Expire Date: 2026-12-31`, `剩余流量: 99GB`).
+    nonisolated static func isAirportInfoProxyName(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isVirtualActionName(trimmed) else { return false }
+        let lower = trimmed.lowercased()
+        if airportInfoKeywords.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if let regex = airportQuotaRatioRegex, regex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        if let regex = airportQuotaPipePrefixRegex, regex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        if let regex = airportExpireDateRegex, regex.firstMatch(in: trimmed, options: [], range: range) != nil {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static let googleAuthSessionRuleSpecs: [(kind: String, domain: String)] = [
+        ("DOMAIN", "accounts.google.com"),
+        ("DOMAIN", "accounts.youtube.com"),
+        ("DOMAIN", "oauth2.googleapis.com"),
+        ("DOMAIN", "oauthaccountmanager.googleapis.com"),
+        ("DOMAIN", "myaccount.google.com"),
+        ("DOMAIN", "clients1.google.com"),
+        ("DOMAIN", "clients2.google.com"),
+        ("DOMAIN", "clients3.google.com"),
+        ("DOMAIN", "clients4.google.com"),
+        ("DOMAIN", "clients5.google.com"),
+        ("DOMAIN", "clients6.google.com"),
+        ("DOMAIN", "apis.google.com"),
+        ("DOMAIN", "ssl.gstatic.com"),
+        ("DOMAIN", "www.gstatic.com")
+    ]
+
+    private nonisolated static func googleAuthSessionRules(target: String) -> [String] {
+        googleAuthSessionRuleSpecs.map { "\($0.kind),\($0.domain),\(target)" }
+    }
+
+    private nonisolated static func isRoutableNonBuiltinGroup(_ group: YGYAMLProxyGroup) -> Bool {
+        if group.hasIncludeAll { return true }
+        return group.proxies.contains { member in
+            let trimmed = member.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !isVirtualActionName(trimmed)
+        }
+    }
+
+    private nonisolated static func normalizedGroupText(_ name: String) -> String {
+        let filtered = name.unicodeScalars.filter { scalar in
+            CharacterSet.alphanumerics.contains(scalar)
+                || scalar == " "
+                || (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF)
+        }
+        return String(String.UnicodeScalarView(filtered))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private nonisolated static func matchesStandaloneAI(_ lower: String) -> Bool {
+        guard let regex = standaloneAIGroupRegex else { return false }
+        let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+        return regex.firstMatch(in: lower, options: [], range: range) != nil
+    }
+
+    /// Finds the dedicated `Google` proxy group in a subscription when present, excluding sub-services like Voice/FCM/Scholar/AI.
+    nonisolated static func electGoogleAuthGroupName(in parsed: YGYAMLSubscriptionParseResult) -> String? {
+        let routable = parsed.proxyGroups.filter(isRoutableNonBuiltinGroup)
+        // Priority 1: exact normalized name "google" / "谷歌" / "谷歌服务".
+        if let exact = routable.first(where: { group in
+            let norm = normalizedGroupText(group.name)
+            return norm == "google" || norm == "谷歌" || norm == "谷歌服务"
+        }) {
+            return exact.name
+        }
+        // Priority 2: contains "google" / "谷歌" without sub-service qualifiers or direct/reject markers.
+        let excludedTokens = [
+            "voice", "fcm", "scholar", "pay", "gemini", "direct", "直连",
+            "广告", "拦截", "adblock", "reject"
+        ]
+        if let matched = routable.first(where: { group in
+            let lower = group.name.lowercased()
+            guard lower.contains("google") || lower.contains("谷歌") else { return false }
+            if matchesStandaloneAI(lower) { return false }
+            return !excludedTokens.contains(where: { lower.contains($0) })
+        }) {
+            return matched.name
+        }
+        return nil
+    }
+
+    private nonisolated static func isExcludedUtilityGroupName(_ lower: String) -> Bool {
+        if lower.contains("广告") || lower.contains("拦截") || lower.contains("adblock") || lower.contains("reject") {
+            return true
+        }
+        if (lower.contains("直连") || lower.contains("direct"))
+            && !lower.contains("代理") && !lower.contains("proxy") && !lower.contains("google") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func isStrictGoogleAccountGroupName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !isExcludedUtilityGroupName(lower) else { return false }
+        let tokens = ["google", "谷歌", "youtube", "油管", "scholar", "学术", "gemini", "gmail", "bard"]
+        return tokens.contains(where: { lower.contains($0) })
+    }
+
+    nonisolated static func isGoogleEcosystemGroupName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !isExcludedUtilityGroupName(lower) else { return false }
+        if isStrictGoogleAccountGroupName(name) {
+            return true
+        }
+        if matchesStandaloneAI(lower) {
+            return true
+        }
+        let aiTokens = ["aigc", "人工智能", "openai", "chatgpt", "claude", "anthropic"]
+        return aiTokens.contains(where: { lower.contains($0) })
+    }
+
+    private struct ParsedGroupYAMLBlock {
+        let name: String
+        let type: String
+        var lines: [String]
+        let proxiesHeaderLineIndex: Int?
+        let proxiesItemRange: Range<Int>?
+        let explicitProxies: [String]
+        let hasDynamicInclude: Bool
+    }
+
+    private nonisolated static func decodeYAMLScalar(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? String {
+            return decoded
+        }
+        return unquoteYAMLValue(trimmed)
+    }
+
+    private nonisolated static func parseGroupYAMLBlocks(_ yaml: String) -> [ParsedGroupYAMLBlock] {
+        let allLines = yaml.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var rawBlocks: [[String]] = []
+        var current: [String] = []
+        for line in allLines {
+            if line.hasPrefix("  - name:") {
+                if !current.isEmpty {
+                    rawBlocks.append(current)
+                }
+                current = [line]
+            } else {
+                current.append(line)
+            }
+        }
+        if !current.isEmpty {
+            rawBlocks.append(current)
+        }
+
+        var blocks: [ParsedGroupYAMLBlock] = []
+        blocks.reserveCapacity(rawBlocks.count)
+
+        for blockLines in rawBlocks {
+            guard let first = blockLines.first, first.hasPrefix("  - name:") else {
+                blocks.append(ParsedGroupYAMLBlock(
+                    name: "",
+                    type: "",
+                    lines: blockLines,
+                    proxiesHeaderLineIndex: nil,
+                    proxiesItemRange: nil,
+                    explicitProxies: [],
+                    hasDynamicInclude: false
+                ))
+                continue
+            }
+            let nameRaw = String(first.dropFirst("  - name:".count))
+            let name = decodeYAMLScalar(nameRaw)
+            var groupType = ""
+            var proxiesHeaderIndex: Int?
+            var proxiesItemsEnd: Int?
+            var explicitProxies: [String] = []
+            var hasDynamicInclude = false
+
+            var i = 1
+            while i < blockLines.count {
+                let line = blockLines[i]
+                if line.hasPrefix("    type:") {
+                    groupType = decodeYAMLScalar(String(line.dropFirst("    type:".count))).lowercased()
+                } else if line == "    proxies:" || line.hasPrefix("    proxies: ") {
+                    proxiesHeaderIndex = i
+                    var j = i + 1
+                    while j < blockLines.count && blockLines[j].hasPrefix("      - ") {
+                        let itemRaw = String(blockLines[j].dropFirst("      - ".count))
+                        explicitProxies.append(decodeYAMLScalar(itemRaw))
+                        j += 1
+                    }
+                    proxiesItemsEnd = j
+                    i = j
+                    continue
+                } else if line == "    include-all: true" || line == "    include-all-proxies: true" {
+                    hasDynamicInclude = true
+                }
+                i += 1
+            }
+
+            let range: Range<Int>? = {
+                guard let header = proxiesHeaderIndex, let end = proxiesItemsEnd else { return nil }
+                return (header + 1)..<end
+            }()
+
+            blocks.append(ParsedGroupYAMLBlock(
+                name: name,
+                type: groupType,
+                lines: blockLines,
+                proxiesHeaderLineIndex: proxiesHeaderIndex,
+                proxiesItemRange: range,
+                explicitProxies: explicitProxies,
+                hasDynamicInclude: hasDynamicInclude
+            ))
+        }
+        return blocks
+    }
+
+    private nonisolated static func demoteAirportInfoProxies(
+        in members: [String],
+        groupNames: Set<String>
+    ) -> [String] {
+        var real: [String] = []
+        var info: [String] = []
+        var seen = Set<String>()
+        for member in members where seen.insert(member).inserted {
+            if !groupNames.contains(member) && !isVirtualActionName(member) && isAirportInfoProxyName(member) {
+                info.append(member)
+            } else {
+                real.append(member)
+            }
+        }
+        guard !real.isEmpty else { return members }
+        return real + info
+    }
+
+    private nonisolated static func moveMemberToFront(
+        _ target: String,
+        in members: [String],
+        groupNames: Set<String>
+    ) -> [String] {
+        let base = demoteAirportInfoProxies(in: members, groupNames: groupNames)
+        var result: [String] = [target]
+        result.reserveCapacity(base.count + 1)
+        for item in base where item != target {
+            result.append(item)
+        }
+        return result
+    }
+
+    nonisolated static func wouldCreateGroupCycle(
+        group: String,
+        candidate: String,
+        chosenFirstByGroup: [String: String]
+    ) -> Bool {
+        if group == candidate { return true }
+        var cursor = candidate
+        var visited: Set<String> = [group]
+        while !cursor.isEmpty {
+            if !visited.insert(cursor).inserted {
+                return cursor == group
+            }
+            guard let next = chosenFirstByGroup[cursor], !next.isEmpty else {
+                return false
+            }
+            cursor = next
+        }
+        return false
+    }
+
+    private nonisolated static func rewriteSubscriptionProxyGroupsYAML(
+        parsed: YGYAMLSubscriptionParseResult,
+        savedGroupSelections: [String: String]
+    ) throws -> String {
+        var blocks = parseGroupYAMLBlocks(parsed.proxyGroupsYAML)
+        guard !blocks.isEmpty else { return parsed.proxyGroupsYAML }
+
+        let allGroupNames = parsed.proxyGroupNames
+        let allStaticProxyNames = Set(parsed.proxies.map(\.proxyName))
+        let parsedGroupByName = Dictionary(uniqueKeysWithValues: parsed.proxyGroups.map { ($0.name, $0) })
+        let primaryGroup = parsed.primaryGroupName
+        let googleGroup = electGoogleAuthGroupName(in: parsed)
+
+        func isValidStaticTarget(_ target: String, for block: ParsedGroupYAMLBlock) -> Bool {
+            guard !target.isEmpty, target != block.name else { return false }
+            if block.explicitProxies.contains(target) {
+                return true
+            }
+            if block.hasDynamicInclude,
+               parsedGroupByName[block.name]?.proxies.contains(target) == true,
+               (allStaticProxyNames.contains(target) || allGroupNames.contains(target) || isVirtualActionName(target)) {
+                return true
+            }
+            return false
+        }
+
+        func firstRealDynamicCandidate(for block: ParsedGroupYAMLBlock) -> String? {
+            guard block.hasDynamicInclude,
+                  let preview = parsedGroupByName[block.name]?.proxies,
+                  !preview.isEmpty else {
+                return nil
+            }
+            let hasAnyInfoNode = preview.contains {
+                !allGroupNames.contains($0) && !isVirtualActionName($0) && isAirportInfoProxyName($0)
+            }
+            guard hasAnyInfoNode else { return nil }
+            return preview.first { candidate in
+                candidate != block.name
+                    && (allStaticProxyNames.contains(candidate) || allGroupNames.contains(candidate))
+                    && !isAirportInfoProxyName(candidate)
+            }
+        }
+
+        // Seed default first-hop mapping for cycle detection.
+        var chosenFirstByGroup: [String: String] = [:]
+        for block in blocks where !block.name.isEmpty {
+            let demoted = demoteAirportInfoProxies(in: block.explicitProxies, groupNames: allGroupNames)
+            if let first = demoted.first {
+                chosenFirstByGroup[block.name] = first
+            } else if let previewFirst = parsedGroupByName[block.name]?.proxies.first(where: {
+                !isAirportInfoProxyName($0)
+            }) {
+                chosenFirstByGroup[block.name] = previewFirst
+            }
+        }
+
+        var updatedExplicitProxies: [Int: [String]] = [:]
+
+        func applyChoice(at index: Int, preferredTarget: String?) {
+            let block = blocks[index]
+            let newList: [String]
+            if let target = preferredTarget, !target.isEmpty {
+                newList = moveMemberToFront(target, in: block.explicitProxies, groupNames: allGroupNames)
+                updatedExplicitProxies[index] = newList
+                chosenFirstByGroup[block.name] = target
+                return
+            }
+            if !block.explicitProxies.isEmpty {
+                let demoted = demoteAirportInfoProxies(in: block.explicitProxies, groupNames: allGroupNames)
+                if demoted != block.explicitProxies {
+                    updatedExplicitProxies[index] = demoted
+                }
+                if let first = demoted.first {
+                    chosenFirstByGroup[block.name] = first
+                }
+            } else if let fallbackReal = firstRealDynamicCandidate(for: block) {
+                updatedExplicitProxies[index] = [fallbackReal]
+                chosenFirstByGroup[block.name] = fallbackReal
+            }
+        }
+
+        func isSelectBlock(_ block: ParsedGroupYAMLBlock) -> Bool {
+            block.type == "select" || block.type == "selector"
+        }
+
+        var processedIndices = Set<Int>()
+
+        // Phase 1: Primary group first so downstream Google/AI/YouTube/Scholar groups can align with it.
+        var primaryEffectiveFirst: String?
+        if let primaryIdx = blocks.firstIndex(where: { $0.name == primaryGroup }) {
+            let block = blocks[primaryIdx]
+            if isSelectBlock(block) {
+                let saved = savedGroupSelections[primaryGroup]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let chosen = (saved.flatMap { isValidStaticTarget($0, for: block) ? $0 : nil })
+                applyChoice(at: primaryIdx, preferredTarget: chosen)
+                processedIndices.insert(primaryIdx)
+            }
+            primaryEffectiveFirst = chosenFirstByGroup[primaryGroup]
+        }
+
+        // Phase 2: Dedicated Google group (if distinct from primaryGroup).
+        var googleHasExplicitSelection = false
+        var googleEffectiveFirst: String?
+        if let gName = googleGroup, gName != primaryGroup,
+           let googleIdx = blocks.firstIndex(where: { $0.name == gName }) {
+            let block = blocks[googleIdx]
+            if isSelectBlock(block) {
+                let saved = savedGroupSelections[gName]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let saved, isValidStaticTarget(saved, for: block) {
+                    applyChoice(at: googleIdx, preferredTarget: saved)
+                    googleHasExplicitSelection = true
+                } else {
+                    let candidates = [primaryGroup, primaryEffectiveFirst].compactMap { $0 }
+                    let aligned = candidates.first { candidate in
+                        !isVirtualActionName(candidate)
+                            && !isAirportInfoProxyName(candidate)
+                            && isValidStaticTarget(candidate, for: block)
+                            && !wouldCreateGroupCycle(group: gName, candidate: candidate, chosenFirstByGroup: chosenFirstByGroup)
+                    }
+                    applyChoice(at: googleIdx, preferredTarget: aligned)
+                }
+                processedIndices.insert(googleIdx)
+            }
+            googleEffectiveFirst = chosenFirstByGroup[gName]
+        }
+
+        // Phase 3: Remaining select groups.
+        for idx in blocks.indices where !processedIndices.contains(idx) {
+            let block = blocks[idx]
+            guard !block.name.isEmpty, isSelectBlock(block) else { continue }
+
+            let saved = savedGroupSelections[block.name]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let saved, isValidStaticTarget(saved, for: block) {
+                applyChoice(at: idx, preferredTarget: saved)
+                continue
+            }
+
+            if isGoogleEcosystemGroupName(block.name) {
+                let candidates: [String]
+                if let gName = googleGroup, googleHasExplicitSelection, isStrictGoogleAccountGroupName(block.name) {
+                    candidates = [gName, googleEffectiveFirst, primaryGroup, primaryEffectiveFirst].compactMap { $0 }
+                } else {
+                    candidates = [primaryGroup, primaryEffectiveFirst, googleGroup].compactMap { $0 }
+                }
+                let aligned = candidates.first { candidate in
+                    !isVirtualActionName(candidate)
+                        && !isAirportInfoProxyName(candidate)
+                        && isValidStaticTarget(candidate, for: block)
+                        && !wouldCreateGroupCycle(group: block.name, candidate: candidate, chosenFirstByGroup: chosenFirstByGroup)
+                }
+                applyChoice(at: idx, preferredTarget: aligned)
+            } else {
+                applyChoice(at: idx, preferredTarget: nil)
+            }
+        }
+
+        // Apply rewritten `proxies:` sections back to each YAML block while preserving all other fields verbatim.
+        for (idx, newMembers) in updatedExplicitProxies {
+            var blockLines = blocks[idx].lines
+            let formattedItems = try newMembers.map { "      - \(try yamlQuote($0))" }
+            if let headerIdx = blocks[idx].proxiesHeaderLineIndex,
+               let itemRange = blocks[idx].proxiesItemRange {
+                blockLines[headerIdx] = "    proxies:"
+                blockLines.replaceSubrange(itemRange, with: formattedItems)
+            } else {
+                let insertAfter = blockLines.firstIndex(where: { $0.hasPrefix("    type:") }) ?? 0
+                let insertPos = min(insertAfter + 1, blockLines.count)
+                blockLines.insert(contentsOf: ["    proxies:"] + formattedItems, at: insertPos)
+            }
+            blocks[idx].lines = blockLines
+        }
+
+        return blocks.flatMap(\.lines).joined(separator: "\n")
     }
 
     private nonisolated static func formatCustomRulesForSubscription(
@@ -2321,9 +2956,16 @@ final class YGMihomoEngine {
         return "\(trimmed),no-resolve"
     }
 
-    /// Derives a top-priority DIRECT rule and optional fake-ip-filter host only for local/private
-    /// control-plane endpoints (localhost, *.local, loopback/RFC1918/ULA/link-local IPs).
-    /// Public control-plane hosts (such as *.workers.dev) return nil so they follow normal proxy routing.
+    /// Built-in custom control-plane domains that are directly reachable in mainland China
+    /// and should bypass proxy & fake-ip so account sync stays reachable during node switches.
+    /// NOTE: `*.workers.dev` is intentionally excluded because it is DNS-poisoned in mainland China
+    /// and must remain routable through the proxy as a fallback endpoint.
+    nonisolated static let defaultDirectControlPlaneHosts: [String] = [
+        "vpn.zelya.ai"
+    ]
+
+    /// Derives a top-priority DIRECT rule and optional fake-ip-filter host for control-plane endpoints
+    /// (directly reachable custom domains, localhost, *.local, and private/loopback IPs; excludes `*.workers.dev`).
     nonisolated static func controlPlaneDirectRule(for serverURL: String) -> (rule: String, fakeIPFilterHost: String?)? {
         let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -2344,11 +2986,32 @@ final class YGMihomoEngine {
             guard isPrivateOrLoopbackIPv6(v6) else { return nil }
             return ("IP-CIDR6,\(cleanHost)/128,DIRECT,no-resolve", nil)
         }
-        guard isValidDomainHostname(cleanHost),
-              cleanHost == "localhost" || cleanHost.hasSuffix(".local") else {
+        if cleanHost == "workers.dev" || cleanHost.hasSuffix(".workers.dev") {
+            return nil
+        }
+        guard isValidDomainHostname(cleanHost) else {
             return nil
         }
         return ("DOMAIN,\(cleanHost),DIRECT", cleanHost)
+    }
+
+    /// Returns deduplicated top-priority DIRECT rules and fake-ip-filter hosts for both the active
+    /// `controlPlaneURL` (when directly reachable) and built-in direct control-plane domains (`vpn.zelya.ai`).
+    nonisolated static func controlPlaneDirectRules(for serverURL: String?) -> [(rule: String, fakeIPFilterHost: String?)] {
+        var entries: [(rule: String, fakeIPFilterHost: String?)] = []
+        var seenRules = Set<String>()
+        if let serverURL, let entry = controlPlaneDirectRule(for: serverURL) {
+            if seenRules.insert(entry.rule).inserted {
+                entries.append(entry)
+            }
+        }
+        for host in defaultDirectControlPlaneHosts {
+            let rule = "DOMAIN,\(host),DIRECT"
+            if seenRules.insert(rule).inserted {
+                entries.append((rule: rule, fakeIPFilterHost: host))
+            }
+        }
+        return entries
     }
 
     private nonisolated static func isPrivateOrLoopbackIPv4(_ address: IPv4Address) -> Bool {
@@ -2761,6 +3424,151 @@ final class YGMihomoEngine {
         }
     }
 
+    private struct MihomoConnectionsEnvelope: Decodable {
+        struct ConnectionItem: Decodable {
+            let id: String?
+            let chains: [String]?
+        }
+
+        let connections: [ConnectionItem]?
+    }
+
+    /// Parses Mihomo `GET /connections` JSON and returns unique non-empty connection IDs
+    /// whose `chains` array contains the exact proxy group name.
+    nonisolated static func connectionIDsMatchingGroup(
+        _ group: String,
+        from connectionsJSON: Data
+    ) -> [String] {
+        guard !group.isEmpty else { return [] }
+        return connectionIDsMatchingGroups([group], from: connectionsJSON)
+    }
+
+    /// Parses Mihomo `GET /connections` JSON and returns unique non-empty connection IDs
+    /// whose `chains` array contains at least one of the exact proxy group names.
+    nonisolated static func connectionIDsMatchingGroups(
+        _ groups: Set<String>,
+        from connectionsJSON: Data
+    ) -> [String] {
+        let validGroups = groups.filter { !$0.isEmpty }
+        guard !validGroups.isEmpty,
+              !connectionsJSON.isEmpty,
+              let envelope = try? JSONDecoder().decode(MihomoConnectionsEnvelope.self, from: connectionsJSON),
+              let connections = envelope.connections,
+              !connections.isEmpty else {
+            return []
+        }
+        var seen = Set<String>()
+        var matchedIDs: [String] = []
+        matchedIDs.reserveCapacity(connections.count)
+        for item in connections {
+            guard let rawID = item.id else { continue }
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty,
+                  let chains = item.chains,
+                  chains.contains(where: { validGroups.contains($0) }),
+                  seen.insert(id).inserted else {
+                continue
+            }
+            matchedIDs.append(id)
+        }
+        return matchedIDs
+    }
+
+    private nonisolated static func closeSingleConnection(
+        socketPath: String,
+        id: String
+    ) async -> String? {
+        guard id != ".", id != ".." else {
+            return "\(id): invalid connection id"
+        }
+        let encodedID = encodePathSegment(id)
+        do {
+            let response = try await unixHTTPRequest(
+                socketPath: socketPath,
+                method: "DELETE",
+                path: "/connections/\(encodedID)",
+                body: nil,
+                timeout: 3.0
+            )
+            if (200...299).contains(response.statusCode) || response.statusCode == 404 {
+                return nil
+            }
+            return "\(id): HTTP \(response.statusCode)"
+        } catch {
+            return "\(id): \(error.localizedDescription)"
+        }
+    }
+
+    /// Closes only active proxied connections whose `chains` pass through `group`
+    /// via `GET /connections` followed by per-connection `DELETE /connections/{id}`.
+    /// Never falls back to global `DELETE /connections` on error.
+    nonisolated static func closeConnections(
+        socketPath: String,
+        matchingGroup group: String
+    ) async -> String? {
+        guard !group.isEmpty else { return nil }
+        return await closeConnections(socketPath: socketPath, matchingGroups: [group])
+    }
+
+    nonisolated static func closeConnections(
+        socketPath: String,
+        matchingGroups groups: Set<String>
+    ) async -> String? {
+        let validGroups = groups.filter { !$0.isEmpty }
+        guard !validGroups.isEmpty else { return nil }
+
+        let listResponse: HTTPResponse
+        do {
+            listResponse = try await unixHTTPRequest(
+                socketPath: socketPath,
+                method: "GET",
+                path: "/connections",
+                body: nil,
+                timeout: 3.0
+            )
+        } catch {
+            return "GET /connections failed: \(error.localizedDescription)"
+        }
+        guard (200...299).contains(listResponse.statusCode) else {
+            return "GET /connections returned HTTP \(listResponse.statusCode)"
+        }
+
+        let matchedIDs = connectionIDsMatchingGroups(validGroups, from: listResponse.body)
+        guard !matchedIDs.isEmpty else { return nil }
+
+        let maxConcurrency = 8
+        let failures = await withTaskGroup(of: String?.self, returning: [String].self) { taskGroup in
+            var nextIndex = 0
+            let initialCount = min(maxConcurrency, matchedIDs.count)
+            for _ in 0..<initialCount {
+                let id = matchedIDs[nextIndex]
+                nextIndex += 1
+                taskGroup.addTask {
+                    await closeSingleConnection(socketPath: socketPath, id: id)
+                }
+            }
+            var errors: [String] = []
+            while let maybeError = await taskGroup.next() {
+                if let err = maybeError {
+                    errors.append(err)
+                }
+                if nextIndex < matchedIDs.count {
+                    let upcoming = matchedIDs[nextIndex]
+                    nextIndex += 1
+                    taskGroup.addTask {
+                        await closeSingleConnection(socketPath: socketPath, id: upcoming)
+                    }
+                }
+            }
+            return errors
+        }
+
+        guard !failures.isEmpty else { return nil }
+        let preview = failures.prefix(3).joined(separator: "; ")
+        let suffix = failures.count > 3 ? "; ... (\(failures.count) total)" : ""
+        return "DELETE /connections/{id} failed for \(failures.count)/\(matchedIDs.count) connection(s): \(preview)\(suffix)"
+    }
+
     private nonisolated static func patchMihomoMode(socketPath: String, mode: String) async throws {
         let mihomoMode: String
         switch mode {
@@ -2781,12 +3589,13 @@ final class YGMihomoEngine {
         }
     }
 
+    @discardableResult
     private nonisolated static func replaySavedGroupSelections(
         socketPath: String,
         parsed: YGYAMLSubscriptionParseResult,
         selections: [String: String]
-    ) async {
-        guard !selections.isEmpty else { return }
+    ) async -> Set<String> {
+        guard !selections.isEmpty else { return [] }
         let selectableGroups = Set(
             parsed.proxyGroups
                 .filter {
@@ -2798,14 +3607,26 @@ final class YGMihomoEngine {
         let pairs = selections.filter { group, proxy in
             !proxy.isEmpty && selectableGroups.contains(group)
         }
-        guard !pairs.isEmpty else { return }
+        guard !pairs.isEmpty else { return [] }
 
-        await withTaskGroup(of: Void.self) { group in
+        return await withTaskGroup(of: String?.self, returning: Set<String>.self) { group in
             for (groupName, proxyName) in pairs {
                 group.addTask {
-                    try? await putProxySelection(socketPath: socketPath, group: groupName, proxy: proxyName)
+                    do {
+                        try await putProxySelection(socketPath: socketPath, group: groupName, proxy: proxyName)
+                        return groupName
+                    } catch {
+                        return nil
+                    }
                 }
             }
+            var applied = Set<String>()
+            for await succeeded in group {
+                if let succeeded {
+                    applied.insert(succeeded)
+                }
+            }
+            return applied
         }
     }
 
@@ -2837,7 +3658,10 @@ final class YGMihomoEngine {
                 continue
             }
             guard let rawAll = item.all, !rawAll.isEmpty else { continue }
-            let visibleAll = rawAll.filter { $0 != internalDNSProxyGroupName }
+            var seenVisible = Set<String>()
+            let visibleAll = rawAll.filter { candidate in
+                candidate != internalDNSProxyGroupName && seenVisible.insert(candidate).inserted
+            }
             guard !visibleAll.isEmpty else { continue }
             var memberDelays: [String: Int] = [:]
             memberDelays.reserveCapacity(visibleAll.count)

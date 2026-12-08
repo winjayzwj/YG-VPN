@@ -1,3 +1,4 @@
+import CFNetwork
 import Darwin
 import Foundation
 import Security
@@ -803,12 +804,69 @@ enum YGDeviceIdentity {
 // MARK: - Auth Client
 
 final class YGAuthClient: Sendable {
-    static let defaultServerURL = "https://yg-vpn.juvymark1.workers.dev"
+    static let defaultServerURL = "https://vpn.zelya.ai"
+    static let legacyDefaultServerURL = "https://yg-vpn.juvymark1.workers.dev"
     static let serverURLDefaultsKey = "ygAuthServerURL"
     static let rememberedIdentifierDefaultsKey = "ygAuthRememberedIdentifier"
     static let rememberAccountDefaultsKey = "ygAuthRememberAccount"
     static let autoSyncDefaultsKey = "ygAuthAutoSyncOnLaunch"
     private static let sessionAccount = "auth-session"
+
+    static let directRequestTimeout: TimeInterval = 8
+    static let proxyRequestTimeout: TimeInterval = 10
+
+    enum ControlPlaneTransport: Equatable, Sendable {
+        case direct
+        case systemProxy
+    }
+
+    enum ControlPlaneFallbackPolicy: Equatable, Sendable {
+        /// Retries most transport errors (including timeouts and connection resets).
+        /// Safe for idempotent reads (GET/HEAD/OPTIONS) and login/logout.
+        case full
+        /// Retries only pre-connect / DNS / TLS handshake errors where the request body
+        /// could not have been delivered to the server. Required for non-idempotent writes.
+        case preConnectOnly
+    }
+
+    struct ControlPlaneRequestAttempt: Equatable, Sendable {
+        let baseURL: String
+        let transport: ControlPlaneTransport
+    }
+
+    struct ControlPlaneDownloadAttempt: Equatable, Sendable {
+        let url: URL
+        let transport: ControlPlaneTransport
+    }
+
+    static func makeDirectSessionConfiguration(
+        requestTimeout: TimeInterval = directRequestTimeout,
+        resourceTimeout: TimeInterval = 12
+    ) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.waitsForConnectivity = false
+        // Empty proxy dictionary forces direct connections and bypasses any stale or broken system proxy.
+        config.connectionProxyDictionary = [:]
+        return config
+    }
+
+    static func makeSystemProxySessionConfiguration(
+        requestTimeout: TimeInterval = proxyRequestTimeout,
+        resourceTimeout: TimeInterval = 18
+    ) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.waitsForConnectivity = false
+        // Keep nil so macOS CFNetwork inherits active system HTTP/HTTPS/SOCKS proxy settings.
+        config.connectionProxyDictionary = nil
+        return config
+    }
+
+    private static let sharedDirectSession = URLSession(configuration: makeDirectSessionConfiguration())
+    private static let sharedStandardSession = URLSession(configuration: makeSystemProxySessionConfiguration())
 
     let service: String
     private let directSession: URLSession
@@ -816,35 +874,37 @@ final class YGAuthClient: Sendable {
 
     init(service: String) {
         self.service = service
-
-        let directConfig = URLSessionConfiguration.ephemeral
-        directConfig.timeoutIntervalForRequest = 15
-        directConfig.timeoutIntervalForResource = 25
-        directConfig.waitsForConnectivity = false
-        directConfig.connectionProxyDictionary = [:]
-        self.directSession = URLSession(configuration: directConfig)
-
-        let stdConfig = URLSessionConfiguration.ephemeral
-        stdConfig.timeoutIntervalForRequest = 15
-        stdConfig.timeoutIntervalForResource = 25
-        stdConfig.waitsForConnectivity = false
-        stdConfig.connectionProxyDictionary = [
-            kCFNetworkProxiesExceptionsList as String: ["127.0.0.1", "localhost", "::1", "*.local"]
-        ]
-        self.standardSession = URLSession(configuration: stdConfig)
+        self.directSession = Self.sharedDirectSession
+        self.standardSession = Self.sharedStandardSession
     }
 
     // MARK: - UserDefaults Preferences
 
-    static var savedServerURL: String {
-        get {
-            let stored = UserDefaults.standard.string(forKey: serverURLDefaultsKey) ?? defaultServerURL
-            return (try? normalizeServerURL(stored)) ?? defaultServerURL
+    static func resolvedSavedServerURL(in defaults: UserDefaults = .standard) -> String {
+        let stored = defaults.string(forKey: serverURLDefaultsKey) ?? defaultServerURL
+        guard let normalized = try? normalizeServerURL(stored) else {
+            return defaultServerURL
         }
+        if isLegacyDefaultServerURL(normalized) {
+            defaults.set(defaultServerURL, forKey: serverURLDefaultsKey)
+            return defaultServerURL
+        }
+        return normalized
+    }
+
+    @discardableResult
+    static func saveServerURL(_ raw: String, in defaults: UserDefaults = .standard) -> String? {
+        guard let canonical = try? canonicalServerURL(for: raw) else {
+            return nil
+        }
+        defaults.set(canonical, forKey: serverURLDefaultsKey)
+        return canonical
+    }
+
+    static var savedServerURL: String {
+        get { resolvedSavedServerURL(in: .standard) }
         set {
-            if let normalized = try? normalizeServerURL(newValue) {
-                UserDefaults.standard.set(normalized, forKey: serverURLDefaultsKey)
-            }
+            _ = saveServerURL(newValue, in: .standard)
         }
     }
 
@@ -897,6 +957,308 @@ final class YGAuthClient: Sendable {
             result.removeLast()
         }
         return result
+    }
+
+    private static func matchesControlPlaneOrigin(_ raw: String, expectedHost: String) -> Bool {
+        guard let normalized = try? normalizeServerURL(raw),
+              let components = URLComponents(string: normalized),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == expectedHost else {
+            return false
+        }
+        if let port = components.port, port != 443 {
+            return false
+        }
+        let path = components.path
+        guard path.isEmpty || path == "/",
+              components.query == nil,
+              components.fragment == nil else {
+            return false
+        }
+        return true
+    }
+
+    static func isPrimaryDefaultServerURL(_ raw: String) -> Bool {
+        matchesControlPlaneOrigin(raw, expectedHost: "vpn.zelya.ai")
+    }
+
+    static func isLegacyDefaultServerURL(_ raw: String) -> Bool {
+        matchesControlPlaneOrigin(raw, expectedHost: "yg-vpn.juvymark1.workers.dev")
+    }
+
+    static func migrateLegacyServerURL(_ raw: String) -> String {
+        guard isLegacyDefaultServerURL(raw) else {
+            return raw
+        }
+        return defaultServerURL
+    }
+
+    static func canonicalServerURL(for raw: String) throws -> String {
+        let normalized = try normalizeServerURL(raw)
+        return migrateLegacyServerURL(normalized)
+    }
+
+    @discardableResult
+    static func migrateLegacyServerURLIfNeeded(_ session: inout YGAuthSession) -> Bool {
+        let migrated = migrateLegacyServerURL(session.serverURL)
+        guard migrated != session.serverURL else { return false }
+        session.serverURL = migrated
+        return true
+    }
+
+    static func alternateControlPlaneBaseURL(for raw: String) -> String? {
+        if isPrimaryDefaultServerURL(raw) {
+            return legacyDefaultServerURL
+        }
+        if isLegacyDefaultServerURL(raw) {
+            return defaultServerURL
+        }
+        return nil
+    }
+
+    static func alternateControlPlaneURL(for url: URL) -> URL? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              let host = components.host?.lowercased() else {
+            return nil
+        }
+        if let port = components.port, port != 443 {
+            return nil
+        }
+        if host == "vpn.zelya.ai" {
+            components.host = "yg-vpn.juvymark1.workers.dev"
+            return components.url
+        }
+        if host == "yg-vpn.juvymark1.workers.dev" {
+            components.host = "vpn.zelya.ai"
+            return components.url
+        }
+        return nil
+    }
+
+    static func isLocalHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "127.0.0.1"
+            || lower == "localhost"
+            || lower == "::1"
+            || lower == "[::1]"
+            || lower.hasSuffix(".local")
+    }
+
+    static func hasActiveSystemProxy(settings: [AnyHashable: Any]? = nil) -> Bool {
+        let resolvedSettings: [AnyHashable: Any]
+        if let settings {
+            resolvedSettings = settings
+        } else if let unmanaged = CFNetworkCopySystemProxySettings(),
+                  let dict = unmanaged.takeRetainedValue() as? [AnyHashable: Any] {
+            resolvedSettings = dict
+        } else {
+            return false
+        }
+
+        func value(for key: CFString) -> Any? {
+            if let direct = resolvedSettings[key as String] {
+                return direct
+            }
+            return resolvedSettings[key]
+        }
+
+        func isEnabled(_ key: CFString) -> Bool {
+            guard let raw = value(for: key) else { return false }
+            if let boolVal = raw as? Bool { return boolVal }
+            if let intVal = raw as? Int { return intVal != 0 }
+            if let numVal = raw as? NSNumber { return numVal.intValue != 0 }
+            return false
+        }
+
+        func hasNonEmptyString(_ key: CFString) -> Bool {
+            guard let raw = value(for: key) as? String else { return false }
+            return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        if isEnabled(kCFNetworkProxiesHTTPEnable) && hasNonEmptyString(kCFNetworkProxiesHTTPProxy) {
+            return true
+        }
+        if isEnabled(kCFNetworkProxiesHTTPSEnable) && hasNonEmptyString(kCFNetworkProxiesHTTPSProxy) {
+            return true
+        }
+        if isEnabled(kCFNetworkProxiesSOCKSEnable) && hasNonEmptyString(kCFNetworkProxiesSOCKSProxy) {
+            return true
+        }
+        if isEnabled(kCFNetworkProxiesProxyAutoConfigEnable)
+            && (hasNonEmptyString(kCFNetworkProxiesProxyAutoConfigURLString)
+                || hasNonEmptyString(kCFNetworkProxiesProxyAutoConfigJavaScript)) {
+            return true
+        }
+        if isEnabled(kCFNetworkProxiesProxyAutoDiscoveryEnable) {
+            return true
+        }
+        return false
+    }
+
+    static func requestAttempts(
+        for baseURL: String,
+        includeSystemProxy: Bool = hasActiveSystemProxy()
+    ) throws -> [ControlPlaneRequestAttempt] {
+        let normalized = try normalizeServerURL(baseURL)
+        guard let components = URLComponents(string: normalized),
+              let host = components.host, !host.isEmpty else {
+            throw YGAuthError.invalidServerURL
+        }
+        if isLocalHost(host) {
+            return [ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct)]
+        }
+        var attempts: [ControlPlaneRequestAttempt] = [
+            ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct)
+        ]
+        if includeSystemProxy {
+            attempts.append(ControlPlaneRequestAttempt(baseURL: normalized, transport: .systemProxy))
+        }
+        if let alternate = alternateControlPlaneBaseURL(for: normalized) {
+            attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .direct))
+            if includeSystemProxy {
+                attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .systemProxy))
+            }
+        }
+        return attempts
+    }
+
+    static func downloadAttempts(
+        for url: URL,
+        includeSystemProxy: Bool = hasActiveSystemProxy()
+    ) -> [ControlPlaneDownloadAttempt] {
+        if let host = url.host, isLocalHost(host) {
+            return [ControlPlaneDownloadAttempt(url: url, transport: .direct)]
+        }
+        var attempts: [ControlPlaneDownloadAttempt] = [
+            ControlPlaneDownloadAttempt(url: url, transport: .direct)
+        ]
+        if includeSystemProxy {
+            attempts.append(ControlPlaneDownloadAttempt(url: url, transport: .systemProxy))
+        }
+        if let alternate = alternateControlPlaneURL(for: url) {
+            attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .direct))
+            if includeSystemProxy {
+                attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .systemProxy))
+            }
+        }
+        return attempts
+    }
+
+    static func defaultFallbackPolicy(forMethod method: String) -> ControlPlaneFallbackPolicy {
+        switch method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "GET", "HEAD", "OPTIONS":
+            return .full
+        default:
+            return .preConnectOnly
+        }
+    }
+
+    static func shouldFallback(for error: URLError) -> Bool {
+        shouldFallback(for: error, policy: .full)
+    }
+
+    static func shouldFallback(for error: URLError, policy: ControlPlaneFallbackPolicy) -> Bool {
+        switch policy {
+        case .full:
+            switch error.code {
+            case .cancelled, .userCancelledAuthentication, .badURL, .unsupportedURL:
+                return false
+            default:
+                return true
+            }
+        case .preConnectOnly:
+            switch error.code {
+            case .cannotFindHost,
+                 .dnsLookupFailed,
+                 .cannotConnectToHost,
+                 .notConnectedToInternet,
+                 .internationalRoamingOff,
+                 .callIsActive,
+                 .dataNotAllowed,
+                 .secureConnectionFailed,
+                 .serverCertificateHasBadDate,
+                 .serverCertificateUntrusted,
+                 .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid,
+                 .clientCertificateRejected,
+                 .clientCertificateRequired,
+                 .cannotLoadFromNetwork:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    static func executeWithFallback<Response>(
+        attempts: [ControlPlaneRequestAttempt],
+        policy: ControlPlaneFallbackPolicy = .full,
+        perform: (ControlPlaneRequestAttempt) async throws -> Response
+    ) async throws -> Response {
+        var lastError: Error?
+        for attempt in attempts {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            do {
+                return try await perform(attempt)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError {
+                if urlError.code == .cancelled || Task.isCancelled {
+                    throw CancellationError()
+                }
+                lastError = urlError
+                if shouldFallback(for: urlError, policy: policy) {
+                    continue
+                }
+                throw urlError
+            } catch {
+                throw error
+            }
+        }
+        throw lastError ?? URLError(.cannotConnectToHost)
+    }
+
+    static func sendControlPlaneData(
+        baseURL: String,
+        path: String,
+        method: String = "GET",
+        bearerToken: String? = nil,
+        bodyData: Data? = nil,
+        cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
+        fallbackPolicy: ControlPlaneFallbackPolicy? = nil,
+        includeSystemProxy: Bool = hasActiveSystemProxy(),
+        directSession: URLSession = sharedDirectSession,
+        standardSession: URLSession = sharedStandardSession
+    ) async throws -> (Data, HTTPURLResponse) {
+        let attempts = try requestAttempts(for: baseURL, includeSystemProxy: includeSystemProxy)
+        let resolvedPolicy = fallbackPolicy ?? defaultFallbackPolicy(forMethod: method)
+        return try await executeWithFallback(attempts: attempts, policy: resolvedPolicy) { attempt in
+            guard let url = URL(string: attempt.baseURL + path) else {
+                throw YGAuthError.invalidServerURL
+            }
+            var request = URLRequest(url: url)
+            request.httpMethod = method
+            request.cachePolicy = cachePolicy
+            request.timeoutInterval = attempt.transport == .direct ? directRequestTimeout : proxyRequestTimeout
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let bearerToken, !bearerToken.isEmpty {
+                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            }
+            if let bodyData {
+                request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                request.httpBody = bodyData
+            }
+
+            let activeSession = attempt.transport == .direct ? directSession : standardSession
+            let (data, response) = try await activeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            return (data, http)
+        }
     }
 
     static func displayHost(for rawURL: String) -> String {
@@ -989,7 +1351,13 @@ final class YGAuthClient: Sendable {
         guard status == errSecSuccess, let data = item as? Data else {
             return nil
         }
-        return try? JSONDecoder().decode(YGAuthSession.self, from: data)
+        guard var session = try? JSONDecoder().decode(YGAuthSession.self, from: data) else {
+            return nil
+        }
+        if Self.migrateLegacyServerURLIfNeeded(&session) {
+            try? saveSession(session)
+        }
+        return session
     }
 
     func saveSession(_ session: YGAuthSession) throws {
@@ -1021,7 +1389,7 @@ final class YGAuthClient: Sendable {
         password: String,
         remember: Bool
     ) async throws -> YGAuthSession {
-        let normalizedURL = try Self.normalizeServerURL(serverURL)
+        let normalizedURL = try Self.canonicalServerURL(for: serverURL)
         let cleanIdentifier = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanIdentifier.isEmpty, !password.isEmpty else {
             throw YGAuthError.missingCredentials
@@ -1054,7 +1422,8 @@ final class YGAuthClient: Sendable {
             path: "/api/v1/auth/login",
             method: "POST",
             bearerToken: nil,
-            body: body
+            body: body,
+            fallbackPolicy: .full
         )
         guard (200...299).contains(status) else {
             throw Self.mapHTTPError(status: status, data: data)
@@ -1277,7 +1646,7 @@ final class YGAuthClient: Sendable {
         timeout: TimeInterval = 1.2
     ) {
         guard !session.accessToken.isEmpty,
-              let baseURL = try? Self.normalizeServerURL(session.serverURL),
+              let baseURL = try? Self.canonicalServerURL(for: session.serverURL),
               let url = URL(string: baseURL + "/api/v1/client/traffic") else {
             return
         }
@@ -1301,7 +1670,8 @@ final class YGAuthClient: Sendable {
         request.httpBody = bodyData
 
         let semaphore = DispatchSemaphore(value: 0)
-        let task = self.session(for: url).dataTask(with: request) { _, _, _ in
+        // Prefer direct connection on terminate since VPN/system proxy is typically tearing down.
+        let task = self.directSession.dataTask(with: request) { _, _, _ in
             semaphore.signal()
         }
         task.resume()
@@ -1328,14 +1698,15 @@ final class YGAuthClient: Sendable {
     }
 
     func logout(session: YGAuthSession) async {
-        if let normalizedURL = try? Self.normalizeServerURL(session.serverURL),
+        if let normalizedURL = try? Self.canonicalServerURL(for: session.serverURL),
            !session.accessToken.isEmpty {
             _ = try? await sendRaw(
                 baseURL: normalizedURL,
                 path: "/api/v1/auth/logout",
                 method: "POST",
                 bearerToken: session.accessToken,
-                bodyData: nil
+                bodyData: nil,
+                fallbackPolicy: .full
             )
         }
         clearSession()
@@ -1349,7 +1720,7 @@ final class YGAuthClient: Sendable {
         method: String,
         bodyData: Data? = nil
     ) async throws -> (session: YGAuthSession, data: Data, status: Int) {
-        let baseURL = try Self.normalizeServerURL(session.serverURL)
+        let baseURL = try Self.canonicalServerURL(for: session.serverURL)
         let (firstData, firstStatus) = try await sendRaw(
             baseURL: baseURL,
             path: path,
@@ -1448,20 +1819,13 @@ final class YGAuthClient: Sendable {
 
     // MARK: - Low-level HTTP Helpers
 
-    private func session(for url: URL) -> URLSession {
-        guard let host = url.host?.lowercased() else { return standardSession }
-        if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]" || host.hasSuffix(".local") {
-            return directSession
-        }
-        return standardSession
-    }
-
     private func sendJSON<T: Encodable>(
         baseURL: String,
         path: String,
         method: String,
         bearerToken: String?,
-        body: T
+        body: T,
+        fallbackPolicy: ControlPlaneFallbackPolicy? = nil
     ) async throws -> (Data, Int) {
         let encoded = try JSONEncoder().encode(body)
         return try await sendRaw(
@@ -1469,7 +1833,8 @@ final class YGAuthClient: Sendable {
             path: path,
             method: method,
             bearerToken: bearerToken,
-            bodyData: encoded
+            bodyData: encoded,
+            fallbackPolicy: fallbackPolicy
         )
     }
 
@@ -1478,40 +1843,23 @@ final class YGAuthClient: Sendable {
         path: String,
         method: String,
         bearerToken: String?,
-        bodyData: Data?
+        bodyData: Data?,
+        fallbackPolicy: ControlPlaneFallbackPolicy? = nil
     ) async throws -> (Data, Int) {
-        guard let url = URL(string: baseURL + path) else {
-            throw YGAuthError.invalidServerURL
-        }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        request.timeoutInterval = 15
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let bearerToken, !bearerToken.isEmpty {
-            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-        }
-        if let bodyData {
-            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            request.httpBody = bodyData
-        }
-
         do {
-            let (data, response) = try await session(for: url).data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw YGAuthError.serverUnreachable
-            }
+            let (data, http) = try await Self.sendControlPlaneData(
+                baseURL: baseURL,
+                path: path,
+                method: method,
+                bearerToken: bearerToken,
+                bodyData: bodyData,
+                fallbackPolicy: fallbackPolicy,
+                directSession: directSession,
+                standardSession: standardSession
+            )
             return (data, http.statusCode)
         } catch let authError as YGAuthError {
             throw authError
-        } catch let urlError as URLError {
-            switch urlError.code {
-            case .cannotConnectToHost, .timedOut, .notConnectedToInternet, .cannotFindHost,
-                 .networkConnectionLost, .dnsLookupFailed, .secureConnectionFailed,
-                 .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot:
-                throw YGAuthError.serverUnreachable
-            default:
-                throw YGAuthError.serverUnreachable
-            }
         } catch {
             throw YGAuthError.serverUnreachable
         }

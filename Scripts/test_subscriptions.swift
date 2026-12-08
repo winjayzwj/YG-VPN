@@ -239,6 +239,22 @@ struct TestSubscriptionsRunner {
                 )
             }
 
+            try await run("YGMihomoEngine: airport info demotion, Google auth group election, anti-drift group rewrite & AI clients6 isolation") {
+                try await testAntiDriftOrderingAndGoogleAuthIsolation(
+                    tempRoot: tempRoot,
+                    scriptURL: scriptURL,
+                    mihomoURL: mihomoURL
+                )
+            }
+
+            try await run("YGMihomoEngine: scoped connection closing (connectionIDsMatchingGroup / closeConnections) & selected cache owner token") {
+                try await testScopedConnectionIsolationAndCacheOwnerToken()
+            }
+
+            try await run("YGSubscriptionStore.subscriptionUpdateRequiresReconnect: pseudo-info rename, rules/rule-providers, selected node & cold-start disk diff") {
+                try await testSubscriptionUpdateRequiresReconnect(tempRoot: tempRoot, scriptURL: scriptURL)
+            }
+
             print("\n=== Subscriptions & Engine 离线测试全部 \(passed) 项 PASS ===")
         } catch {
             fputs("[FAIL] \(error)\n", stderr)
@@ -925,8 +941,10 @@ struct TestSubscriptionsRunner {
             runtimeDir: runtimeDir
         )
 
-        // C1: Clash-equivalent fast UDP DNS, sniffer, tcp-concurrent, no blocking tunneled fallback, and no forced public control-plane DIRECT
-        try expect(renderedA.contains("tcp-concurrent: true"), "C1: tcp-concurrent must be enabled")
+        // C1: Clash-equivalent fast UDP DNS, sniffer, tcp-concurrent disabled (prevents IPv4/IPv6 race drift for Google sessions),
+        // custom direct control-plane domain allowed DIRECT, while *.workers.dev stays routable via proxy
+        try expect(renderedA.contains("tcp-concurrent: false"), "C1: tcp-concurrent must be disabled to avoid exit IP drift")
+        try expect(renderedA.contains("store-selected: true"), "C1: subscription mode must persist selected proxies")
         try expect(renderedA.contains("sniffer:\n  enable: true"), "C1: sniffer must be enabled")
         try expect(renderedA.contains("dns:\n  enable: true\n  ipv6: false"), "C1: dns.ipv6 must be false while top-level ipv6 remains true")
         try expect(renderedA.contains("  direct-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"), "C1: direct-nameserver must use fast UDP DNS")
@@ -934,6 +952,7 @@ struct TestSubscriptionsRunner {
         try expect(!renderedA.contains("fallback-filter:"), "C1: must not emit blocking fallback-filter")
         try expect(!renderedA.contains("dns-query#"), "C1: must not emit tunneled DoH DNS")
         try expect(!renderedA.contains("YG-DNS-PROXY"), "C1: must not inject dead YG-DNS-PROXY group")
+        try expect(renderedA.contains("DOMAIN,vpn.zelya.ai,DIRECT"), "C1: direct custom control plane must bypass proxy")
         try expect(!renderedA.contains("DOMAIN,yg-vpn.juvymark1.workers.dev,DIRECT"), "C1: public workers.dev control plane must not be forced DIRECT")
         try expectEqual(
             YGMihomoEngine.ensureIPCIDRNoResolve("IP-CIDR,173.245.48.0/20,YG"),
@@ -1048,5 +1067,1123 @@ struct TestSubscriptionsRunner {
                 "yg-mihomo -t must accept generated fast-DNS subscription config:\n\(check.stdout)\n\(check.stderr)"
             )
         }
+    }
+
+    // MARK: - 7. Anti-drift proxy-group ordering, Google auth election & AI clients6 isolation
+
+    private static func decodeTestYAMLScalar(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""),
+           let data = trimmed.data(using: .utf8),
+           let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? String {
+            return decoded
+        }
+        if trimmed.hasPrefix("'"), trimmed.hasSuffix("'"), trimmed.count >= 2 {
+            return String(trimmed.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+        }
+        return trimmed
+    }
+
+    private static func extractRenderedProxyGroups(
+        from renderedYAML: String
+    ) -> [String: (proxies: [String], hasIncludeAll: Bool)] {
+        let lines = renderedYAML.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let startIdx = lines.firstIndex(of: "proxy-groups:") else { return [:] }
+        var result: [String: (proxies: [String], hasIncludeAll: Bool)] = [:]
+        var currentName: String?
+        var inProxies = false
+
+        for line in lines[(startIdx + 1)...] {
+            if !line.isEmpty && !line.hasPrefix(" ") && !line.hasPrefix("#") {
+                break
+            }
+            if line.hasPrefix("  - name:") {
+                let name = decodeTestYAMLScalar(String(line.dropFirst("  - name:".count)))
+                currentName = name
+                inProxies = false
+                result[name] = (proxies: [], hasIncludeAll: false)
+                continue
+            }
+            guard let name = currentName else { continue }
+            if line == "    proxies:" || line.hasPrefix("    proxies: ") {
+                inProxies = true
+            } else if inProxies && line.hasPrefix("      - ") {
+                let item = decodeTestYAMLScalar(String(line.dropFirst("      - ".count)))
+                result[name]?.proxies.append(item)
+            } else if line.hasPrefix("    ") && !line.hasPrefix("      ") {
+                inProxies = false
+                if line == "    include-all: true" || line == "    include-all-proxies: true" {
+                    result[name]?.hasIncludeAll = true
+                }
+            }
+        }
+        return result
+    }
+
+    static func testAntiDriftOrderingAndGoogleAuthIsolation(
+        tempRoot: URL,
+        scriptURL: URL,
+        mihomoURL: URL
+    ) async throws {
+        // (a) isAirportInfoProxyName
+        let infoPseudoNodes = [
+            "2.00 G | 500.00 G",
+            "120GB / 500GB",
+            "50G | 剩余流量",
+            "剩余流量: 99GB",
+            "剩余流量：456.78 GB",
+            "套餐到期：2026-12-31",
+            "Expire Date: 2026-12-31",
+            "EXP: 2026-08-01",
+            "Traffic Reset：12 Days Left",
+            "最新网址：sub.example.com",
+            "官网地址: https://example.com",
+            "防失联导航"
+        ]
+        for pseudo in infoPseudoNodes {
+            try expectEqual(
+                YGMihomoEngine.isAirportInfoProxyName(pseudo),
+                true,
+                "isAirportInfoProxyName should detect pseudo-node: \(pseudo)"
+            )
+        }
+        let normalNodes = [
+            "US-10G-01",
+            "🇭🇰 Hong Kong 18",
+            "JP-GIA-2026",
+            "DIRECT",
+            "REJECT",
+            "🇺🇸 美国 10G IEPL 01",
+            "🇸🇬 SG-500M-02",
+            ""
+        ]
+        for real in normalNodes {
+            try expectEqual(
+                YGMihomoEngine.isAirportInfoProxyName(real),
+                false,
+                "isAirportInfoProxyName must NOT flag normal/builtin node: \(real)"
+            )
+        }
+
+        // (b) electGoogleAuthGroupName
+        let googlePriorityYAML = """
+        proxies:
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "📞 Google Voice"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "🎓 Google Scholar"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "✨ Gemini"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "🤖 AI"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "🔍 Google"
+            type: select
+            proxies: ["🚀 节点选择", "🇭🇰 香港 01"]
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let googlePriorityParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(googlePriorityYAML.utf8),
+            fileName: "google-priority.yaml",
+            scriptURL: scriptURL
+        )
+        try expectEqual(
+            YGMihomoEngine.electGoogleAuthGroupName(in: googlePriorityParsed),
+            "🔍 Google",
+            "electGoogleAuthGroupName should pick dedicated Google over Voice/Scholar/Gemini/AI"
+        )
+
+        let googleCNYAML = """
+        proxies:
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "Google Voice"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "🌐 谷歌服务"
+            type: select
+            proxies: ["🚀 节点选择", "🇭🇰 香港 01"]
+          - name: "AI"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let googleCNParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(googleCNYAML.utf8),
+            fileName: "google-cn.yaml",
+            scriptURL: scriptURL
+        )
+        try expectEqual(
+            YGMihomoEngine.electGoogleAuthGroupName(in: googleCNParsed),
+            "🌐 谷歌服务",
+            "electGoogleAuthGroupName should pick 谷歌服务"
+        )
+
+        let noDedicatedGoogleYAML = """
+        proxies:
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "Google"
+            type: select
+            proxies: [DIRECT, REJECT]
+          - name: "Google Voice"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "Google Scholar"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "Google AI"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "Gemini"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+          - name: "AI"
+            type: select
+            proxies: ["🇭🇰 香港 01"]
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let noDedicatedGoogleParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(noDedicatedGoogleYAML.utf8),
+            fileName: "no-google.yaml",
+            scriptURL: scriptURL
+        )
+        try expectEqual(
+            YGMihomoEngine.electGoogleAuthGroupName(in: noDedicatedGoogleParsed),
+            nil,
+            "electGoogleAuthGroupName must NOT mis-select Voice/Scholar/Gemini/AI or unroutable Google"
+        )
+
+        // (c) rewriteSubscriptionProxyGroupsYAML + (d) googleAuthSessionRules & AI isolation
+        let runtimeDir = tempRoot.appendingPathComponent("anti-drift-runtime", isDirectory: true)
+        try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+        let settings = YGSettings(mode: "rule", proxyEnabled: true, tunEnabled: false, mixedPort: 17894)
+
+        let fullSubYAML = """
+        proxies:
+          - name: "2.00 G | 500.00 G"
+            type: trojan
+            server: info1.example.com
+            port: 443
+            password: "pw"
+          - name: "剩余流量: 99GB"
+            type: trojan
+            server: info2.example.com
+            port: 443
+            password: "pw"
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+          - name: "🇯🇵 日本 01"
+            type: trojan
+            server: jp1.example.com
+            port: 443
+            password: "pw"
+          - name: "🇺🇸 美国 01"
+            type: trojan
+            server: us1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies:
+              - "2.00 G | 500.00 G"
+              - "剩余流量: 99GB"
+              - "🇭🇰 香港 01"
+              - "🇯🇵 日本 01"
+              - "🇺🇸 美国 01"
+          - name: "🔍 Google"
+            type: select
+            proxies:
+              - "剩余流量: 99GB"
+              - "🇺🇸 美国 01"
+              - "🚀 节点选择"
+              - "🇭🇰 香港 01"
+          - name: "📺 YouTube"
+            type: select
+            proxies:
+              - "🇯🇵 日本 01"
+              - "🔍 Google"
+              - "🚀 节点选择"
+          - name: "🎓 Google Scholar"
+            type: select
+            proxies:
+              - "🇭🇰 香港 01"
+              - "🇺🇸 美国 01"
+              - "🚀 节点选择"
+          - name: "🤖 AI"
+            type: select
+            proxies:
+              - "🇺🇸 美国 01"
+              - "🇯🇵 日本 01"
+        rules:
+          - DOMAIN,alkalimakersuite-pa.clients6.google.com,🤖 AI
+          - DOMAIN,geminiweb-pa.clients6.google.com,🤖 AI
+          - DOMAIN-SUFFIX,google.com,🔍 Google
+          - MATCH,🚀 节点选择
+        """
+        let fullParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(fullSubYAML.utf8),
+            fileName: "anti-drift.yaml",
+            scriptURL: scriptURL
+        )
+
+        // (c1) Without saved selections: info pseudo-nodes demoted to end; Google/YouTube/Scholar align to primary
+        let renderedDefault = try YGMihomoEngine.renderSubscriptionConfigYAML(
+            subscriptionID: "local:anti-drift",
+            parsed: fullParsed,
+            settings: settings,
+            customRules: [],
+            runtimeDir: runtimeDir,
+            savedGroupSelections: [:]
+        )
+        let defaultGroups = extractRenderedProxyGroups(from: renderedDefault)
+        try expectEqual(
+            defaultGroups["🚀 节点选择"]?.proxies,
+            ["🇭🇰 香港 01", "🇯🇵 日本 01", "🇺🇸 美国 01", "2.00 G | 500.00 G", "剩余流量: 99GB"],
+            "c1: airport info pseudo-nodes must be demoted to tail while real nodes stay at front"
+        )
+        try expectEqual(
+            defaultGroups["🔍 Google"]?.proxies.first,
+            "🚀 节点选择",
+            "c1: unsaved Google group should align with primary group"
+        )
+        try expectEqual(
+            defaultGroups["🔍 Google"]?.proxies.last,
+            "剩余流量: 99GB",
+            "c1: airport info pseudo-node in Google group must be demoted to tail"
+        )
+        try expectEqual(
+            defaultGroups["📺 YouTube"]?.proxies.first,
+            "🚀 节点选择",
+            "c1: unsaved YouTube should align with primary group when Google has no explicit selection"
+        )
+        try expectEqual(
+            defaultGroups["🎓 Google Scholar"]?.proxies.first,
+            "🚀 节点选择",
+            "c1: unsaved Scholar should align with primary group when Google has no explicit selection"
+        )
+
+        // (c2) With saved selections: saved proxy promoted to index 0; YouTube/Scholar follow explicit Google selection
+        let renderedSaved = try YGMihomoEngine.renderSubscriptionConfigYAML(
+            subscriptionID: "local:anti-drift",
+            parsed: fullParsed,
+            settings: settings,
+            customRules: [],
+            runtimeDir: runtimeDir,
+            savedGroupSelections: [
+                "🚀 节点选择": "🇯🇵 日本 01",
+                "🔍 Google": "🇺🇸 美国 01"
+            ]
+        )
+        let savedGroups = extractRenderedProxyGroups(from: renderedSaved)
+        try expectEqual(
+            savedGroups["🚀 节点选择"]?.proxies.first,
+            "🇯🇵 日本 01",
+            "c2: saved primary selection must be promoted to index 0"
+        )
+        try expectEqual(
+            savedGroups["🚀 节点选择"]?.proxies.suffix(2).map { $0 },
+            ["2.00 G | 500.00 G", "剩余流量: 99GB"],
+            "c2: airport info nodes remain demoted at tail after promotion"
+        )
+        try expectEqual(
+            savedGroups["🔍 Google"]?.proxies.first,
+            "🇺🇸 美国 01",
+            "c2: saved Google selection must be promoted to index 0"
+        )
+        try expectEqual(
+            savedGroups["📺 YouTube"]?.proxies.first,
+            "🔍 Google",
+            "c2: YouTube should follow explicit Google group when Google is a member"
+        )
+        try expectEqual(
+            savedGroups["🎓 Google Scholar"]?.proxies.first,
+            "🇺🇸 美国 01",
+            "c2: Scholar without Google member should follow Google's selected exit node"
+        )
+
+        // (c3) Cycle protection: direct wouldCreateGroupCycle + end-to-end rewrite guard
+        try expectEqual(
+            YGMihomoEngine.wouldCreateGroupCycle(group: "A", candidate: "A", chosenFirstByGroup: [:]),
+            true,
+            "wouldCreateGroupCycle detects self loop"
+        )
+        try expectEqual(
+            YGMihomoEngine.wouldCreateGroupCycle(group: "A", candidate: "B", chosenFirstByGroup: ["B": "A"]),
+            true,
+            "wouldCreateGroupCycle detects 2-node loop"
+        )
+        try expectEqual(
+            YGMihomoEngine.wouldCreateGroupCycle(group: "A", candidate: "B", chosenFirstByGroup: ["B": "C", "C": "A"]),
+            true,
+            "wouldCreateGroupCycle detects 3-node loop"
+        )
+        try expectEqual(
+            YGMihomoEngine.wouldCreateGroupCycle(group: "A", candidate: "B", chosenFirstByGroup: ["B": "HK-01"]),
+            false,
+            "wouldCreateGroupCycle permits acyclic chain"
+        )
+
+        let cycleYAML = """
+        proxies:
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+          - name: "🇺🇸 美国 01"
+            type: trojan
+            server: us1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies:
+              - "🇭🇰 香港 01"
+              - "🔍 Google"
+          - name: "🔍 Google"
+            type: select
+            proxies:
+              - "🇺🇸 美国 01"
+              - "🚀 节点选择"
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let cycleParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(cycleYAML.utf8),
+            fileName: "cycle-guard.yaml",
+            scriptURL: scriptURL
+        )
+        let renderedCycleSafe = try YGMihomoEngine.renderSubscriptionConfigYAML(
+            subscriptionID: "local:cycle",
+            parsed: cycleParsed,
+            settings: settings,
+            customRules: [],
+            runtimeDir: runtimeDir,
+            savedGroupSelections: ["🚀 节点选择": "🔍 Google"]
+        )
+        let cycleGroups = extractRenderedProxyGroups(from: renderedCycleSafe)
+        try expectEqual(
+            cycleGroups["🚀 节点选择"]?.proxies.first,
+            "🔍 Google",
+            "c3: primary points to Google as saved"
+        )
+        try expectEqual(
+            cycleGroups["🔍 Google"]?.proxies.first,
+            "🇺🇸 美国 01",
+            "c3: Google must NOT point back to primary and create a mutual cycle"
+        )
+
+        // (c4) include-all: true with airport info pseudo-node as first preview member
+        let includeAllInfoYAML = """
+        proxies:
+          - name: "剩余流量: 99GB"
+            type: trojan
+            server: info.example.com
+            port: 443
+            password: "pw"
+          - name: "Expire Date: 2026-12-31"
+            type: trojan
+            server: exp.example.com
+            port: 443
+            password: "pw"
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+          - name: "🇯🇵 日本 01"
+            type: trojan
+            server: jp1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            include-all: true
+        rules:
+          - MATCH,🚀 节点选择
+        """
+        let includeAllParsed = try await YGYAMLImporter.parseSubscriptionData(
+            Data(includeAllInfoYAML.utf8),
+            fileName: "include-all-info.yaml",
+            scriptURL: scriptURL
+        )
+        let renderedIncludeAll = try YGMihomoEngine.renderSubscriptionConfigYAML(
+            subscriptionID: "local:include-all",
+            parsed: includeAllParsed,
+            settings: settings,
+            customRules: [],
+            runtimeDir: runtimeDir
+        )
+        let includeAllGroups = extractRenderedProxyGroups(from: renderedIncludeAll)
+        try expectEqual(
+            includeAllGroups["🚀 节点选择"]?.hasIncludeAll,
+            true,
+            "c4: include-all: true must be preserved"
+        )
+        try expectEqual(
+            includeAllGroups["🚀 节点选择"]?.proxies.first,
+            "🇭🇰 香港 01",
+            "c4: include-all group with info pseudo-node first must insert first non-info node into proxies"
+        )
+
+        // (d) googleAuthSessionRules exact DOMAIN pinning & AI clients6 isolation
+        try expect(
+            renderedDefault.contains("\"DOMAIN,accounts.google.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for accounts.google.com pinned to Google group"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,oauth2.googleapis.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for oauth2.googleapis.com"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,oauthaccountmanager.googleapis.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for oauthaccountmanager.googleapis.com"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,myaccount.google.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for myaccount.google.com"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,apis.google.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for apis.google.com"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,ssl.gstatic.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for ssl.gstatic.com"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,www.gstatic.com,🔍 Google\""),
+            "d: must inject exact DOMAIN rule for www.gstatic.com"
+        )
+        for index in 1...6 {
+            try expect(
+                renderedDefault.contains("\"DOMAIN,clients\(index).google.com,🔍 Google\""),
+                "d: must inject exact DOMAIN rule for clients\(index).google.com"
+            )
+            try expect(
+                !renderedDefault.contains("DOMAIN-SUFFIX,clients\(index).google.com"),
+                "d: must NOT inject wildcard DOMAIN-SUFFIX for clients\(index).google.com (would hijack Gemini/AI Studio)"
+            )
+        }
+        try expect(
+            renderedDefault.contains("\"DOMAIN,alkalimakersuite-pa.clients6.google.com,🤖 AI\""),
+            "d: subscription AI rule for alkalimakersuite-pa.clients6.google.com must remain intact"
+        )
+        try expect(
+            renderedDefault.contains("\"DOMAIN,geminiweb-pa.clients6.google.com,🤖 AI\""),
+            "d: subscription AI rule for geminiweb-pa.clients6.google.com must remain intact"
+        )
+
+        if FileManager.default.isExecutableFile(atPath: mihomoURL.path) {
+            let geoDir = mihomoURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Assets/GeoData", isDirectory: true)
+            if let items = try? FileManager.default.contentsOfDirectory(at: geoDir, includingPropertiesForKeys: nil) {
+                for item in items {
+                    let dst = runtimeDir.appendingPathComponent(item.lastPathComponent)
+                    if !FileManager.default.fileExists(atPath: dst.path) {
+                        try? FileManager.default.copyItem(at: item, to: dst)
+                    }
+                }
+            }
+            for (name, yamlText) in [("anti-drift-default.yaml", renderedDefault), ("anti-drift-include-all.yaml", renderedIncludeAll)] {
+                let cfgFile = runtimeDir.appendingPathComponent(name)
+                try Data(yamlText.utf8).write(to: cfgFile)
+                let check = try runCommand(executable: mihomoURL.path, arguments: ["-t", "-d", runtimeDir.path, "-f", cfgFile.path])
+                try expectEqual(
+                    check.exitCode,
+                    0,
+                    "yg-mihomo -t must accept \(name):\n\(check.stdout)\n\(check.stderr)"
+                )
+            }
+        }
+    }
+
+    // MARK: - 8. Scoped connection closing & selected cache owner token
+
+    private final class MockUnixHTTPServer: @unchecked Sendable {
+        let socketPath: String
+        private let listenFD: Int32
+        private let lock = NSLock()
+        private var stopped = false
+        private var recordedRequests: [String] = []
+        private let handler: (String, String) -> (status: Int, body: String)
+
+        init(socketPath: String, handler: @escaping (String, String) -> (status: Int, body: String)) throws {
+            self.socketPath = socketPath
+            self.handler = handler
+            Darwin.unlink(socketPath)
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                throw TestFailure(description: "MockUnixHTTPServer socket() failed: errno \(errno)")
+            }
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(socketPath.utf8)
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+            guard pathBytes.count < maxLen else {
+                Darwin.close(fd)
+                throw TestFailure(description: "MockUnixHTTPServer path too long: \(socketPath)")
+            }
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen) { dest in
+                    for (i, b) in pathBytes.enumerated() { dest[i] = b }
+                    dest[pathBytes.count] = 0
+                }
+            }
+            addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            let bindRC = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard bindRC == 0, Darwin.listen(fd, 16) == 0 else {
+                let err = errno
+                Darwin.close(fd)
+                Darwin.unlink(socketPath)
+                throw TestFailure(description: "MockUnixHTTPServer bind/listen failed: errno \(err)")
+            }
+            self.listenFD = fd
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.acceptLoop()
+            }
+        }
+
+        private func isStopped() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stopped
+        }
+
+        func requests() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return recordedRequests
+        }
+
+        func stop() {
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                return
+            }
+            stopped = true
+            lock.unlock()
+            _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            Darwin.unlink(socketPath)
+        }
+
+        private func acceptLoop() {
+            while !isStopped() {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+                        continue
+                    }
+                    break
+                }
+                var tv = timeval(tv_sec: 1, tv_usec: 0)
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let n = Darwin.read(clientFD, &buf, buf.count)
+                if n > 0, let reqText = String(bytes: buf.prefix(n), encoding: .utf8) {
+                    let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
+                    let parts = firstLine.split(separator: " ")
+                    let method = parts.count >= 1 ? String(parts[0]) : ""
+                    let path = parts.count >= 2 ? String(parts[1]) : ""
+                    lock.lock()
+                    recordedRequests.append("\(method) \(path)")
+                    lock.unlock()
+                    let resp = handler(method, path)
+                    let bodyBytes = Array(resp.body.utf8)
+                    let header = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(bodyBytes.count)\r\nConnection: close\r\n\r\n"
+                    let payload = Array(header.utf8) + bodyBytes
+                    payload.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            _ = Darwin.write(clientFD, base, raw.count)
+                        }
+                    }
+                }
+                Darwin.close(clientFD)
+            }
+        }
+    }
+
+    static func testScopedConnectionIsolationAndCacheOwnerToken() async throws {
+        // (e) connectionIDsMatchingGroup / connectionIDsMatchingGroups
+        let sampleConnectionsJSON = Data("""
+        {
+          "downloadTotal": 1024,
+          "uploadTotal": 512,
+          "connections": [
+            { "id": "conn-google-1", "chains": ["HK-01", "Google", "Proxy"] },
+            { "id": "conn-google-2", "chains": ["JP-01", "Google", "Proxy"] },
+            { "id": "conn-google-2", "chains": ["JP-01", "Google", "Proxy"] },
+            { "id": "conn-gvoice-1", "chains": ["US-01", "Google Voice", "Proxy"] },
+            { "id": "conn-bili-1", "chains": ["CN-01", "Bilibili"] },
+            { "id": "conn-direct-1", "chains": ["DIRECT"] },
+            { "id": "", "chains": ["HK-01", "Google"] },
+            { "id": "   ", "chains": ["HK-01", "Google"] }
+          ]
+        }
+        """.utf8)
+
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("Bilibili", from: sampleConnectionsJSON),
+            ["conn-bili-1"],
+            "e: switching Bilibili must match ONLY Bilibili connections"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("Google", from: sampleConnectionsJSON),
+            ["conn-google-1", "conn-google-2"],
+            "e: switching Google must match ONLY exact Google connections (deduped, no Google Voice/Bilibili/DIRECT/empty IDs)"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("Proxy", from: sampleConnectionsJSON),
+            ["conn-google-1", "conn-google-2", "conn-gvoice-1"],
+            "e: switching Proxy matches all connections routed through Proxy, excluding Bilibili & DIRECT"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("DIRECT", from: sampleConnectionsJSON),
+            ["conn-direct-1"],
+            "e: exact match works for DIRECT"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("UnrelatedGroup", from: sampleConnectionsJSON),
+            [],
+            "e: unrelated group matches zero connections"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroup("", from: sampleConnectionsJSON),
+            [],
+            "e: empty group name matches zero connections"
+        )
+        try expectEqual(
+            YGMihomoEngine.connectionIDsMatchingGroups(["Bilibili", "Google Voice"], from: sampleConnectionsJSON),
+            ["conn-gvoice-1", "conn-bili-1"],
+            "e: multi-group helper matches union of requested groups in order"
+        )
+
+        // Tolerate empty, null, and corrupted JSON safely
+        for malformed in [
+            Data(),
+            Data("{}".utf8),
+            Data("{\"connections\":null}".utf8),
+            Data("{\"connections\":[]}".utf8),
+            Data("{not-valid-json".utf8)
+        ] {
+            try expectEqual(
+                YGMihomoEngine.connectionIDsMatchingGroup("Google", from: malformed),
+                [],
+                "e: malformed or empty /connections JSON must safely return []"
+            )
+        }
+
+        // End-to-end AF_UNIX check of closeConnections:
+        // 1) Scoped DELETE only for matched IDs, percent-encoding '/', ignoring 404, never calling global DELETE /connections
+        let sockPath1 = "/tmp/yg-c1-\(UUID().uuidString.prefix(8)).sock"
+        let mockJSON = """
+        {"connections":[
+          {"id":"id-bili-ok","chains":["CN-01","Bilibili"]},
+          {"id":"id/with/slash","chains":["CN-02","Bilibili"]},
+          {"id":"id-bili-gone","chains":["CN-03","Bilibili"]},
+          {"id":"id-ssh-keep","chains":["HK-01","Proxy"]},
+          {"id":"id-direct-keep","chains":["DIRECT"]}
+        ]}
+        """
+        let server1 = try MockUnixHTTPServer(socketPath: sockPath1) { method, path in
+            if method == "GET" && path == "/connections" {
+                return (200, mockJSON)
+            }
+            if method == "DELETE" && path == "/connections/id-bili-gone" {
+                return (404, "{\"message\":\"not found\"}")
+            }
+            if method == "DELETE" && path.hasPrefix("/connections/") {
+                return (204, "")
+            }
+            return (500, "{\"message\":\"unexpected\"}")
+        }
+        defer { server1.stop() }
+
+        let warn1 = await YGMihomoEngine.closeConnections(socketPath: sockPath1, matchingGroup: "Bilibili")
+        try expectEqual(warn1, nil, "e: 204 and 404 per-connection deletes must return nil warning")
+        let reqs1 = Set(server1.requests())
+        try expect(reqs1.contains("GET /connections"), "e: must query GET /connections first")
+        try expect(reqs1.contains("DELETE /connections/id-bili-ok"), "e: must close matched Bilibili connection")
+        try expect(reqs1.contains("DELETE /connections/id%2Fwith%2Fslash"), "e: must percent-encode '/' in connection ID")
+        try expect(reqs1.contains("DELETE /connections/id-bili-gone"), "e: must attempt delete for 404 connection")
+        try expect(!reqs1.contains("DELETE /connections"), "e: must NEVER issue global DELETE /connections")
+        try expect(!reqs1.contains("DELETE /connections/id-ssh-keep"), "e: must NOT close unrelated Proxy connection")
+        try expect(!reqs1.contains("DELETE /connections/id-direct-keep"), "e: must NOT close unrelated DIRECT connection")
+
+        // 2) GET /connections non-2xx returns warning and NEVER falls back to global DELETE /connections
+        let sockPath2 = "/tmp/yg-c2-\(UUID().uuidString.prefix(8)).sock"
+        let server2 = try MockUnixHTTPServer(socketPath: sockPath2) { _, _ in
+            (500, "{\"message\":\"internal error\"}")
+        }
+        defer { server2.stop() }
+
+        let warn2 = await YGMihomoEngine.closeConnections(socketPath: sockPath2, matchingGroup: "Bilibili")
+        try expect(warn2?.contains("HTTP 500") == true, "e: GET /connections HTTP 500 must return warning")
+        try expectEqual(
+            server2.requests(),
+            ["GET /connections"],
+            "e: GET /connections failure must NOT fall back to global DELETE /connections"
+        )
+
+        // 3) Per-connection DELETE non-2xx/404 failure is aggregated into warning
+        let sockPath3 = "/tmp/yg-c3-\(UUID().uuidString.prefix(8)).sock"
+        let server3 = try MockUnixHTTPServer(socketPath: sockPath3) { method, path in
+            if method == "GET" && path == "/connections" {
+                return (200, "{\"connections\":[{\"id\":\"id-fail\",\"chains\":[\"CN-01\",\"Bilibili\"]}]}")
+            }
+            return (503, "{\"message\":\"unavailable\"}")
+        }
+        defer { server3.stop() }
+
+        let warn3 = await YGMihomoEngine.closeConnections(socketPath: sockPath3, matchingGroup: "Bilibili")
+        try expect(warn3?.contains("HTTP 503") == true, "e: per-connection DELETE 503 must be reported in warning")
+        try expect(
+            !server3.requests().contains("DELETE /connections"),
+            "e: per-connection DELETE error must NOT trigger global DELETE /connections"
+        )
+
+        // (f) makeSelectedCacheOwnerToken
+        let tokenOrder1 = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: [
+                "🚀 节点选择": "🇭🇰 香港 01",
+                "🔍 Google": "🇺🇸 美国 01",
+                "🤖 AI": "🇯🇵 日本 01"
+            ]
+        )
+        let tokenOrder2 = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: Dictionary(uniqueKeysWithValues: [
+                ("🤖 AI", "🇯🇵 日本 01"),
+                ("🔍 Google", "🇺🇸 美国 01"),
+                ("🚀 节点选择", "🇭🇰 香港 01")
+            ])
+        )
+        try expectEqual(tokenOrder1.count, 64, "f: token should be a 64-char SHA-256 hex digest")
+        try expectEqual(tokenOrder1, tokenOrder2, "f: token must be deterministic and dictionary-order independent")
+
+        let tokenWithEmpties = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: ["": "ignored", "🔍 Google": ""]
+        )
+        let tokenEmptySelections = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: [:]
+        )
+        try expectEqual(tokenWithEmpties, tokenEmptySelections, "f: empty keys/values should not alter token")
+
+        let tokenDiffSub = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-2",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: [
+                "🚀 节点选择": "🇭🇰 香港 01",
+                "🔍 Google": "🇺🇸 美国 01",
+                "🤖 AI": "🇯🇵 日本 01"
+            ]
+        )
+        let tokenDiffPrimary = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "Proxy",
+            savedSelections: [
+                "🚀 节点选择": "🇭🇰 香港 01",
+                "🔍 Google": "🇺🇸 美国 01",
+                "🤖 AI": "🇯🇵 日本 01"
+            ]
+        )
+        let tokenDiffSelection = YGMihomoEngine.makeSelectedCacheOwnerToken(
+            subscriptionID: "cloud:sub-1",
+            primaryGroup: "🚀 节点选择",
+            savedSelections: [
+                "🚀 节点选择": "🇯🇵 日本 01",
+                "🔍 Google": "🇺🇸 美国 01",
+                "🤖 AI": "🇯🇵 日本 01"
+            ]
+        )
+        try expect(tokenOrder1 != tokenDiffSub, "f: changing subscriptionID must change token")
+        try expect(tokenOrder1 != tokenDiffPrimary, "f: changing primaryGroup must change token")
+        try expect(tokenOrder1 != tokenDiffSelection, "f: changing saved selection must change token")
+    }
+
+    // MARK: - 9. subscriptionUpdateRequiresReconnect & cold-start disk baseline
+
+    @MainActor
+    static func testSubscriptionUpdateRequiresReconnect(tempRoot: URL, scriptURL: URL) async throws {
+        func makeProxy(_ name: String, server: String = "hk1.example.com", port: Int = 443, password: String = "pw") -> YGYAMLImportedProxy {
+            YGYAMLImportedProxy(
+                name: name,
+                proxyName: name,
+                type: "trojan",
+                server: server,
+                port: port,
+                proxyYAML: "  - name: \"\(name)\"\n    type: trojan\n    server: \"\(server)\"\n    port: \(port)\n    password: \"\(password)\""
+            )
+        }
+
+        func makeParsed(
+            proxies: [YGYAMLImportedProxy],
+            groupProxies: [String],
+            rawRules: [String] = ["DOMAIN-SUFFIX,google.com,🚀 节点选择", "MATCH,🚀 节点选择"],
+            ruleProvidersYAML: String? = nil
+        ) -> YGYAMLSubscriptionParseResult {
+            YGYAMLSubscriptionParseResult(
+                fileName: "sub.yaml",
+                proxies: proxies,
+                proxiesYAML: "",
+                proxyGroups: [
+                    YGYAMLProxyGroup(name: "🚀 节点选择", type: "select", proxies: groupProxies)
+                ],
+                proxyGroupsYAML: "",
+                proxyProvidersYAML: nil,
+                ruleProvidersYAML: ruleProvidersYAML,
+                rawRules: rawRules,
+                skippedProxyCount: 0,
+                skippedRuleCount: 0
+            )
+        }
+
+        let hk1 = makeProxy("🇭🇰 香港 01", server: "hk1.example.com")
+        let jp1 = makeProxy("🇯🇵 日本 01", server: "jp1.example.com")
+        let sg1 = makeProxy("🇸🇬 新加坡 01", server: "sg1.example.com")
+        let infoOld = makeProxy("2.00 G | 500.00 G", server: "info.example.com")
+        let infoNew = makeProxy("3.50 G | 500.00 G", server: "info.example.com")
+
+        let base = makeParsed(
+            proxies: [infoOld, hk1, jp1],
+            groupProxies: [infoOld.proxyName, hk1.proxyName, jp1.proxyName]
+        )
+        let savedSelections = ["🚀 节点选择": "🇭🇰 香港 01"]
+        let liveSelections = ["🚀 节点选择": "🇭🇰 香港 01"]
+
+        // 1. Pure airport info pseudo-node rename -> false (both with explicit selection and default fallback)
+        let infoRenamed = makeParsed(
+            proxies: [infoNew, hk1, jp1],
+            groupProxies: [infoNew.proxyName, hk1.proxyName, jp1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: infoRenamed,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            false,
+            "pure airport info pseudo-node rename with unchanged selection/rules must NOT require reconnect"
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: infoRenamed,
+                savedSelections: [:],
+                liveGroupSelections: [:]
+            ),
+            false,
+            "pure airport info pseudo-node rename without explicit selection must NOT require reconnect"
+        )
+
+        // 2. rawRules changed -> true (even when proxies & groups are identical)
+        let rulesChanged = makeParsed(
+            proxies: [infoOld, hk1, jp1],
+            groupProxies: [infoOld.proxyName, hk1.proxyName, jp1.proxyName],
+            rawRules: [
+                "DOMAIN-SUFFIX,openai.com,🚀 节点选择",
+                "DOMAIN-SUFFIX,google.com,🚀 节点选择",
+                "MATCH,🚀 节点选择"
+            ]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: rulesChanged,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            true,
+            "rawRules change must require reconnect"
+        )
+
+        // 3. ruleProvidersYAML changed -> true (nil -> non-empty and content update)
+        let ruleProviderAdded = makeParsed(
+            proxies: [infoOld, hk1, jp1],
+            groupProxies: [infoOld.proxyName, hk1.proxyName, jp1.proxyName],
+            ruleProvidersYAML: "rule-providers:\n  apple:\n    type: http\n    behavior: domain\n    url: \"https://rules.example.com/apple-v1.yaml\"\n"
+        )
+        let ruleProviderUpdated = makeParsed(
+            proxies: [infoOld, hk1, jp1],
+            groupProxies: [infoOld.proxyName, hk1.proxyName, jp1.proxyName],
+            ruleProvidersYAML: "rule-providers:\n  apple:\n    type: http\n    behavior: domain\n    url: \"https://rules.example.com/apple-v2.yaml\"\n"
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: ruleProviderAdded,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            true,
+            "adding ruleProvidersYAML must require reconnect"
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: ruleProviderAdded,
+                updated: ruleProviderUpdated,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            true,
+            "modifying ruleProvidersYAML must require reconnect"
+        )
+
+        // 4. Currently selected proxy deleted or mutated -> true
+        let selectedDeleted = makeParsed(
+            proxies: [infoOld, jp1],
+            groupProxies: [infoOld.proxyName, jp1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: selectedDeleted,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            true,
+            "deleting currently selected proxy must require reconnect"
+        )
+
+        let hk1Mutated = makeProxy("🇭🇰 香港 01", server: "hk1-new.example.com")
+        let selectedMutated = makeParsed(
+            proxies: [infoOld, hk1Mutated, jp1],
+            groupProxies: [infoOld.proxyName, hk1Mutated.proxyName, jp1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: selectedMutated,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            true,
+            "mutating currently selected proxy config must require reconnect"
+        )
+
+        // 5. Adding unselected proxy while rules unchanged -> false
+        let unselectedAdded = makeParsed(
+            proxies: [infoOld, hk1, jp1, sg1],
+            groupProxies: [infoOld.proxyName, hk1.proxyName, jp1.proxyName, sg1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: base,
+                updated: unselectedAdded,
+                savedSelections: savedSelections,
+                liveGroupSelections: liveSelections
+            ),
+            false,
+            "adding an unselected proxy without rule changes must NOT require reconnect"
+        )
+
+        // 6. Cold-start reconcileCloudSubscriptions (empty parseCache) captures on-disk previous YAML before overwrite
+        let coldDir = tempRoot.appendingPathComponent("cold-reconnect-store", isDirectory: true)
+        let store1 = YGSubscriptionStore(baseDirectoryURL: coldDir)
+        let yamlV1 = """
+        proxies:
+          - name: "2.00 G | 500.00 G"
+            type: trojan
+            server: info.example.com
+            port: 443
+            password: "pw"
+          - name: "🇭🇰 香港 01"
+            type: trojan
+            server: hk1.example.com
+            port: 443
+            password: "pw"
+        proxy-groups:
+          - name: "🚀 节点选择"
+            type: select
+            proxies:
+              - "2.00 G | 500.00 G"
+              - "🇭🇰 香港 01"
+        rules:
+          - DOMAIN-SUFFIX,google.com,🚀 节点选择
+          - MATCH,🚀 节点选择
+        """
+        let yamlV2InfoOnly = yamlV1.replacingOccurrences(of: "2.00 G | 500.00 G", with: "3.50 G | 500.00 G")
+        let yamlV3RuleAdded = yamlV2InfoOnly.replacingOccurrences(
+            of: "  - MATCH,🚀 节点选择",
+            with: "  - DOMAIN-SUFFIX,openai.com,🚀 节点选择\n  - MATCH,🚀 节点选择"
+        )
+        let subID = YGSubscriptionID.cloud("cold-1")
+        _ = await store1.reconcileCloudSubscriptions(
+            [YGCloudSubscriptionPayload(id: "cold-1", name: "ColdSub", rawYaml: yamlV1, contentHash: "h-v1")],
+            scriptURL: scriptURL
+        )
+        store1.setActiveSubscription(subID)
+        store1.setGroupSelection(subscriptionID: subID, group: "🚀 节点选择", proxy: "🇭🇰 香港 01")
+
+        // Re-instantiate store with empty parseCache (simulating cold launch)
+        let coldStore = YGSubscriptionStore(baseDirectoryURL: coldDir)
+        let rInfoOnly = await coldStore.reconcileCloudSubscriptions(
+            [YGCloudSubscriptionPayload(id: "cold-1", name: "ColdSub", rawYaml: yamlV2InfoOnly, contentHash: "h-v2")],
+            liveGroupSelections: ["🚀 节点选择": "🇭🇰 香港 01"],
+            scriptURL: scriptURL
+        )
+        try expectEqual(rInfoOnly.activeSubUpdated, true, "cold-start info rename marks activeSubUpdated=true")
+        try expectEqual(rInfoOnly.activeSubRequiresReconnect, false, "cold-start info rename reads previous disk YAML and returns requiresReconnect=false")
+
+        let rRuleChange = await coldStore.reconcileCloudSubscriptions(
+            [YGCloudSubscriptionPayload(id: "cold-1", name: "ColdSub", rawYaml: yamlV3RuleAdded, contentHash: "h-v3")],
+            liveGroupSelections: ["🚀 节点选择": "🇭🇰 香港 01"],
+            scriptURL: scriptURL
+        )
+        try expectEqual(rRuleChange.activeSubUpdated, true, "rule change marks activeSubUpdated=true")
+        try expectEqual(rRuleChange.activeSubRequiresReconnect, true, "rule change returns requiresReconnect=true")
     }
 }

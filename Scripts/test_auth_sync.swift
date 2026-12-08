@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import WireGuardKit
 
@@ -145,6 +146,10 @@ struct TestAuthSyncRunner {
             ("testReconcileMaintenanceStatusDetectionAndSelection", testReconcileMaintenanceStatusDetectionAndSelection),
             ("testAdminAccountNotForVPNErrorMapping", testAdminAccountNotForVPNErrorMapping),
             ("testDefaultServerURLIsCloudflareWorker", testDefaultServerURLIsCloudflareWorker),
+            ("testLegacyServerURLMigrationAndPreservation", testLegacyServerURLMigrationAndPreservation),
+            ("testSystemProxyDetection", testSystemProxyDetection),
+            ("testControlPlaneTransportAndFallbackPlan", testControlPlaneTransportAndFallbackPlan),
+            ("testControlPlaneFallbackPolicyAndSendData", testControlPlaneFallbackPolicyAndSendData),
             ("testDecodeSyncLoginAndErrorJSON", testDecodeSyncLoginAndErrorJSON),
             ("testServerURLNormalizationAndDateParsing", testServerURLNormalizationAndDateParsing),
             ("testTerminalRevocationClassification", testTerminalRevocationClassification),
@@ -700,14 +705,763 @@ struct TestAuthSyncRunner {
     static func testDefaultServerURLIsCloudflareWorker() throws {
         try expectEqual(
             YGAuthClient.defaultServerURL,
+            "https://vpn.zelya.ai",
+            "defaultServerURL points to direct-accessible custom domain"
+        )
+        try expectEqual(
+            YGAuthClient.legacyDefaultServerURL,
             "https://yg-vpn.juvymark1.workers.dev",
-            "defaultServerURL points to production Cloudflare Worker"
+            "legacyDefaultServerURL keeps workers.dev as fallback"
         )
         try expectEqual(
             YGAuthClient.displayHost(for: YGAuthClient.defaultServerURL),
-            "yg-vpn.juvymark1.workers.dev",
-            "displayHost extracts worker host cleanly"
+            "vpn.zelya.ai",
+            "displayHost extracts custom domain cleanly"
         )
+    }
+
+    static func testLegacyServerURLMigrationAndPreservation() throws {
+        // 1. Legacy workers.dev variants migrate cleanly to vpn.zelya.ai.
+        for legacy in [
+            "https://yg-vpn.juvymark1.workers.dev",
+            "https://yg-vpn.juvymark1.workers.dev/",
+            "HTTPS://YG-VPN.JUVYMARK1.WORKERS.DEV///",
+            "https://yg-vpn.juvymark1.workers.dev:443"
+        ] {
+            try expectEqual(
+                YGAuthClient.migrateLegacyServerURL(legacy),
+                "https://vpn.zelya.ai",
+                "legacy URL \(legacy) migrates to default custom domain"
+            )
+        }
+
+        // 2. Custom private/local domains and non-root paths must never be overwritten.
+        for custom in [
+            "https://vpn.zelya.ai",
+            "https://vpn.private.example",
+            "https://vpn.private.example:8443/api",
+            "http://127.0.0.1:8787",
+            "https://yg-vpn.juvymark1.workers.dev/custom"
+        ] {
+            try expectEqual(
+                YGAuthClient.migrateLegacyServerURL(custom),
+                custom,
+                "non-legacy URL \(custom) must be preserved"
+            )
+        }
+
+        // 3. UserDefaults savedServerURL migration via isolated suite.
+        let suiteName = "com.winjay.personalvpn.test.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw TestFailure(description: "Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        try expectEqual(
+            YGAuthClient.resolvedSavedServerURL(in: defaults),
+            "https://vpn.zelya.ai",
+            "fresh defaults returns new defaultServerURL"
+        )
+
+        defaults.set("https://yg-vpn.juvymark1.workers.dev/", forKey: YGAuthClient.serverURLDefaultsKey)
+        try expectEqual(
+            YGAuthClient.resolvedSavedServerURL(in: defaults),
+            "https://vpn.zelya.ai",
+            "legacy workers.dev in defaults auto-upgrades to vpn.zelya.ai"
+        )
+        try expectEqual(
+            defaults.string(forKey: YGAuthClient.serverURLDefaultsKey),
+            "https://vpn.zelya.ai",
+            "upgraded defaultServerURL is persisted back to defaults"
+        )
+
+        defaults.set("https://private.corp.example", forKey: YGAuthClient.serverURLDefaultsKey)
+        try expectEqual(
+            YGAuthClient.resolvedSavedServerURL(in: defaults),
+            "https://private.corp.example",
+            "custom serverURL in defaults is never overwritten"
+        )
+
+        // 4. Persisted YGAuthSession migration.
+        var legacySession = YGAuthSession(
+            serverURL: "https://yg-vpn.juvymark1.workers.dev",
+            accessToken: "acc",
+            refreshToken: "ref",
+            user: YGAuthUser(id: "u1", username: "tester")
+        )
+        let migratedLegacy = YGAuthClient.migrateLegacyServerURLIfNeeded(&legacySession)
+        try expectEqual(migratedLegacy, true, "legacy session reports migration occurred")
+        try expectEqual(legacySession.serverURL, "https://vpn.zelya.ai", "legacy session upgraded to vpn.zelya.ai")
+
+        var customSession = YGAuthSession(
+            serverURL: "https://private.corp.example",
+            accessToken: "acc",
+            refreshToken: "ref",
+            user: YGAuthUser(id: "u2", username: "corp")
+        )
+        let migratedCustom = YGAuthClient.migrateLegacyServerURLIfNeeded(&customSession)
+        try expectEqual(migratedCustom, false, "custom session is untouched")
+        try expectEqual(customSession.serverURL, "https://private.corp.example", "custom session serverURL preserved")
+
+        // 5. Login canonicalization & persistence path (canonicalServerURL + saveServerURL).
+        for legacyInput in [
+            "https://yg-vpn.juvymark1.workers.dev",
+            "  https://yg-vpn.juvymark1.workers.dev/  ",
+            "HTTPS://YG-VPN.JUVYMARK1.WORKERS.DEV:443///"
+        ] {
+            let canonical = try YGAuthClient.canonicalServerURL(for: legacyInput)
+            try expectEqual(canonical, "https://vpn.zelya.ai", "login canonicalServerURL upgrades \(legacyInput) to primary domain")
+
+            let persisted = YGAuthClient.saveServerURL(legacyInput, in: defaults)
+            try expectEqual(persisted, "https://vpn.zelya.ai", "saveServerURL returns migrated primary domain")
+            try expectEqual(
+                defaults.string(forKey: YGAuthClient.serverURLDefaultsKey),
+                "https://vpn.zelya.ai",
+                "saveServerURL never persists legacy workers.dev domain"
+            )
+
+            // Login request planning starts from migrated primary domain and keeps workers.dev as fallback.
+            let attempts = try YGAuthClient.requestAttempts(for: canonical, includeSystemProxy: false)
+            try expectEqual(
+                attempts,
+                [
+                    .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                    .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+                ],
+                "migrated login URL tries vpn.zelya.ai first and falls back to workers.dev"
+            )
+        }
+
+        let canonicalCorp = try YGAuthClient.canonicalServerURL(for: "  HTTPS://vpn.corp.example:8443/api///  ")
+        try expectEqual(canonicalCorp, "https://vpn.corp.example:8443/api", "custom corporate URL is normalized without domain rewrite")
+        try expectEqual(YGAuthClient.saveServerURL("https://vpn.corp.example:8443/api/", in: defaults), "https://vpn.corp.example:8443/api", "custom corporate URL saved verbatim")
+        try expectEqual(defaults.string(forKey: YGAuthClient.serverURLDefaultsKey), "https://vpn.corp.example:8443/api", "custom corporate URL preserved in defaults")
+
+        let canonicalWorkersSubpath = try YGAuthClient.canonicalServerURL(for: "https://yg-vpn.juvymark1.workers.dev/custom/")
+        try expectEqual(canonicalWorkersSubpath, "https://yg-vpn.juvymark1.workers.dev/custom", "workers.dev with custom path is preserved")
+
+        // Verify login() validates and canonicalizes legacy serverURL before credential check (no UserDefaults/Keychain side effects).
+        final class LoginErrorBox: @unchecked Sendable { var error: Error? }
+        let loginClient = YGAuthClient(service: "com.winjay.personalvpn.unit-test.\(UUID().uuidString)")
+        let legacyLoginBox = LoginErrorBox()
+        let legacySem = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                _ = try await loginClient.login(
+                    serverURL: "https://yg-vpn.juvymark1.workers.dev/",
+                    identifier: "   ",
+                    password: "",
+                    remember: false
+                )
+            } catch {
+                legacyLoginBox.error = error
+            }
+            legacySem.signal()
+        }
+        legacySem.wait()
+        try expectEqual(
+            legacyLoginBox.error as? YGAuthError,
+            .missingCredentials,
+            "login accepts legacy workers.dev URL and reaches credential validation"
+        )
+
+        let badLoginBox = LoginErrorBox()
+        let badSem = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                _ = try await loginClient.login(
+                    serverURL: "ftp://yg-vpn.juvymark1.workers.dev",
+                    identifier: "tester",
+                    password: "secret",
+                    remember: false
+                )
+            } catch {
+                badLoginBox.error = error
+            }
+            badSem.signal()
+        }
+        badSem.wait()
+        try expectEqual(
+            badLoginBox.error as? YGAuthError,
+            .invalidServerURL,
+            "login rejects non-http(s) server URL"
+        )
+    }
+
+    static func testSystemProxyDetection() throws {
+        // 1. Empty settings -> no active system proxy.
+        try expectEqual(YGAuthClient.hasActiveSystemProxy(settings: [:]), false, "empty proxy settings report no active proxy")
+
+        // 2. All switches disabled (even with stale host/URL values present) -> false.
+        let allDisabled: [AnyHashable: Any] = [
+            kCFNetworkProxiesHTTPEnable as String: 0,
+            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+            kCFNetworkProxiesHTTPSEnable as String: 0,
+            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+            kCFNetworkProxiesSOCKSEnable as String: 0,
+            kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+            kCFNetworkProxiesProxyAutoConfigEnable as String: 0,
+            kCFNetworkProxiesProxyAutoConfigURLString as String: "http://127.0.0.1/proxy.pac",
+            kCFNetworkProxiesProxyAutoDiscoveryEnable as String: 0,
+        ]
+        try expectEqual(YGAuthClient.hasActiveSystemProxy(settings: allDisabled), false, "all disabled proxies return false")
+
+        // 3. Enabled flags without a non-empty proxy host / PAC URL -> false.
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesHTTPEnable as String: 1,
+                kCFNetworkProxiesHTTPProxy as String: "   ",
+            ]),
+            false,
+            "HTTP enabled with blank proxy host returns false"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesHTTPSEnable as String: true,
+            ]),
+            false,
+            "HTTPS enabled without proxy host returns false"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesProxyAutoConfigEnable as String: 1,
+                kCFNetworkProxiesProxyAutoConfigURLString as String: "",
+            ]),
+            false,
+            "PAC enabled with empty URL returns false"
+        )
+
+        // 4. Individual proxy protocols enabled -> true.
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesHTTPEnable as String: 1,
+                kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+            ]),
+            true,
+            "HTTP proxy enabled returns true"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesHTTPEnable: NSNumber(value: 1),
+                kCFNetworkProxiesHTTPProxy: "127.0.0.1",
+            ]),
+            true,
+            "CFString keys with NSNumber enabled flag return true"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesHTTPSEnable as String: 1,
+                kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+            ]),
+            true,
+            "HTTPS proxy enabled returns true"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesSOCKSEnable as String: 1,
+                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+            ]),
+            true,
+            "SOCKS proxy enabled returns true"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesProxyAutoConfigEnable as String: 1,
+                kCFNetworkProxiesProxyAutoConfigURLString as String: "http://127.0.0.1:7890/proxy.pac",
+            ]),
+            true,
+            "PAC URL enabled returns true"
+        )
+        try expectEqual(
+            YGAuthClient.hasActiveSystemProxy(settings: [
+                kCFNetworkProxiesProxyAutoConfigEnable as String: true,
+                kCFNetworkProxiesProxyAutoConfigJavaScript as String: "function FindProxyForURL() { return 'DIRECT'; }",
+            ]),
+            true,
+            "PAC JavaScript enabled returns true"
+        )
+    }
+
+    static func testControlPlaneTransportAndFallbackPlan() throws {
+        // 1. URLSession proxy configuration invariants.
+        let directConfig = YGAuthClient.makeDirectSessionConfiguration()
+        try expectEqual(directConfig.timeoutIntervalForRequest, 8, "direct session uses 8s request timeout")
+        try expect(directConfig.connectionProxyDictionary != nil, "direct session sets empty proxy dictionary")
+        try expectEqual(directConfig.connectionProxyDictionary?.isEmpty, true, "direct session proxy dictionary is empty")
+
+        let proxyConfig = YGAuthClient.makeSystemProxySessionConfiguration()
+        try expect(proxyConfig.connectionProxyDictionary == nil, "system proxy session keeps connectionProxyDictionary nil to inherit macOS proxies")
+
+        // 2. Local hosts strictly use directSession only regardless of system proxy state.
+        for localURL in [
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://[::1]:8787",
+            "http://dev-box.local:8787"
+        ] {
+            for includeProxy in [true, false] {
+                let attempts = try YGAuthClient.requestAttempts(for: localURL, includeSystemProxy: includeProxy)
+                try expectEqual(
+                    attempts,
+                    [YGAuthClient.ControlPlaneRequestAttempt(baseURL: localURL, transport: .direct)],
+                    "local control plane \(localURL) (includeSystemProxy=\(includeProxy)) must only use direct transport"
+                )
+            }
+        }
+
+        // 3. Primary default control plane with active system proxy tries direct -> systemProxy -> legacy direct -> legacy systemProxy.
+        let primaryAttempts = try YGAuthClient.requestAttempts(for: "https://vpn.zelya.ai", includeSystemProxy: true)
+        try expectEqual(
+            primaryAttempts,
+            [
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .systemProxy),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .systemProxy),
+            ],
+            "primary control plane attempt order matches direct-first + proxy + legacy fallback"
+        )
+
+        // 3b. Without an active system proxy, skip .systemProxy completely (avoid duplicate 10s timeouts).
+        let primaryDirectOnly = try YGAuthClient.requestAttempts(for: "https://vpn.zelya.ai", includeSystemProxy: false)
+        try expectEqual(
+            primaryDirectOnly,
+            [
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+            ],
+            "primary control plane skips systemProxy when no system proxy is active"
+        )
+
+        // 4. Legacy workers.dev falls back symmetrically to vpn.zelya.ai.
+        let legacyAttempts = try YGAuthClient.requestAttempts(for: "https://yg-vpn.juvymark1.workers.dev", includeSystemProxy: true)
+        try expectEqual(
+            legacyAttempts,
+            [
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .systemProxy),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .systemProxy),
+            ],
+            "legacy control plane falls back to primary custom domain"
+        )
+
+        let legacyDirectOnly = try YGAuthClient.requestAttempts(for: "https://yg-vpn.juvymark1.workers.dev", includeSystemProxy: false)
+        try expectEqual(
+            legacyDirectOnly,
+            [
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+            ],
+            "legacy control plane skips systemProxy when inactive"
+        )
+
+        // 5. Custom remote control plane tries direct -> systemProxy (when active) and NEVER leaks to public domains.
+        let customAttempts = try YGAuthClient.requestAttempts(for: "https://vpn.corp.example", includeSystemProxy: true)
+        try expectEqual(
+            customAttempts,
+            [
+                .init(baseURL: "https://vpn.corp.example", transport: .direct),
+                .init(baseURL: "https://vpn.corp.example", transport: .systemProxy),
+            ],
+            "custom control plane only retries across direct/proxy without leaking to public domains"
+        )
+        let customDirectOnly = try YGAuthClient.requestAttempts(for: "https://vpn.corp.example", includeSystemProxy: false)
+        try expectEqual(
+            customDirectOnly,
+            [
+                .init(baseURL: "https://vpn.corp.example", transport: .direct),
+            ],
+            "custom control plane without system proxy only tries direct once"
+        )
+
+        // 6. Download attempt planning preserves paths and swaps only official control-plane hosts.
+        let cpDownloadURL = URL(string: "https://vpn.zelya.ai/api/v1/client/releases/r1/download")!
+        let cpDownloadAttempts = YGAuthClient.downloadAttempts(for: cpDownloadURL, includeSystemProxy: true)
+        try expectEqual(cpDownloadAttempts.count, 4, "control-plane DMG download gets 4 attempts when system proxy is active")
+        try expectEqual(
+            cpDownloadAttempts[2],
+            .init(url: URL(string: "https://yg-vpn.juvymark1.workers.dev/api/v1/client/releases/r1/download")!, transport: .direct),
+            "control-plane DMG fallback preserves download path on alternate domain"
+        )
+
+        let cpDownloadDirectOnly = YGAuthClient.downloadAttempts(for: cpDownloadURL, includeSystemProxy: false)
+        try expectEqual(
+            cpDownloadDirectOnly,
+            [
+                .init(url: cpDownloadURL, transport: .direct),
+                .init(url: URL(string: "https://yg-vpn.juvymark1.workers.dev/api/v1/client/releases/r1/download")!, transport: .direct),
+            ],
+            "control-plane DMG download skips systemProxy when inactive"
+        )
+
+        let ghDownloadURL = URL(string: "https://github.com/org/repo/releases/download/v1.0.10/YG-VPN.dmg")!
+        let ghDownloadAttempts = YGAuthClient.downloadAttempts(for: ghDownloadURL, includeSystemProxy: true)
+        try expectEqual(
+            ghDownloadAttempts,
+            [
+                .init(url: ghDownloadURL, transport: .direct),
+                .init(url: ghDownloadURL, transport: .systemProxy),
+            ],
+            "third-party DMG download falls back direct -> systemProxy when active"
+        )
+
+        let ghDownloadDirectOnly = YGAuthClient.downloadAttempts(for: ghDownloadURL, includeSystemProxy: false)
+        try expectEqual(
+            ghDownloadDirectOnly,
+            [
+                .init(url: ghDownloadURL, transport: .direct),
+            ],
+            "third-party DMG download skips systemProxy when inactive"
+        )
+
+        // 7. URLError fallback classification (legacy single-arg compatibility == .full).
+        for code: URLError.Code in [
+            .timedOut, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+            .notConnectedToInternet, .networkConnectionLost, .secureConnectionFailed,
+            .serverCertificateUntrusted
+        ] {
+            try expectEqual(YGAuthClient.shouldFallback(for: URLError(code)), true, "\(code) should trigger fallback")
+        }
+        for code: URLError.Code in [.cancelled, .userCancelledAuthentication, .badURL, .unsupportedURL] {
+            try expectEqual(YGAuthClient.shouldFallback(for: URLError(code)), false, "\(code) must NOT trigger fallback")
+        }
+
+        // 8. Async fallback execution behavior (network errors retry; HTTP status & cancellation stop immediately).
+        final class AsyncBox<T>: @unchecked Sendable {
+            var value: Result<T, Error>?
+            var visited: [YGAuthClient.ControlPlaneRequestAttempt] = []
+        }
+
+        func runFallbackTest(
+            attempts: [YGAuthClient.ControlPlaneRequestAttempt],
+            policy: YGAuthClient.ControlPlaneFallbackPolicy = .full,
+            handler: @escaping @Sendable (YGAuthClient.ControlPlaneRequestAttempt) async throws -> Int
+        ) -> (Result<Int, Error>, [YGAuthClient.ControlPlaneRequestAttempt]) {
+            let box = AsyncBox<Int>()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                do {
+                    let result = try await YGAuthClient.executeWithFallback(attempts: attempts, policy: policy) { attempt in
+                        box.visited.append(attempt)
+                        return try await handler(attempt)
+                    }
+                    box.value = .success(result)
+                } catch {
+                    box.value = .failure(error)
+                }
+                sem.signal()
+            }
+            sem.wait()
+            return (box.value!, box.visited)
+        }
+
+        // 8a. Direct timeout falls back to systemProxy and succeeds on attempt 2 under .full policy.
+        let (resProxy, visitedProxy) = runFallbackTest(attempts: primaryAttempts, policy: .full) { attempt in
+            if attempt.transport == .direct {
+                throw URLError(.timedOut)
+            }
+            return 200
+        }
+        try expectEqual(try resProxy.get(), 200, "falls back to systemProxy on direct timeout")
+        try expectEqual(visitedProxy.count, 2, "stops immediately once systemProxy succeeds")
+        try expectEqual(visitedProxy[1].transport, .systemProxy, "second attempt used systemProxy")
+
+        // 8a2. Under .full policy, repeated timeouts walk all 4 attempts in exact order.
+        let (resAllTimedOut, visitedAllTimedOut) = runFallbackTest(attempts: primaryAttempts, policy: .full) { _ in
+            throw URLError(.timedOut)
+        }
+        if case .failure(let err as URLError) = resAllTimedOut {
+            try expectEqual(err.code, .timedOut, "exhausted .full timeout surfaces .timedOut")
+        } else {
+            throw TestFailure(description: "all timed out should fail with URLError.timedOut")
+        }
+        try expectEqual(visitedAllTimedOut, primaryAttempts, ".full policy traverses every attempt in order on .timedOut")
+
+        // 8b. Primary domain unreachable via direct & proxy -> falls back to alternate domain direct.
+        let (resAlt, visitedAlt) = runFallbackTest(attempts: primaryAttempts, policy: .full) { attempt in
+            if attempt.baseURL == "https://vpn.zelya.ai" {
+                throw URLError(.cannotConnectToHost)
+            }
+            return 200
+        }
+        try expectEqual(try resAlt.get(), 200, "falls back to legacy domain when primary is unreachable")
+        try expectEqual(visitedAlt.count, 3, "reaches alternate domain on 3rd attempt")
+        try expectEqual(visitedAlt[2], .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct), "3rd attempt uses legacy direct")
+
+        // 8c. HTTP error response (e.g. 401/500) returned directly MUST NOT trigger retries.
+        let (resHTTP401, visitedHTTP401) = runFallbackTest(attempts: primaryAttempts, policy: .full) { _ in
+            return 401
+        }
+        try expectEqual(try resHTTP401.get(), 401, "HTTP 401 returned without retry")
+        try expectEqual(visitedHTTP401.count, 1, "HTTP response stops after 1st attempt")
+
+        // 8d. Cancellation MUST abort immediately without fallback.
+        let (resCancelled, visitedCancelled) = runFallbackTest(attempts: primaryAttempts, policy: .full) { _ in
+            throw URLError(.cancelled)
+        }
+        if case .failure(let err) = resCancelled {
+            try expect(err is CancellationError, "URLError.cancelled surfaces as CancellationError")
+        } else {
+            throw TestFailure(description: "cancelled request should fail")
+        }
+        try expectEqual(visitedCancelled.count, 1, "cancelled request stops after 1st attempt")
+    }
+
+    static func testControlPlaneFallbackPolicyAndSendData() throws {
+        // 1. Default policy inference from HTTP method.
+        for safeMethod in ["GET", "get", "HEAD", "OPTIONS"] {
+            try expectEqual(
+                YGAuthClient.defaultFallbackPolicy(forMethod: safeMethod),
+                .full,
+                "\(safeMethod) defaults to .full fallback policy"
+            )
+        }
+        for writeMethod in ["POST", "post", "PATCH", "PUT", "DELETE"] {
+            try expectEqual(
+                YGAuthClient.defaultFallbackPolicy(forMethod: writeMethod),
+                .preConnectOnly,
+                "\(writeMethod) defaults to .preConnectOnly fallback policy"
+            )
+        }
+
+        // 2. .preConnectOnly allows ONLY pre-connect/DNS/TLS errors and blocks ambiguous post-send failures.
+        let preConnectAllowed: [URLError.Code] = [
+            .cannotFindHost,
+            .dnsLookupFailed,
+            .cannotConnectToHost,
+            .notConnectedToInternet,
+            .internationalRoamingOff,
+            .callIsActive,
+            .dataNotAllowed,
+            .secureConnectionFailed,
+            .serverCertificateHasBadDate,
+            .serverCertificateUntrusted,
+            .serverCertificateHasUnknownRoot,
+            .serverCertificateNotYetValid,
+            .clientCertificateRejected,
+            .clientCertificateRequired,
+            .cannotLoadFromNetwork,
+        ]
+        for code in preConnectAllowed {
+            try expectEqual(
+                YGAuthClient.shouldFallback(for: URLError(code), policy: .preConnectOnly),
+                true,
+                ".preConnectOnly must allow fallback for pre-connect error \(code)"
+            )
+            try expectEqual(
+                YGAuthClient.shouldFallback(for: URLError(code), policy: .full),
+                true,
+                ".full must allow fallback for \(code)"
+            )
+        }
+
+        let preConnectForbidden: [URLError.Code] = [
+            .timedOut,
+            .networkConnectionLost,
+            .badServerResponse,
+            .cancelled,
+            .userCancelledAuthentication,
+            .badURL,
+            .unsupportedURL,
+        ]
+        for code in preConnectForbidden {
+            try expectEqual(
+                YGAuthClient.shouldFallback(for: URLError(code), policy: .preConnectOnly),
+                false,
+                ".preConnectOnly MUST NOT retry \(code)"
+            )
+        }
+
+        // 3. executeWithFallback under .preConnectOnly stops immediately on .timedOut / .networkConnectionLost / .badServerResponse.
+        let primaryAttempts = try YGAuthClient.requestAttempts(for: "https://vpn.zelya.ai", includeSystemProxy: true)
+
+        final class ExecBox<T>: @unchecked Sendable {
+            var result: Result<T, Error>?
+            var visited: [YGAuthClient.ControlPlaneRequestAttempt] = []
+        }
+
+        func runPolicyExec(
+            policy: YGAuthClient.ControlPlaneFallbackPolicy,
+            handler: @escaping @Sendable (YGAuthClient.ControlPlaneRequestAttempt) async throws -> Int
+        ) -> (Result<Int, Error>, [YGAuthClient.ControlPlaneRequestAttempt]) {
+            let box = ExecBox<Int>()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                do {
+                    let val = try await YGAuthClient.executeWithFallback(attempts: primaryAttempts, policy: policy) { attempt in
+                        box.visited.append(attempt)
+                        return try await handler(attempt)
+                    }
+                    box.result = .success(val)
+                } catch {
+                    box.result = .failure(error)
+                }
+                sem.signal()
+            }
+            sem.wait()
+            return (box.result!, box.visited)
+        }
+
+        for stopCode: URLError.Code in [.timedOut, .networkConnectionLost, .badServerResponse] {
+            let (res, visited) = runPolicyExec(policy: .preConnectOnly) { _ in
+                throw URLError(stopCode)
+            }
+            if case .failure(let err as URLError) = res {
+                try expectEqual(err.code, stopCode, ".preConnectOnly surfaces \(stopCode)")
+            } else {
+                throw TestFailure(description: ".preConnectOnly must fail with \(stopCode)")
+            }
+            try expectEqual(visited.count, 1, ".preConnectOnly stops after 1st attempt on \(stopCode)")
+        }
+
+        for retryCode: URLError.Code in [.cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .secureConnectionFailed] {
+            let (res, visited) = runPolicyExec(policy: .preConnectOnly) { attempt in
+                if attempt == primaryAttempts[0] {
+                    throw URLError(retryCode)
+                }
+                return 200
+            }
+            try expectEqual(try res.get(), 200, ".preConnectOnly falls back cleanly on \(retryCode)")
+            try expectEqual(visited.count, 2, ".preConnectOnly advances to attempt 2 on \(retryCode)")
+        }
+
+        // 4. End-to-end sendControlPlaneData verification using isolated mock URLProtocol sessions.
+        final class MockControlPlaneProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var handler: ((URLRequest) -> Result<(Int, Data), Error>)?
+            nonisolated(unsafe) static var recordedRequests: [(method: String, url: String)] = []
+
+            static func reset(handler: @escaping (URLRequest) -> Result<(Int, Data), Error>) {
+                lock.lock()
+                self.handler = handler
+                self.recordedRequests = []
+                lock.unlock()
+            }
+
+            static func snapshotRequests() -> [(method: String, url: String)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return recordedRequests
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                Self.recordedRequests.append((request.httpMethod ?? "GET", request.url?.absoluteString ?? ""))
+                let activeHandler = Self.handler
+                Self.lock.unlock()
+
+                guard let activeHandler, let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                switch activeHandler(request) {
+                case .success(let (status, data)):
+                    let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                case .failure(let err):
+                    client?.urlProtocol(self, didFailWithError: err)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let mockConfig = URLSessionConfiguration.ephemeral
+        mockConfig.protocolClasses = [MockControlPlaneProtocol.self]
+        let mockDirect = URLSession(configuration: mockConfig)
+        let mockProxy = URLSession(configuration: mockConfig)
+        defer {
+            mockDirect.invalidateAndCancel()
+            mockProxy.invalidateAndCancel()
+        }
+
+        func runSendData(
+            method: String,
+            path: String,
+            fallbackPolicy: YGAuthClient.ControlPlaneFallbackPolicy? = nil,
+            includeSystemProxy: Bool = true
+        ) -> Result<Int, Error> {
+            final class Box: @unchecked Sendable { var res: Result<Int, Error>? }
+            let box = Box()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                do {
+                    let (_, http) = try await YGAuthClient.sendControlPlaneData(
+                        baseURL: "https://vpn.zelya.ai",
+                        path: path,
+                        method: method,
+                        bodyData: method == "GET" ? nil : Data("{}".utf8),
+                        fallbackPolicy: fallbackPolicy,
+                        includeSystemProxy: includeSystemProxy,
+                        directSession: mockDirect,
+                        standardSession: mockProxy
+                    )
+                    box.res = .success(http.statusCode)
+                } catch {
+                    box.res = .failure(error)
+                }
+                sem.signal()
+            }
+            sem.wait()
+            return box.res!
+        }
+
+        // 4a. Non-idempotent POST /api/v1/client/traffic defaults to .preConnectOnly -> NO duplicate send on timeout!
+        MockControlPlaneProtocol.reset { _ in .failure(URLError(.timedOut)) }
+        let trafficTimeoutRes = runSendData(method: "POST", path: "/api/v1/client/traffic", includeSystemProxy: true)
+        if case .failure(let err as URLError) = trafficTimeoutRes {
+            try expectEqual(err.code, .timedOut, "POST /client/traffic surfaces timeout without retrying")
+        } else {
+            throw TestFailure(description: "POST /client/traffic timeout should fail")
+        }
+        try expectEqual(MockControlPlaneProtocol.snapshotRequests().count, 1, "POST /client/traffic MUST send only once on timeout")
+
+        // 4b. Non-idempotent POST /api/v1/client/traffic still falls back on pre-connect .cannotConnectToHost.
+        let trafficAttemptCounter = NSLock()
+        var trafficAttempts = 0
+        MockControlPlaneProtocol.reset { _ in
+            trafficAttemptCounter.lock()
+            trafficAttempts += 1
+            let current = trafficAttempts
+            trafficAttemptCounter.unlock()
+            if current == 1 {
+                return .failure(URLError(.cannotConnectToHost))
+            }
+            return .success((200, Data(#"{"ok":true}"#.utf8)))
+        }
+        let trafficPreConnectRes = runSendData(method: "POST", path: "/api/v1/client/traffic", includeSystemProxy: false)
+        try expectEqual(try trafficPreConnectRes.get(), 200, "POST /client/traffic falls back to alternate domain on pre-connect failure")
+        try expectEqual(
+            MockControlPlaneProtocol.snapshotRequests().map(\.url),
+            [
+                "https://vpn.zelya.ai/api/v1/client/traffic",
+                "https://yg-vpn.juvymark1.workers.dev/api/v1/client/traffic",
+            ],
+            "POST /client/traffic skips systemProxy when inactive and retries alternate domain on cannotConnectToHost"
+        )
+
+        // 4c. POST /api/v1/auth/login with explicit .full policy DOES fall back on direct timeout.
+        let loginAttemptCounter = NSLock()
+        var loginAttempts = 0
+        MockControlPlaneProtocol.reset { _ in
+            loginAttemptCounter.lock()
+            loginAttempts += 1
+            let current = loginAttempts
+            loginAttemptCounter.unlock()
+            if current == 1 {
+                return .failure(URLError(.timedOut))
+            }
+            return .success((200, Data(#"{"ok":true}"#.utf8)))
+        }
+        let loginFallbackRes = runSendData(method: "POST", path: "/api/v1/auth/login", fallbackPolicy: .full, includeSystemProxy: true)
+        try expectEqual(try loginFallbackRes.get(), 200, "POST /auth/login with .full policy falls back on direct timeout")
+        try expectEqual(MockControlPlaneProtocol.snapshotRequests().count, 2, "POST /auth/login advances to attempt 2 on timeout")
     }
 
     static func testDecodeSyncLoginAndErrorJSON() throws {
@@ -1319,8 +2073,12 @@ struct TestAuthSyncRunner {
     }
 
     static func testControlPlaneDirectRuleAndFakeIPFilter() throws {
-        // Public control-plane endpoints (e.g. *.workers.dev) must NOT be forced DIRECT so they can route via proxy.
-        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev") == nil, "public worker domain returns nil")
+        // Public *.workers.dev endpoints must NOT be forced DIRECT so they can route via proxy,
+        // while the directly reachable custom domain (vpn.zelya.ai) bypasses proxy and fake-ip.
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev") == nil, "public workers.dev domain returns nil")
+        let customCP = YGMihomoEngine.controlPlaneDirectRule(for: "https://vpn.zelya.ai")
+        try expectEqual(customCP?.rule, "DOMAIN,vpn.zelya.ai,DIRECT", "custom control-plane domain produces DOMAIN direct rule")
+        try expectEqual(customCP?.fakeIPFilterHost, "vpn.zelya.ai", "custom control-plane domain enters fake-ip-filter")
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://[2001:db8::1]:8443") == nil, "public IPv6 returns nil")
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "http://172.32.0.1:8787") == nil, "non-RFC1918 IPv4 returns nil")
 

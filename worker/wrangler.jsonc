@@ -5,6 +5,13 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-06",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "vpn.zelya.ai",
+      "custom_domain": true
+    }
+  ],
   "placement": {
     "mode": "smart"
   },
