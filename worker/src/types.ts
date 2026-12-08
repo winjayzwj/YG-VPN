@@ -7,6 +7,7 @@ export interface R2ReleaseObject {
   size: number;
   etag?: string;
   httpEtag?: string;
+  checksums?: { sha256?: ArrayBuffer };
   httpMetadata?: {
     contentType?: string;
   };
@@ -15,6 +16,8 @@ export interface R2ReleaseObject {
 }
 
 export interface R2ReleasePutOptions {
+  onlyIf?: Headers;
+  sha256?: string;
   httpMetadata?: {
     contentType?: string;
   };

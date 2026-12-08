@@ -1306,6 +1306,18 @@ export function appReleaseToView(row: AppReleaseRow): AppReleaseView {
   };
 }
 
+export async function readActiveAppRelease(q: DbQueryable, platform: AppReleasePlatform): Promise<AppReleaseView | null> {
+  const res = await q.query<AppReleaseRow>(
+    `SELECT ${APP_RELEASE_SELECT_COLS}
+     FROM app_releases
+     WHERE platform = $1 AND is_active = TRUE
+     ORDER BY published_at DESC, updated_at DESC
+     LIMIT 1`,
+    [platform]
+  );
+  return res.rows[0] ? appReleaseToView(res.rows[0]) : null;
+}
+
 export async function getActiveAppRelease(
   q: DbQueryable,
   platform: AppReleasePlatform = "macos"
@@ -1316,15 +1328,7 @@ export async function getActiveAppRelease(
     return { release: cached.value.release ?? null, cacheHit: true };
   }
 
-  const res = await q.query<AppReleaseRow>(
-    `SELECT ${APP_RELEASE_SELECT_COLS}
-     FROM app_releases
-     WHERE platform = $1 AND is_active = TRUE
-     ORDER BY published_at DESC, updated_at DESC
-     LIMIT 1`,
-    [platform]
-  );
-  const release = res.rows[0] ? appReleaseToView(res.rows[0]) : null;
+  const release = await readActiveAppRelease(q, platform);
   await pgCacheSet(
     q,
     key,

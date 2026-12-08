@@ -4,12 +4,12 @@
 
 ```sh
 python3 Windows/packaging/release.py prepare
-GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.12
+GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.13
 ```
 
-prepare 下载并校验 Mihomo v1.19.34、Wintun 0.14.1、Mihomo 源码及 NSIS 3.13，准备当前 Go 模块缓存。下载和工具位于 Windows/.cache/。package 关闭 Go 网络代理，依次构建 amd64 和 arm64。单架构使用 --arch amd64 或 --arch arm64。实际 Go 二进制使用 -X main.version=1.0.12，版本随 --version 替换。命令在临时源码副本中嵌入图标和 asInvoker 清单。
+prepare 下载并校验 Mihomo v1.19.34、Wintun 0.14.1、Mihomo 源码及 NSIS 3.13，准备当前 Go 模块缓存。下载和工具位于 Windows/.cache/。package 关闭 Go 网络代理，依次构建 amd64 和 arm64。单架构使用 --arch amd64 或 --arch arm64。实际 Go 二进制使用 -X main.version=1.0.13，版本随 --version 替换。命令在临时源码副本中嵌入图标和 asInvoker 清单。
 
-两个 Setup EXE 输出到 Windows/dist/。同时构建两种架构时，脚本在 Windows/dist/channel/ 生成两个版本 ZIP 和一个通道 ZIP。--arch 单架构构建只输出该架构的 Setup。--notes 可填写发布说明，--force-update 可设置清单中的 forceUpdate。通道清单记录每个 ZIP 内 Setup 的字节数和 SHA-256。
+两个 Setup EXE 输出到 Windows/dist/。同时构建两种架构时，脚本在 Windows/dist/channel/ 生成两个架构的版本 ZIP、版本化 release.json 和兼容旧客户端的通道 ZIP。--arch 单架构构建只输出该架构的 Setup。--notes 可填写发布说明，--force-update 可设置打包清单的初始 forceUpdate，线上通道采用后台当前活动记录的值。通道清单记录每个 ZIP 内 Setup 的字节数和 SHA-256。
 
 对外品牌名为「意构加速」；为保持旧版本就地升级与卸载兼容，安装路径固定为原生 Program Files 下的 `YG VPN`，主程序名维持 `YG-VPN.exe`（默认本地混合代理端口为 `127.0.0.1:7897`）。`YG-VPN.exe` 的同级 `assets/` 内包含 `mihomo.exe`、`wintun.dll`、`GeoData/`、`ai-policy.json`、`Fonts/`、`AvatarsRuntime/`、`Brand/`、`YG-VPN.ico` 和许可文件。数据来自显式文件清单。登录身份与设备节点由应用单独配置，包内无预置节点。Mihomo 对应版本的源码归档保存在 `Windows/.cache/downloads/mihomo-source.zip`，可与二进制发布物一并提供。
 
@@ -26,26 +26,11 @@ Windows 真机验收应覆盖两种 CPU 上的首次安装、开始菜单启动�
 ```
 
 
-## R2 发布顺序
+## 发布 Windows 更新
 
-构建成功、安装包验收通过且获得发布授权后，操作员从项目根目录运行以下命令。调用 `wrangler` 前务必先清理 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 等代理环境变量，避免 Cloudflare API 与 R2 上传受本机代理干扰。每次发布使用新版本号。Worker 为下载响应设置一年 immutable 缓存，已发布版本键应保留其原始字节。桶中只写以下三个 Windows 对象，通道对象最后上传。[Wrangler 上传说明](https://developers.cloudflare.com/r2/objects/upload-objects/)
+在同一份正式 GitHub Release（如 `windows-v1.0.13`）上传两个 Setup EXE、`Windows/dist/channel/` 中的全部制品、`SHA256SUMS.txt` 和 `accept-windows.ps1`。同一版本的制品使用固定字节，重新构建后请递增版本号。
 
-```sh
-(
-  set -e
-  unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
-  cd worker
-  version=1.0.12
-  for arch in amd64 arm64; do
-    key="YG-VPN-Windows-v${version}-${arch}.zip"
-    npx wrangler r2 object put "yg-vpn-releases/$key" --file "../Windows/dist/channel/$key" --content-type application/zip --remote
-  done
-  key=YG-VPN-Windows-Channel.zip
-  npx wrangler r2 object put "yg-vpn-releases/$key" --file "../Windows/dist/channel/$key" --content-type application/zip --remote
-)
-```
-
-下载入口优先为 `https://vpn.zelya.ai/api/v1/client/release/download/` 加对象键，备用回退入口为 `https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/` 加对象键。架构 ZIP 仅含对应的 Setup EXE。通道 ZIP 仅含 UTF-8 `release.json`，大小小于 64 KiB。通道的读取请求包含 `?check=<nonce>`。
+在管理后台的「版本推送」选择 Windows，指定对应 tag 和强更设置后发布。Worker 从同一 tag 核对两种架构的摘要，将版本 ZIP 和清单写入 R2，然后激活 Windows 版本。客户端及提权安装器通过原有的 `YG-VPN-Windows-Channel.zip` 地址获取当前版本和强更设置。后台撤回或重新激活版本后，下次检查会读取新的设置。
 
 ## 离线 Windows 验收
 

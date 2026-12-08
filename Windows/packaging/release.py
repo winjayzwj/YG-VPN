@@ -222,9 +222,11 @@ def write_channel(version, notes, force_update):
         if len(data) >= 65536:
             raise SystemExit("release.json must be under 64 KiB")
         index = stage / "YG-VPN-Windows-Channel.zip"
+        version_manifest = stage / f"YG-VPN-Windows-v{version}-release.json"
+        version_manifest.write_bytes(data)
         with zipfile.ZipFile(index, "w") as archive:
             archive.writestr(zipfile.ZipInfo("release.json"), data)
-        for src in [*packages, index]:
+        for src in [*packages, version_manifest, index]:
             os.replace(src, channel / src.name)
             print("channel/" + src.name, flush=True)
 

@@ -4,6 +4,7 @@ import {
   ADMIN_SESSION_PREFIX,
   ADMIN_SESSION_TTL_SEC,
   TokenManager,
+  hashPassword,
   hashPasswordScrypt,
   hashSessionToken,
 } from "../src/crypto.js";
@@ -119,6 +120,53 @@ function makeHarness(
 }
 
 describe("Cloudflare Worker Control Plane API", () => {
+  it.each([
+    ["Windows 10.0.22631 (amd64)", "windows"],
+    ["Windows 10.0.26100 (arm64)", "windows"],
+    ["macOS 15.2", "macos"],
+  ])("identifies older clients reporting %s on login and refresh", async (osVersion, platform) => {
+    const h = makeHarness();
+    const tokens = new TokenManager(h.env.YG_TOKEN_SECRET!, h.now);
+    const password = "MemberPassword123!";
+    h.db.state.users.push({
+      id: "11111111-1111-4111-8111-111111111111",
+      username: "legacy",
+      email: "legacy@example.com",
+      role: "member",
+      is_admin: false,
+      status: "active",
+      password_hash: await hashPassword(password),
+      max_devices: 1,
+      expires_at: null,
+      sync_version: 1,
+      failed_login_attempts: 0,
+      locked_until: null,
+      avatar_id: "",
+      created_at: h.now().toISOString(),
+      updated_at: h.now().toISOString(),
+    });
+    const login = await h.req("POST", "/api/v1/auth/login", {
+      body: { identifier: "legacy", password, osVersion, deviceFingerprint: "same-device" },
+    });
+    expect(login.status).toBe(200);
+    const audit = h.db.state.auditLogs.find((log) => log.action === "auth.login");
+    expect(audit?.detail).toMatchObject({ clientType: platform });
+    const expectedAccess = { kind: "ok", value: { typ: platform } };
+    const expectedRefresh = { kind: "ok", value: { platform } };
+    expect(tokens.verifyAccessToken(String(login.json.accessToken))).toMatchObject(expectedAccess);
+    expect(tokens.validateRefreshToken(String(login.json.refreshToken))).toMatchObject(expectedRefresh);
+
+    // Previously deployed Workers issued macOS refresh tokens to both clients.
+    const legacy = tokens.generateRefreshToken(3600, "macos");
+    h.db.state.devices[0]!.refresh_token_hash = legacy.hash;
+    const refreshed = await h.req("POST", "/api/v1/auth/refresh", {
+      body: { refreshToken: legacy.token },
+    });
+    expect(refreshed.status).toBe(200);
+    expect(tokens.verifyAccessToken(String(refreshed.json.accessToken))).toMatchObject(expectedAccess);
+    expect(tokens.validateRefreshToken(String(refreshed.json.refreshToken))).toMatchObject(expectedRefresh);
+  });
+
   it("reports health status and handles DB outage gracefully", async () => {
     const h = makeHarness();
     const ok = await h.req("GET", "/api/v1/health");

@@ -34,6 +34,9 @@ func (f *fakeProxy) save(r *proxyReceipt) error {
 func (f *fakeProxy) refresh() error { return nil }
 
 func TestRestoreAfterCrashOrTakeover(t *testing.T) {
+	origProbe := loopbackPortAlive
+	t.Cleanup(func() { loopbackPortAlive = origProbe })
+	loopbackPortAlive = func(host string, port int) bool { return false }
 	old := proxyState{Flags: 13, Server: "prior.example:8080"}
 	applied := proxyState{Flags: 3, Server: "127.0.0.1:7890"}
 	external := proxyState{Flags: 3, Server: "127.0.0.1:9999"}
@@ -44,6 +47,7 @@ func TestRestoreAfterCrashOrTakeover(t *testing.T) {
 		{"crash before native write", old, old}, {"crash after native write", applied, old},
 		{"another manager changed server", external, external},
 		{"user disabled endpoint", proxyState{1, applied.Server}, proxyState{1, applied.Server}},
+		{"user enabled auto-detection while connected", proxyState{11, applied.Server}, proxyState{9, ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &fakeProxy{live: tc.live, saved: &proxyReceipt{Before: old, Applied: applied}}
@@ -126,6 +130,21 @@ func TestExternalTakeoverDuringProxyJournalFlush(t *testing.T) {
 	}
 }
 
+func TestExternalTakeoverDuringRestoreProbe(t *testing.T) {
+	applied := proxyState{3, "127.0.0.1:7890"}
+	external := proxyState{3, "proxy.example:8080"}
+	s := &fakeProxy{live: applied, saved: &proxyReceipt{Before: proxyState{3, "localhost:7891"}, Applied: applied}}
+	origProbe := loopbackPortAlive
+	t.Cleanup(func() { loopbackPortAlive = origProbe })
+	loopbackPortAlive = func(host string, port int) bool {
+		s.live = external
+		return false
+	}
+	if err := changeProxy(s, ""); err != nil || s.live != external || s.saved != nil {
+		t.Fatalf("restore after takeover = %+v, receipt=%+v, err=%v", s.live, s.saved, err)
+	}
+}
+
 func TestDeadLoopbackProxySanitizedBeforeSave(t *testing.T) {
 	origProbe := loopbackPortAlive
 	origFlush := flushDNSCacheImpl
@@ -143,6 +162,7 @@ func TestDeadLoopbackProxySanitizedBeforeSave(t *testing.T) {
 		wantClean proxyState
 	}{
 		{"ipv4 loopback dead", proxyState{Flags: 3, Server: "127.0.0.1:7897"}, proxyState{Flags: 1, Server: ""}},
+		{"manual proxy only", proxyState{Flags: 2, Server: "127.0.0.1:7897"}, proxyState{Flags: 1, Server: ""}},
 		{"localhost dead", proxyState{Flags: 11, Server: "localhost:7897"}, proxyState{Flags: 9, Server: ""}},
 		{"ipv6 loopback dead", proxyState{Flags: 3, Server: "[::1]:7897"}, proxyState{Flags: 1, Server: ""}},
 		{"per-protocol dead loopback", proxyState{Flags: 3, Server: "http=127.0.0.1:7897;https=127.0.0.1:7897;socks=127.0.0.1:7898"}, proxyState{Flags: 1, Server: ""}},
@@ -247,6 +267,26 @@ func TestRestoreLiveVsDeadLoopbackProxyAndDNSFlush(t *testing.T) {
 			t.Fatalf("probeCalls=%d live=%+v flushed=%d", probeCalls, s.live, flushed)
 		}
 	})
+}
+
+func TestCrashRestoreWhileSessionPortsAreStillListening(t *testing.T) {
+	origProbe := loopbackPortAlive
+	t.Cleanup(func() { loopbackPortAlive = origProbe })
+	// The desktop owns IPv4 on these ports. A separate IPv6 proxy uses port 7891.
+	loopbackPortAlive = func(host string, port int) bool {
+		return host == "127.0.0.1" || host == "localhost" || (host == "::1" && port == 7891)
+	}
+	want := proxyState{Flags: 3, Server: "socks=localhost:7891;https=corp.example:8080"}
+	s := &fakeProxy{live: proxyState{Flags: 3, Server: "http=127.0.0.1:7890;socks=localhost:7891;https=corp.example:8080"}}
+	if err := changeProxy(s, "127.0.0.1:7892", 7890, 7891, 7892); err != nil {
+		t.Fatal(err)
+	}
+	if s.saved == nil || s.saved.Before != want {
+		t.Fatalf("saved proxy baseline = %+v, want %+v", s.saved, want)
+	}
+	if err := changeProxy(s, ""); err != nil || s.live != want || s.saved != nil {
+		t.Fatalf("watchdog restore = %+v, receipt=%+v, err=%v", s.live, s.saved, err)
+	}
 }
 
 func TestDefaultLoopbackPortAliveRealSocket(t *testing.T) {

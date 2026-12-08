@@ -160,13 +160,27 @@ test('needsTakeoverWarning detects connected state without TUN or system proxy',
 
 test('buildTakeoverPatch produces valid settings patches with default port 7897 fallback', () => {
   assert.deepEqual(buildTakeoverPatch({ proxyEnabled: false, mixedPort: 0, httpPort: 0, socksPort: 0 }, 'systemProxy', true),
-    { systemProxyEnabled: true, proxyEnabled: true, mixedPort: 7897 })
+    { tunEnabled: false, systemProxyEnabled: true, proxyEnabled: true, mixedPort: 7897 })
   assert.deepEqual(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 7897 }, 'systemProxy', true),
-    { systemProxyEnabled: true, mixedPort: 7898 })
+    { tunEnabled: false, systemProxyEnabled: true, mixedPort: 7898 })
   assert.deepEqual(buildTakeoverPatch({ proxyEnabled: false, mixedPort: 0, httpPort: 0, socksPort: 0 }, 'tun', false),
-    { tunEnabled: false, proxyEnabled: true, mixedPort: 7897 })
+    { tunEnabled: false, systemProxyEnabled: true, proxyEnabled: true, mixedPort: 7897 })
   assert.deepEqual(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 7897 }, 'tun', true),
-    { tunEnabled: true })
+    { tunEnabled: true, systemProxyEnabled: false })
+})
+
+test('leaving TUN and selecting system proxy both install an HTTP-capable listener', () => {
+  const tun = { tunEnabled: true, systemProxyEnabled: false, proxyEnabled: true, httpPort: 8083, socksPort: 1080 }
+  for (const [kind, enable] of [['tun', false], ['systemProxy', true]]) {
+    const next = { ...tun, ...buildTakeoverPatch(tun, kind, enable) }
+    assert.equal(next.tunEnabled, false)
+    assert.equal(next.systemProxyEnabled, true)
+    assert.equal(next.httpPort, 8083)
+    assert.equal(next.mixedPort, undefined)
+  }
+  assert.deepEqual(buildTakeoverPatch({ ...tun, httpPort: 0, socksPort: 7897 }, 'tun', false),
+    { tunEnabled: false, systemProxyEnabled: true, mixedPort: 7898 })
+  assert.deepEqual(buildTakeoverPatch(tun, 'systemProxy', false), { systemProxyEnabled: false })
 })
 
 test('telemetry buffer enforces ring capacity, tracks timeouts and resets across sessions', () => {

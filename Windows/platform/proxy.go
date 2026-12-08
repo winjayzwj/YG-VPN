@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
+	proxyTypeDirect      uint32 = 1
 	proxyTypeProxy       uint32 = 2
 	loopbackProbeTimeout        = 180 * time.Millisecond
 )
@@ -115,7 +117,7 @@ func parseProxySegment(segment string) (host string, port int, loopback bool, va
 	return h, n, true, true
 }
 
-func sanitizeDeadLoopbackProxy(state proxyState) proxyState {
+func sanitizeDeadLoopbackProxy(state proxyState, ownedIPv4Ports ...int) proxyState {
 	if state.Flags&proxyTypeProxy == 0 {
 		return state
 	}
@@ -142,6 +144,15 @@ func sanitizeDeadLoopbackProxy(state proxyState) proxyState {
 			continue
 		}
 		alive := false
+		// These 127.0.0.1 listeners belong to the session and will exit with it.
+		// localhost may also reach an independent proxy bound to ::1.
+		if validPort && slices.Contains(ownedIPv4Ports, port) {
+			if strings.EqualFold(host, "localhost") {
+				host = "::1"
+			} else if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().String() == "127.0.0.1" {
+				validPort = false
+			}
+		}
 		if validPort {
 			key := probeKey{host: strings.ToLower(strings.Trim(host, "[]")), port: port}
 			var ok bool
@@ -160,14 +171,17 @@ func sanitizeDeadLoopbackProxy(state proxyState) proxyState {
 		return state
 	}
 	if len(kept) == 0 {
-		return proxyState{Flags: state.Flags &^ proxyTypeProxy, Server: ""}
+		flags := state.Flags &^ proxyTypeProxy
+		if flags == 0 {
+			flags = proxyTypeDirect
+		}
+		return proxyState{Flags: flags}
 	}
 	return proxyState{Flags: state.Flags, Server: strings.Join(kept, ";")}
 }
 
-// A durable intent precedes the native per-connection write. Both fields identify
-// ownership together. An external takeover releases our claim on the whole pair.
-func changeProxy(s proxyStore, endpoint string) error {
+// A durable intent precedes the native per-connection write.
+func changeProxy(s proxyStore, endpoint string, ownedIPv4Ports ...int) error {
 	r, e := s.receipt()
 	if e != nil {
 		return e
@@ -183,9 +197,23 @@ func changeProxy(s proxyStore, endpoint string) error {
 		if endpoint != "" && current == r.Applied && r.Applied.Server == endpoint {
 			return s.refresh()
 		}
+		restore := current
 		if current == r.Applied {
-			if e = s.set(sanitizeDeadLoopbackProxy(r.Before)); e != nil {
+			restore = sanitizeDeadLoopbackProxy(r.Before, ownedIPv4Ports...)
+		} else if current.Server == r.Applied.Server {
+			// Preserve changed PAC/discovery flags, but release our dead endpoint.
+			restore = sanitizeDeadLoopbackProxy(current, ownedIPv4Ports...)
+		}
+		if restore != current {
+			// Probing loopback can take time. Respect a takeover during that probe.
+			latest, e := s.snapshot()
+			if e != nil {
 				return e
+			}
+			if latest == current {
+				if e = s.set(restore); e != nil {
+					return e
+				}
 			}
 		}
 		if e = s.refresh(); e != nil {
@@ -203,7 +231,7 @@ func changeProxy(s proxyStore, endpoint string) error {
 			return e
 		}
 	}
-	before := sanitizeDeadLoopbackProxy(current)
+	before := sanitizeDeadLoopbackProxy(current, ownedIPv4Ports...)
 	target := proxyState{Flags: 3, Server: endpoint} // DIRECT | PROXY; PAC and discovery flags are restored on release.
 	if e = s.save(&proxyReceipt{Before: before, Applied: target}); e != nil {
 		return e
@@ -220,7 +248,7 @@ func changeProxy(s proxyStore, endpoint string) error {
 		e = s.refresh()
 	}
 	if e != nil {
-		return errors.Join(e, changeProxy(s, ""))
+		return errors.Join(e, changeProxy(s, "", ownedIPv4Ports...))
 	}
 	live, e := s.snapshot()
 	if e != nil {

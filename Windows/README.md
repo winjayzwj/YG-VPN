@@ -22,7 +22,7 @@ SSH 中继需要与节点匹配的设备私钥与主机公钥，并需要 Window
 
 界面只访问本机随机端口，操作需要每次启动单独生成的会话令牌。TUN 通过以服务方式运行的同一主程序启动。特权端只接收受到约束的转发参数，节点凭据由普通用户侧的核心处理。
 
-Windows 使用控制面现有的设备登录分支，单独上报 Windows 版本。现有 Worker 的设备登录审计将该分支标记为 `macos`。设备密钥、用户登录会话和流量按设备区分。
+Windows 登录时上报 `clientType: windows` 和系统版本，控制面按 Windows 记录登录审计。旧版 Windows 会话会在下次刷新令牌时自动识别为 Windows。设备密钥、用户登录会话和流量按设备区分。
 
 ## 1.0.12 配置兼容范围
 
@@ -36,7 +36,7 @@ Windows 使用控制面现有的设备登录分支，单独上报 Windows 版本
 
 ```sh
 python3 Windows/packaging/release.py prepare
-GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.12
+GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.13
 
 (cd Windows && GOWORK=off GOMAXPROCS=2 go test -p 1 ./...)
 node --test Windows/ui/tests/*.mjs Windows/engine/*.test.mjs Windows/account/*.test.mjs
@@ -48,4 +48,4 @@ node --test Windows/ui/tests/*.mjs Windows/engine/*.test.mjs Windows/account/*.t
 (cd Windows && YG_VERIFY_CORE="$PWD/../Vendor/Mihomo/yg-mihomo" GOWORK=off GOMAXPROCS=2 go test -p 1 -run '^TestCoreLoopback$' -v .)
 ```
 
-向 R2 发布 Windows 更新包前，务必先在当前命令中清理代理环境变量（`unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy`）再调用 `wrangler`。安装器编译成功与 Windows 系统验收分别记录；首次发布前，在干净的 Windows 测试机运行 `packaging/accept-windows.ps1`，验证对应架构的安装、连接、代理恢复及卸载。打包依赖、升级、R2 发布顺序与系统验收命令见 [打包说明](packaging/README.md)。
+向 GitHub Release 上传双架构制品后，从管理后台的 Windows 页签发布。安装器编译成功与 Windows 系统验收分别记录；首次发布前，在干净的 Windows 测试机运行 `packaging/accept-windows.ps1`，验证对应架构的安装、连接、代理恢复及卸载。打包依赖、升级、R2 发布顺序与系统验收命令见 [打包说明](packaging/README.md)。

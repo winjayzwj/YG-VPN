@@ -62,27 +62,16 @@ function pickFallbackPort(usedPorts, preferred = DEFAULT_MIXED_PORT) {
 }
 
 export function buildTakeoverPatch(settings, kind, enable) {
+  if (kind !== 'tun' && kind !== 'systemProxy') throw Error('未知接管模式。')
+  if (kind === 'tun' && enable) return { tunEnabled: true, systemProxyEnabled: false }
+  if (kind === 'systemProxy' && !enable) return { systemProxyEnabled: false }
+
+  // Both leaving TUN and selecting system proxy switch the running session in one request.
   const s = settings || {}
-  const mixed = Number(s.mixedPort) || 0
-  const http = Number(s.httpPort) || 0
-  const socks = Number(s.socksPort) || 0
-  if (kind === 'tun') {
-    const patch = { tunEnabled: Boolean(enable) }
-    if (!patch.tunEnabled && !s.proxyEnabled) {
-      patch.proxyEnabled = true
-      if (!mixed && !http && !socks) patch.mixedPort = pickFallbackPort([http, socks])
-    }
-    return patch
-  }
-  if (kind === 'systemProxy') {
-    const patch = { systemProxyEnabled: Boolean(enable) }
-    if (patch.systemProxyEnabled) {
-      if (!s.proxyEnabled) patch.proxyEnabled = true
-      if (!mixed && !http) patch.mixedPort = pickFallbackPort([socks])
-    }
-    return patch
-  }
-  throw Error('未知接管模式。')
+  const patch = { tunEnabled: false, systemProxyEnabled: true }
+  if (!s.proxyEnabled) patch.proxyEnabled = true
+  if (!Number(s.mixedPort) && !Number(s.httpPort)) patch.mixedPort = pickFallbackPort([Number(s.socksPort)])
+  return patch
 }
 
 export function proxyShellCommand(settings, traffic, shell = 'cmd') {

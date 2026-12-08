@@ -109,7 +109,7 @@ func (p winProxy) save(r *proxyReceipt) error {
 	}
 	return nil
 }
-func ApplyProxy(endpoint string) error {
+func ApplyProxy(endpoint string, ownedIPv4Ports ...int) error {
 	if !validEndpoint(endpoint) {
 		return errors.New("system proxy must be a loopback IP and port")
 	}
@@ -117,10 +117,10 @@ func ApplyProxy(endpoint string) error {
 	if err != nil {
 		return err
 	}
-	return updateProxy(endpoint, owner, "")
+	return updateProxy(endpoint, owner, "", ownedIPv4Ports...)
 }
 func RestoreProxy() error { return updateProxy("", "", "") }
-func updateProxy(endpoint, owner, onlyOwner string) error {
+func updateProxy(endpoint, owner, onlyOwner string, ownedIPv4Ports ...int) error {
 	sid, e := userSID()
 	if e != nil {
 		return e
@@ -170,5 +170,5 @@ func updateProxy(endpoint, owner, onlyOwner string) error {
 			return nil
 		}
 	}
-	return changeProxy(winProxy{k, owner}, endpoint)
+	return changeProxy(winProxy{k, owner}, endpoint, ownedIPv4Ports...)
 }

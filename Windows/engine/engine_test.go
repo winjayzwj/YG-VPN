@@ -687,7 +687,7 @@ func TestSelectedCacheOwnerLifecycle(t *testing.T) {
 	}
 }
 
-func TestSessionCloseFlushesDNSCacheAfterProcessStopAndIsIdempotent(t *testing.T) {
+func TestSessionCloseRestoresNetworkAfterProcessStopAndIsIdempotent(t *testing.T) {
 	origFlush := flushDNSCache
 	t.Cleanup(func() { flushDNSCache = origFlush })
 
@@ -701,10 +701,16 @@ func TestSessionCloseFlushesDNSCacheAfterProcessStopAndIsIdempotent(t *testing.T
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
 	done := make(chan struct{})
 	proc := &child{
 		done: done,
 		stop: func() {
+			listener.Close()
 			mu.Lock()
 			order = append(order, "stop-mihomo")
 			mu.Unlock()
@@ -712,6 +718,16 @@ func TestSessionCloseFlushesDNSCacheAfterProcessStopAndIsIdempotent(t *testing.T
 		},
 	}
 	s := &session{ctx: ctx, cancel: cancel, process: proc, dir: t.TempDir()}
+	s.restoreProxy = func() error {
+		// The saved proxy can use the same port that this session reused.
+		conn, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+		if err == nil {
+			conn.Close()
+			t.Error("our listener still makes a stale system proxy look reachable during restore")
+		}
+		order = append(order, "restore-proxy")
+		return nil
+	}
 	e := &Engine{active: s, status: Status{Running: true, Phase: "connected"}}
 	if err := e.Stop(); err != nil {
 		t.Fatalf("Stop failed: %v", err)
@@ -720,7 +736,7 @@ func TestSessionCloseFlushesDNSCacheAfterProcessStopAndIsIdempotent(t *testing.T
 	if err := s.close(); err != nil {
 		t.Fatalf("second close failed: %v", err)
 	}
-	want := []string{"stop-mihomo", "flush-dns"}
+	want := []string{"stop-mihomo", "restore-proxy", "flush-dns"}
 	if !slices.Equal(order, want) {
 		t.Fatalf("teardown order = %v, want %v", order, want)
 	}

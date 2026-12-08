@@ -1019,6 +1019,11 @@ async function handleClientLogin(
   return jsonOk(c, outcome.body, 200);
 }
 
+// Windows through 1.0.12 sent this OS version, but omitted clientType.
+function legacyClientPlatform(osVersion: string): AppReleasePlatform {
+  return /^Windows \d+\.\d+\.\d+ \((amd64|arm64)\)$/.test(osVersion) ? "windows" : "macos";
+}
+
 export async function handleLogin(
   c: Context<{ Bindings: WorkerEnv }>,
   services: RuntimeServices
@@ -1036,7 +1041,7 @@ export async function handleLogin(
   }
 
   const rawClientType = (getStringField(req, "clientType") ?? "").trim();
-  const clientType = rawClientType === "" ? "macos" : rawClientType;
+  const clientType = rawClientType || legacyClientPlatform(getStringField(req, "osVersion") ?? "");
   if (clientType !== "macos" && clientType !== "windows" && clientType !== "web-admin") {
     return jsonError(c, 400, "bad_request", "不支持的客户端类型");
   }
@@ -1146,8 +1151,11 @@ export async function handleRefresh(
         };
       }
 
+      const platform = validated.value.platform === "macos"
+        ? legacyClientPlatform(dev.os_version)
+        : validated.value.platform;
       const { token: newRefresh, hash: newHash } =
-        tokens.generateRefreshToken(CLIENT_REFRESH_TOKEN_TTL_SEC, validated.value.platform);
+        tokens.generateRefreshToken(CLIENT_REFRESH_TOKEN_TTL_SEC, platform);
 
       const updRes = await tx.query<{ last_seen_at: Date | string }>(
         `UPDATE devices
@@ -1168,7 +1176,7 @@ export async function handleRefresh(
           usr: user.username,
           adm: false,
           did: dev.id,
-          typ: validated.value.platform,
+          typ: platform,
         },
         CLIENT_ACCESS_TOKEN_TTL_SEC
       );

@@ -146,8 +146,8 @@ func TestSessionLifecycleAndSourceReconciliation(t *testing.T) {
 	steps(t, c, step{"POST", "auth/login", "", 200, loginData("ACCESS-1", "REFRESH-1"), func(b map[string]any) {
 		pub, _ = b["wgPublicKey"].(string)
 		fp, _ = b["deviceFingerprint"].(string)
-		if _, present := b["clientType"]; present {
-			t.Fatal("device login must omit clientType")
+		if b["clientType"] != "windows" {
+			t.Fatalf("device login clientType = %v, want windows", b["clientType"])
 		}
 		deviceName, _ := b["deviceName"].(string)
 		if !uuidRE.MatchString(fp) || deviceName == "" || b["osVersion"] != osVersion() {

@@ -60,6 +60,7 @@ let messageTimer, actionHandler, ruleEdit, moduleCleanup, navigation = 0
 let shellFormat = 'cmd', chartFrame = 0, pollTimer = 0, lastLatencySampleAt = 0
 const latency = new Map()
 const dirty = new Set()
+const takeoverButtons = ['toggle-tun', 'toggle-sysproxy', 'banner-enable-tun', 'banner-enable-sysproxy']
 const telemetry = createTelemetryBuffer({ maxThroughput: 60, maxLatency: 46 })
 
 const byId = id => state?.sources.find(source => source.id === id)
@@ -150,7 +151,6 @@ function updateTakeoverPill(id, { live, enabled, liveSub, armedSub, offSub }) {
   const visualState = live ? 'live' : enabled ? 'armed' : 'off'
   if (pill.dataset.state !== visualState) pill.dataset.state = visualState
   pill.setAttribute('aria-pressed', String(live || enabled))
-  pill.disabled = quit || !state || !!pill.dataset.pending
   setText(sub, live ? liveSub : enabled ? armedSub : offSub)
   setText(badge, live ? '已接管' : enabled ? '待连接' : '未开启')
 }
@@ -194,8 +194,8 @@ function renderTelemetry() {
   updateTakeoverPill('toggle-tun', {
     live: tunLive,
     enabled: Boolean(s.tunEnabled),
-    liveSub: '已接管全系统与终端流量',
-    armedSub: '已开启 · 连接后接管全系统流量',
+    liveSub: '已接管全系统 · 点击切回系统代理',
+    armedSub: '待连接 · 点击切回系统代理',
     offSub: '未开启 · 点击一键接管'
   })
   updateTakeoverPill('toggle-sysproxy', {
@@ -208,8 +208,8 @@ function renderTelemetry() {
 
   const showWarning = !quit && needsTakeoverWarning({ connected, traffic, settings: s })
   $('no-takeover-banner').hidden = !showWarning
-  $('banner-enable-tun').disabled = quit || !!$('banner-enable-tun').dataset.pending
-  $('banner-enable-sysproxy').disabled = quit || !!$('banner-enable-sysproxy').dataset.pending
+  const switching = takeoverButtons.some(id => $(id).dataset.pending)
+  for (const id of takeoverButtons) $(id).disabled = quit || switching
 
   // Rates, totals, latency, exit IP, uptime
   setText($('rx-rate'), rateText(traffic.rxRate, connected))
@@ -580,7 +580,10 @@ async function saveSettings(patch) {
 
 async function toggleTakeover(kind, enableOnly = false) {
   if (!state) return
-  const currentEnabled = kind === 'tun' ? Boolean(state.settings.tunEnabled) : Boolean(state.settings.systemProxyEnabled)
+  renderTelemetry()
+  const currentEnabled = kind === 'tun'
+    ? state.settings.tunEnabled
+    : state.settings.systemProxyEnabled && !state.settings.tunEnabled
   const target = enableOnly ? true : !currentEnabled
   if (enableOnly && currentEnabled) {
     const live = kind === 'tun' ? Boolean(state.traffic?.tun) : Boolean(state.traffic?.systemProxy)
@@ -591,8 +594,9 @@ async function toggleTakeover(kind, enableOnly = false) {
   }
   const patch = buildTakeoverPatch(state.settings, kind, target)
   await saveSettings(patch)
-  const label = kind === 'tun' ? 'TUN 透明代理' : '系统代理'
-  tell(target ? '已开启' + label : '已关闭' + label)
+  if (patch.tunEnabled) tell('已切换至 TUN 透明代理')
+  else if (patch.systemProxyEnabled) tell('已切换至 Windows 系统代理')
+  else tell('已关闭 Windows 系统代理')
 }
 
 onButton('toggle-tun', () => toggleTakeover('tun', false))

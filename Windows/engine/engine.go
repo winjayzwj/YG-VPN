@@ -79,7 +79,7 @@ type session struct {
 	bridgeDone            <-chan struct{}
 	bridgeStop            func()
 	tun                   *platform.TUNSession
-	systemProxy           bool
+	restoreProxy          func() error
 	sampleMu              sync.Mutex
 	lastSample            time.Time
 	rx, tx                int64
@@ -415,12 +415,12 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		if !opts.ProxyEnabled || p == 0 {
 			return errors.New("系统代理需要启用 HTTP 或混合端口")
 		}
-		s.systemProxy = true
-		if err = platform.ApplyProxy(loopback(p)); err != nil {
+		s.restoreProxy = platform.RestoreProxy
+		if err = platform.ApplyProxy(loopback(p), needed...); err != nil {
 			return err
 		}
 	}
-	status := Status{Phase: "connected", Running: true, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, SystemProxy: s.systemProxy, TUN: s.tun != nil}
+	status := Status{Phase: "connected", Running: true, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, SystemProxy: s.restoreProxy != nil, TUN: s.tun != nil}
 	if opts.ProxyEnabled {
 		status.MixedPort, status.HTTPPort, status.SocksPort = opts.MixedPort, opts.HTTPPort, opts.SocksPort
 	}
@@ -697,19 +697,20 @@ func (s *session) close() error {
 			s.cancel()
 		}
 		var err error
-		if s.systemProxy {
-			err = platform.RestoreProxy()
-		}
 		if s.tun != nil {
-			err = errors.Join(err, s.tun.Close())
+			err = s.tun.Close()
 		}
-		hadRuntime := s.process != nil || s.tun != nil || s.systemProxy
+		hadRuntime := s.process != nil || s.tun != nil || s.restoreProxy != nil
 		if s.process != nil {
 			s.process.stop()
 			<-s.process.done
 		}
 		if s.bridgeStop != nil {
 			s.bridgeStop()
+		}
+		// Probe the previous proxy only after our own listeners have released their ports.
+		if s.restoreProxy != nil {
+			err = errors.Join(err, s.restoreProxy())
 		}
 		if s.control.client != nil {
 			s.control.client.CloseIdleConnections()

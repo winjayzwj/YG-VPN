@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { randomHex } from "../crypto.js";
@@ -6,6 +8,7 @@ import {
   CACHE_NS_APP_RELEASE,
   appReleaseToView,
   getActiveAppRelease,
+  readActiveAppRelease,
   getCachedClientAppReleases,
   listAppReleases,
   pgCacheInvalidateNamespaces,
@@ -20,6 +23,16 @@ import {
   readJsonObject,
   readResponseTextLimited,
 } from "../http.js";
+import {
+  getWindowsAssets,
+  parseWindowsAssets,
+  windowsArchitectures,
+  windowsChannelName,
+  windowsChannelZip,
+  windowsManifestName,
+  windowsPackageName,
+  type WindowsAssets,
+} from "../windows-channel.js";
 import { parseReleasePlatform } from "../validation.js";
 import { validatePublicHttpUrl } from "../net-guard.js";
 import type {
@@ -273,7 +286,7 @@ function selectReleaseAsset(assets: readonly GithubReleaseAssetRaw[], platform: 
   function score(asset: GithubReleaseAssetRaw): number {
     const name = asset?.name?.toLowerCase();
     if (!name || !asset.url || !asset.browser_download_url ||
-        /(?:^|[._ -])(?:dsym|pdb|symbols?|debug|uninstall(?:er)?|linux)(?:[._ -]|$)/.test(name)) return 0;
+        /(?:^|[._ -])(?:channel|dsym|pdb|symbols?|debug|uninstall(?:er)?|linux)(?:[._ -]|$)/.test(name)) return 0;
     if (platform === "windows") {
       if (MACOS_FILENAME.test(name)) return 0;
       if (name.endsWith(".msi")) return 100;
@@ -434,7 +447,7 @@ async function fetchGithubReleaseCandidate(
   platform: AppReleasePlatform,
   requestedTag?: string
 ): Promise<
-  | { ok: true; candidate: GithubLatestReleaseCandidate }
+  | { ok: true; candidate: GithubLatestReleaseCandidate; assets: GithubReleaseAssetRaw[] }
   | { ok: false; status: ContentfulStatusCode; code: string; error: string }
 > {
   const repo = normalizeGithubRepo(c.env.GITHUB_REPO);
@@ -469,13 +482,15 @@ async function fetchGithubReleaseCandidate(
   let status: number;
   const get = (url: string) => fetchWithTimeout(fetchFn, url, { method: "GET", headers }, GITHUB_API_TIMEOUT_MS);
   try {
-    const primary = await get(primaryUrl);
-    status = primary.status;
-    if (primary.ok) release = await primary.json() as GithubReleaseRaw;
-    else await primary.body?.cancel();
+    // A repository-wide latest may be an older mixed macOS release even when a
+    // newer Windows-only tag exists. Read the release list first for Windows.
+    const primary = platform === "windows" && !cleanTag ? null : await get(primaryUrl);
+    status = primary?.status ?? 200;
+    if (primary?.ok) release = await primary.json() as GithubReleaseRaw;
+    else await primary?.body?.cancel();
 
     // Clients can ship under different tags. Keep an explicit tag pinned to its own assets.
-    if (!cleanTag && (status === 404 || (primary.ok && !selectReleaseAsset(release?.assets ?? [], platform)))) {
+    if (!cleanTag && (!primary || status === 404 || (primary.ok && !selectReleaseAsset(release?.assets ?? [], platform)))) {
       release = null;
       let prerelease: GithubReleaseRaw | null = null;
       for (let page = 1; ; page++) {
@@ -492,7 +507,7 @@ async function fetchGithubReleaseCandidate(
             release = entry;
             break;
           }
-          if (platform === "macos" && primary.status === 404) prerelease ??= entry;
+          if (platform === "macos" && primary?.status === 404) prerelease ??= entry;
         }
         status = 200;
         if (release || !response.headers.get("link")?.includes('rel="next"')) {
@@ -646,6 +661,7 @@ async function fetchGithubReleaseCandidate(
 
   return {
     ok: true,
+    assets,
     candidate: {
       platform,
       repo,
@@ -686,9 +702,10 @@ async function fetchGithubReleaseCandidate(
 async function mirrorGithubAssetToR2(
   bucket: R2ReleaseBucket,
   fetchFn: typeof fetch,
-  candidate: GithubLatestReleaseCandidate,
+  candidate: Pick<GithubLatestReleaseCandidate, "asset" | "sha256" | "version" | "tagName">,
   token: string | undefined,
-  forceMirror: boolean
+  forceMirror: boolean,
+  createOnly = false
 ): Promise<
   | { ok: true; reusedR2Cache: boolean; r2Key: string }
   | { ok: false; status: ContentfulStatusCode; error: string }
@@ -732,11 +749,17 @@ async function mirrorGithubAssetToR2(
     };
   }
 
+  if (asset.size > 0 && headerLength && headerLength !== asset.size) {
+    await res.body?.cancel().catch(() => {});
+    return { ok: false, status: 502, error: "GitHub 安装包大小与发布清单不一致" };
+  }
   if (!res.body) {
     return { ok: false, status: 502, error: "GitHub 安装包响应体为空" };
   }
 
   const putOptions = {
+    ...(sha256 && { sha256 }),
+    ...(createOnly && { onlyIf: new Headers({ "If-None-Match": "*" }) }),
     httpMetadata: { contentType: asset.contentType },
     customMetadata: {
       sha256,
@@ -751,19 +774,21 @@ async function mirrorGithubAssetToR2(
       globalThis as unknown as { FixedLengthStream?: FixedLengthStreamCtor }
     ).FixedLengthStream;
 
+    let stored;
     if (
       headerLength === null &&
       asset.size > 0 &&
       typeof FixedLengthStreamImpl === "function"
     ) {
       const fixed = new FixedLengthStreamImpl(asset.size);
-      await Promise.all([
+      [, stored] = await Promise.all([
         res.body.pipeTo(fixed.writable),
         bucket.put(asset.r2Filename, fixed.readable, putOptions),
       ]);
     } else {
-      await bucket.put(asset.r2Filename, res.body, putOptions);
+      stored = await bucket.put(asset.r2Filename, res.body, putOptions);
     }
+    if (!stored) return { ok: false, status: 409, error: "安装包已在另一发布请求中写入，请重试" };
     return { ok: true, reusedR2Cache: false, r2Key: asset.r2Filename };
   } catch {
     await res.body.cancel().catch(() => {});
@@ -772,6 +797,88 @@ async function mirrorGithubAssetToR2(
       status: 502,
       error: "将 GitHub 安装包同步至 R2 分发存储失败",
     };
+  }
+}
+
+// Legacy objects uploaded without an R2 checksum must be verified before reuse.
+async function windowsPackageAlreadyStored(bucket: R2ReleaseBucket, pkg: GithubReleaseAssetRaw, sha256: string): Promise<boolean> {
+  const stored = await bucket.head(pkg.name);
+  if (!stored) return false;
+  const conflict = `已分发的 Windows 更新包与 GitHub 不匹配，请使用新版本号：${pkg.name}`;
+  if (stored.size !== pkg.size) throw new Error(conflict);
+  let digest = stored.checksums?.sha256 && Buffer.from(stored.checksums.sha256).toString("hex");
+  if (!digest) {
+    const object = await bucket.get(pkg.name);
+    if (!object?.body) throw new Error("读取现有 Windows 更新包失败");
+    const hash = createHash("sha256");
+    for await (const chunk of object.body) hash.update(chunk);
+    digest = hash.digest("hex");
+  }
+  if (digest !== sha256) throw new Error(conflict);
+  return true;
+}
+
+async function mirrorWindowsChannel(
+  bucket: R2ReleaseBucket,
+  fetchFn: typeof fetch,
+  candidate: GithubLatestReleaseCandidate,
+  files: GithubReleaseAssetRaw[],
+  token: string | undefined
+): Promise<void> {
+  const { version, tagName } = candidate;
+  const byName = new Map(files.map(file => [file.name, file]));
+  const assets = {} as WindowsAssets;
+  const packages: GithubReleaseAssetRaw[] = [];
+  for (const arch of windowsArchitectures) {
+    const exe = byName.get(`YG-VPN-Windows-${arch}-Setup.exe`);
+    const pkg = byName.get(windowsPackageName(version, arch));
+    const sha256 = extractSha256FromDigest(exe?.digest);
+    if (!exe || !pkg || !sha256 || !extractSha256FromDigest(pkg.digest)) {
+      throw new Error(`GitHub 标签 ${tagName} 缺少 ${arch} 安装包、更新 ZIP 或 SHA-256`);
+    }
+    assets[arch] = { size: exe.size, sha256 };
+    packages.push(pkg);
+  }
+  // Older releases publish the two Setup assets with GitHub digests and update ZIPs
+  // without a separate JSON. Their sizes and hashes are the same updater contract.
+  const manifestName = windowsManifestName(version);
+  let manifest = JSON.stringify({ platform: "windows", version, assets });
+  const published = byName.get(manifestName);
+  if (published) {
+    const result = await fetchGithubAssetFollowingRedirects(fetchFn, published.url, token, GITHUB_API_TIMEOUT_MS);
+    if (!result.ok) throw new Error(result.error);
+    const data = await readResponseTextLimited(result.response, 65535, { tooLarge: "Windows 安装清单过大", ioError: "读取 Windows 安装清单失败" });
+    if (!data.ok) throw new Error(data.error);
+    if (createHash("sha256").update(data.text).digest("hex") !== extractSha256FromDigest(published.digest)) {
+      throw new Error("GitHub Windows 安装清单 SHA-256 不匹配");
+    }
+    manifest = data.text;
+  }
+  const declared = parseWindowsAssets(manifest, version);
+  for (const arch of windowsArchitectures) {
+    if (assets[arch].size !== declared[arch].size || assets[arch].sha256 !== declared[arch].sha256) {
+      throw new Error(`GitHub ${arch} 安装包与 Windows 安装清单不匹配`);
+    }
+  }
+  for (const pkg of packages) {
+    const sha256 = extractSha256FromDigest(pkg.digest);
+    if (await windowsPackageAlreadyStored(bucket, pkg, sha256)) continue;
+    const mirror = await mirrorGithubAssetToR2(bucket, fetchFn, {
+      version, tagName, sha256, asset: {
+        id: pkg.id, name: pkg.name, size: pkg.size, apiUrl: pkg.url,
+        r2Filename: pkg.name, contentType: "application/zip", r2Mirrored: false,
+      },
+    }, token, false, true);
+    if (!mirror.ok) throw new Error(mirror.error);
+  }
+  const saved = await bucket.put(manifestName, manifest, {
+    httpMetadata: { contentType: "application/json" }, onlyIf: new Headers({ "If-None-Match": "*" }),
+  });
+  if (!saved) {
+    const existing = await getWindowsAssets(bucket, version);
+    if (windowsArchitectures.some(arch => existing[arch].sha256 !== declared[arch].sha256 || existing[arch].size !== declared[arch].size)) {
+      throw new Error("该版本已存在其他安装清单，请使用新版本号");
+    }
   }
 }
 
@@ -900,7 +1007,7 @@ export async function handleClientListReleases(
 
 export async function handleClientDownloadReleaseAsset(
   c: Context<{ Bindings: WorkerEnv }>,
-  _services: RuntimeServices
+  services: RuntimeServices
 ): Promise<Response> {
   const filename = (c.req.param("filename") ?? "").trim();
   if (
@@ -918,6 +1025,23 @@ export async function handleClientDownloadReleaseAsset(
 
   try {
     const isHead = c.req.method.toUpperCase() === "HEAD";
+    if (filename === windowsChannelName) {
+      c.header("CDN-Cache-Control", "no-store");
+      const release = await readActiveAppRelease(services.getDb(), "windows");
+      try {
+        const zip = await windowsChannelZip(bucket, release);
+        return new Response(isHead ? null : zip, { headers: {
+          "Content-Type": "application/zip",
+          "Content-Length": String(zip.length),
+          "Content-Disposition": `attachment; filename="${filename}"`,
+          "Cache-Control": "no-store",
+          "CDN-Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        } });
+      } catch {
+        return jsonError(c, 503, "release_unavailable", "当前 Windows 版本尚无有效的双架构安装清单");
+      }
+    }
     const obj = isHead ? await bucket.head(filename) : await bucket.get(filename);
     if (!obj || (!isHead && !obj.body)) {
       return jsonError(c, 404, "not_found", "安装包文件不存在");
@@ -969,6 +1093,19 @@ export async function handleAdminListReleases(
     return jsonOk(c, { platform, latestRelease, releases }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "读取版本推送列表失败");
+  }
+}
+
+async function windowsReleaseReady(c: Context<{ Bindings: WorkerEnv }>, version: string): Promise<Response | null> {
+  const bucket = c.env.RELEASES_BUCKET;
+  try {
+    if (!bucket) throw new Error("请先配置 Windows 安装包分发存储");
+    await getWindowsAssets(bucket, version);
+    const packages = await Promise.all(windowsArchitectures.map(arch => bucket.head(windowsPackageName(version, arch))));
+    if (packages.some(pkg => !pkg || pkg.size < 1)) throw new Error("请先上传该 Windows 版本的 x64 和 ARM64 更新包");
+    return null;
+  } catch (err) {
+    return jsonError(c, 409, "release_unavailable", err instanceof Error ? err.message : "检查 Windows 分发文件失败");
   }
 }
 
@@ -1042,6 +1179,11 @@ export async function handleAdminPublishRelease(
 
   const forceUpdate = getBooleanField(req, "forceUpdate") ?? false;
   const isActive = getBooleanField(req, "isActive") ?? true;
+
+  if (platform === "windows" && isActive) {
+    const unavailable = await windowsReleaseReady(c, version);
+    if (unavailable) return unavailable;
+  }
 
   try {
     const inserted = await insertAppReleaseRecord(services, auth.admin, {
@@ -1200,6 +1342,17 @@ export async function handleAdminPublishGithubRelease(
   let r2Mirrored = false;
   let reusedR2Cache = false;
   let r2Key: string | null = null;
+
+  if (platform === "windows") {
+    if (version !== candidate.version || !bucket) {
+      return jsonError(c, 400, "bad_request", "Windows 更新须使用 GitHub 原版本号并配置 R2 分发存储");
+    }
+    try {
+      await mirrorWindowsChannel(bucket, services.fetchGithub, candidate, candidateRes.assets, c.env.GITHUB_TOKEN);
+    } catch (err) {
+      return jsonError(c, 502, "release_unavailable", err instanceof Error ? err.message : "同步 Windows 双架构安装包失败");
+    }
+  }
 
   if (bucket) {
     const mirrorRes = await mirrorGithubAssetToR2(
@@ -1387,6 +1540,11 @@ export async function handleAdminUpdateRelease(
           return jsonError(c, 400, "bad_request", "isActive 必须为布尔值");
         }
         nextActive = a;
+      }
+
+      if (existing.platform === "windows" && nextActive && (!existing.is_active || nextVersion !== existing.version)) {
+        const unavailable = await windowsReleaseReady(c, nextVersion);
+        if (unavailable) return unavailable;
       }
 
       if (nextActive && !existing.is_active) {

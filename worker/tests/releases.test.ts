@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import { hashPassword } from "../src/crypto.js";
@@ -86,12 +88,45 @@ function makeHarness(githubFetch?: typeof fetch) {
     return cookie;
   }
 
-  return { db, env, req, advanceMs, bootstrapAndLoginAdmin };
+  return { app, db, env, req, advanceMs, bootstrapAndLoginAdmin };
+}
+
+const setupAssets = {
+  amd64: { size: 10, sha256: "a".repeat(64) },
+  arm64: { size: 12, sha256: "b".repeat(64) },
+};
+
+function windowsBucket(version?: string) {
+  const objects = new Map<string, string>();
+  if (version) {
+    objects.set(`YG-VPN-Windows-v${version}-release.json`, JSON.stringify({ platform: "windows", version, assets: setupAssets }));
+    for (const arch of ["amd64", "arm64"]) objects.set(`YG-VPN-Windows-v${version}-${arch}.zip`, arch);
+  }
+  const head = async (key: string) => {
+    const value = objects.get(key);
+    return value === undefined ? null : { key, size: Buffer.byteLength(value) };
+  };
+  const bucket: R2ReleaseBucket = {
+    head,
+    async get(key) {
+      const info = await head(key);
+      return info && { ...info, body: new Response(objects.get(key)).body };
+    },
+    async put(key, body, options) {
+      const text = await new Response(body as ReadableStream<Uint8Array> | string).text();
+      if (options?.onlyIf?.get("if-none-match") === "*" && objects.has(key)) return null;
+      if (options?.sha256 && createHash("sha256").update(text).digest("hex") !== options.sha256) throw new Error("R2 SHA-256 mismatch");
+      objects.set(key, text);
+      return head(key);
+    },
+  };
+  return { bucket, objects };
 }
 
 describe("Client App Release Push API", () => {
   it("supports publish, cache HIT/invalidation, client sync propagation, recall, and delete", async () => {
-    const { db, req, advanceMs, bootstrapAndLoginAdmin } = makeHarness();
+    const { db, env, req, advanceMs, bootstrapAndLoginAdmin } = makeHarness();
+    env.RELEASES_BUCKET = windowsBucket("2.0.0").bucket;
     const adminCookie = await bootstrapAndLoginAdmin();
 
     // 1. Public endpoint returns null when no release is pushed yet
@@ -283,31 +318,43 @@ describe("Client App Release Push API", () => {
       url: "https://api.github.com/repos/winjayzwj/YG-VPN/releases/assets/1",
       browser_download_url: `https://github.com/winjayzwj/YG-VPN/releases/download/test/${name}`,
     });
-    const latest = { tag_name: "v3.0.0", assets: [asset("YG-VPN.app.zip"), asset("symbols.zip"), asset("src.zip")] };
-    const mixed = { tag_name: "windows-v2.0.1", assets: [asset("YG-VPN.dmg"), asset("YG-VPN-Windows-debug.msi"), asset("YG-VPN-win64.zip"), asset("setup.exe")] };
+    const latest = { tag_name: "v3.0.0", assets: [asset("YG-VPN.app.zip"), asset("setup.exe")] };
+    const contents = new Map<string, string>();
+    const published = (name: string, bytes: string) => {
+      const raw = { ...asset(name), size: Buffer.byteLength(bytes), digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
+      raw.url += `/${name}`;
+      contents.set(raw.url, bytes);
+      return raw;
+    };
+    const version = "2.0.1";
+    const files = ["arm64", "amd64"].flatMap(arch => [
+      published(`YG-VPN-Windows-${arch}-Setup.exe`, arch),
+      published(`YG-VPN-Windows-v${version}-${arch}.zip`, arch + " zipped"),
+    ]);
+    const assets = Object.fromEntries(["amd64", "arm64"].map(arch => [arch, {
+      size: arch.length, sha256: createHash("sha256").update(arch).digest("hex"),
+    }]));
+    const manifest = published(`YG-VPN-Windows-v${version}-release.json`, JSON.stringify({ platform: "windows", version, assets }));
+    const mixed = { tag_name: "windows-v2.0.1", assets: [...files, manifest, asset("YG-VPN-Windows-debug.msi")] };
     let listCalls = 0;
     const { env, req, bootstrapAndLoginAdmin } = makeHarness(async input => {
       const url = new URL(String(input));
-      if (url.pathname.endsWith("/assets/1")) return new Response("Windows test fixture");
+      const bytes = contents.get(url.href);
+      if (bytes) return new Response(bytes, { headers: { "Content-Length": String(Buffer.byteLength(bytes)) } });
       if (url.pathname.endsWith("releases")) {
         listCalls++;
-        return Response.json([latest, { ...mixed, draft: true }, mixed]);
+        return Response.json([{ ...mixed, draft: true }, mixed, latest]);
       }
+      if (url.pathname.endsWith("tags/mac-only")) return Response.json({ ...latest, assets: [asset("YG-VPN.app.zip")] });
       return Response.json(latest);
     });
-    const mirrored = new Map<string, string>();
-    env.RELEASES_BUCKET = {
-      head: async () => null, get: async () => null,
-      put: async (name, body) => {
-        mirrored.set(name, await new Response(body as ReadableStream<Uint8Array>).text());
-        return { key: name, size: mirrored.get(name)!.length };
-      },
-    };
+    const { bucket, objects: mirrored } = windowsBucket();
+    env.RELEASES_BUCKET = bucket;
     const cookie = await bootstrapAndLoginAdmin();
     const latestMac = await req("GET", "/api/v1/admin/releases/github-latest", { cookie });
     expect(latestMac.json.github).toMatchObject({ platform: "macos", asset: { name: "YG-VPN.app.zip" } });
     const pinned = await req("POST", "/api/v1/admin/releases/github-publish", {
-      cookie, body: { platform: "windows", tagName: "v3.0.0" },
+      cookie, body: { platform: "windows", tagName: "mac-only" },
     });
     expect(pinned.status).toBe(400);
     expect(listCalls).toBe(0);
@@ -316,30 +363,95 @@ describe("Client App Release Push API", () => {
         cookie, body: { platform, version: "3.0.0", downloadUrl: `https://example.com/${filename}` },
       })).status).toBe(400);
     }
+    const staged = await req("POST", "/api/v1/admin/releases/github-publish", {
+      cookie, body: { platform: "windows", isActive: false },
+    });
+    expect(staged.status).toBe(201);
+    expect(mirrored.has(manifest.name)).toBe(true);
+    expect((await req("GET", "/api/v1/client/release?platform=windows")).json.latestRelease).toBeNull();
+    const stagedId = (staged.json.release as { id: string }).id;
+    expect((await req("PATCH", `/api/v1/admin/releases/${stagedId}`, { cookie, body: { isActive: true } })).status).toBe(200);
     const pushed = await req("POST", "/api/v1/admin/releases/github-publish", { cookie, body: { platform: "windows" } });
     expect(pushed.status).toBe(201);
-    expect(pushed.json.release).toMatchObject({ platform: "windows", version: "2.0.1", build: 1, sha256: VALID_SHA256 });
-    expect(pushed.json.github).toMatchObject({ assetName: "setup.exe", r2Mirrored: true, r2Key: "Windows-setup-v2.0.1.exe" });
-    expect(mirrored.get("Windows-setup-v2.0.1.exe")).toBe("Windows test fixture");
-    expect(listCalls).toBe(1);
+    expect(pushed.json.release).toMatchObject({ platform: "windows", version: "2.0.1", build: 1, sha256: assets.amd64!.sha256 });
+    expect(pushed.json.github).toMatchObject({ assetName: "YG-VPN-Windows-amd64-Setup.exe", r2Mirrored: true });
+    expect(mirrored.get("YG-VPN-Windows-v2.0.1-amd64.zip")).toBe("amd64 zipped");
+    expect(mirrored.get("YG-VPN-Windows-v2.0.1-arm64.zip")).toBe("arm64 zipped");
+    expect(JSON.parse(mirrored.get(manifest.name)!)).toMatchObject({ version, assets });
+    expect(listCalls).toBe(2);
+    // Legacy v1.0.12-style tags do not have a separate JSON asset.
+    mixed.assets.splice(mixed.assets.indexOf(manifest), 1);
+    mirrored.delete(manifest.name);
+    expect((await req("POST", "/api/v1/admin/releases/github-publish", { cookie, body: { platform: "windows" } })).status).toBe(201);
+    expect(JSON.parse(mirrored.get(manifest.name)!)).toMatchObject({ version, assets });
+    const oldPackage = mirrored.get(files[1]!.name)!;
+    mirrored.set(files[1]!.name, "x".repeat(oldPackage.length));
+    expect((await req("POST", "/api/v1/admin/releases/github-publish", { cookie, body: { platform: "windows" } })).status).toBe(502);
+    expect(mirrored.get(files[1]!.name)).toBe("x".repeat(oldPackage.length));
+    mirrored.delete(files[1]!.name);
+    contents.set(files[1]!.url, "x".repeat(oldPackage.length));
+    expect((await req("POST", "/api/v1/admin/releases/github-publish", { cookie, body: { platform: "windows" } })).status).toBe(502);
+    mixed.assets.splice(0, 1);
+    expect((await req("POST", "/api/v1/admin/releases/github-publish", { cookie, body: { platform: "windows" } })).status).toBe(502);
     expect((await req("GET", "/api/v1/client/release")).json.latestRelease).toBeNull();
+  });
+
+  it("keeps the legacy Windows ZIP in sync with force, notes and recall, and fails closed on a wrong manifest", async () => {
+    const { app, env, req, bootstrapAndLoginAdmin } = makeHarness();
+    const { bucket, objects } = windowsBucket("1.0.12");
+    env.RELEASES_BUCKET = bucket;
+    const cookie = await bootstrapAndLoginAdmin();
+    const path = "/api/v1/client/release/download/YG-VPN-Windows-Channel.zip";
+    const channel = async (method = "GET") => app.fetch(new Request(BASE_URL + path, { method }), env);
+    async function read() {
+      const res = await channel();
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("cdn-cache-control")).toBe("no-store");
+      expect(res.headers.get("content-type")).toBe("application/zip");
+      const zip = Buffer.from(await res.arrayBuffer());
+      const head = await channel("HEAD");
+      expect(head.headers.get("content-length")).toBe(String(zip.length));
+      expect((await head.arrayBuffer()).byteLength).toBe(0);
+      // Independent ZIP reader checks directory, entry name and CRC just like installed clients.
+      const unpack = spawnSync("python3", ["-c", "import io,sys,zipfile; z=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())); assert z.namelist()==['release.json']; sys.stdout.buffer.write(z.read('release.json'))"], { input: zip });
+      expect(unpack.status, unpack.stderr.toString()).toBe(0);
+      return JSON.parse(unpack.stdout.toString());
+    }
+    expect(await read()).toMatchObject({ version: "0.0.0", forceUpdate: false });
+    const release = await req("POST", "/api/v1/admin/releases", { cookie, body: {
+      platform: "windows", version: "1.0.12", downloadUrl: "https://example.com/setup.exe", releaseNotes: "说明",
+    } });
+    expect(release.status).toBe(201);
+    const id = (release.json.release as { id: string }).id;
+    expect(await read()).toMatchObject({ version: "1.0.12", notes: "说明", forceUpdate: false, assets: setupAssets });
+    for (const forceUpdate of [true, false]) {
+      expect((await req("PATCH", `/api/v1/admin/releases/${id}`, { cookie, body: { forceUpdate, releaseNotes: "新说明" } })).status).toBe(200);
+      expect(await read()).toMatchObject({ version: "1.0.12", notes: "新说明", forceUpdate, assets: setupAssets });
+    }
+    expect((await req("PATCH", `/api/v1/admin/releases/${id}`, { cookie, body: { version: "1.0.13" } })).status).toBe(409);
+    expect(await read()).toMatchObject({ version: "1.0.12" });
+    const key = "YG-VPN-Windows-v1.0.12-release.json";
+    for (const broken of [
+      JSON.stringify({ platform: "windows", version: "1.0.13", assets: setupAssets }),
+      JSON.stringify({ platform: "windows", version: "1.0.12", assets: { amd64: setupAssets.amd64 } }),
+      "",
+    ]) {
+      objects.set(key, broken);
+      expect((await channel()).status).toBe(503);
+    }
+    objects.delete(key);
+    expect((await channel()).status).toBe(503);
+    expect((await req("PATCH", `/api/v1/admin/releases/${id}`, { cookie, body: { isActive: false } })).status).toBe(200);
+    expect(await read()).toMatchObject({ version: "0.0.0", forceUpdate: false });
   });
 
   it("streams release DMG assets from R2 via GET/HEAD and rejects invalid filenames", async () => {
     const payload = new TextEncoder().encode("fake-dmg-binary-content");
-    const channelPayload = new TextEncoder().encode("fake-channel-zip-content");
     const env: WorkerEnv = {
       YG_TOKEN_SECRET: "yg-test-token-secret-at-least-32-chars!!",
       RELEASES_BUCKET: {
         async head(key: string) {
-          if (key === "YG-VPN-Windows-Channel.zip") {
-            return {
-              key,
-              size: channelPayload.byteLength,
-              httpEtag: '"etag-win-ch"',
-              httpMetadata: { contentType: "application/zip" },
-            };
-          }
           if (!["YG-VPN-1.0.3-macOS-arm64.dmg", "YG-Windows.msi", "YG-Windows.exe"].includes(key)) return null;
           return {
             key,
@@ -349,20 +461,6 @@ describe("Client App Release Push API", () => {
           };
         },
         async get(key: string) {
-          if (key === "YG-VPN-Windows-Channel.zip") {
-            return {
-              key,
-              size: channelPayload.byteLength,
-              httpEtag: '"etag-win-ch"',
-              httpMetadata: { contentType: "application/zip" },
-              body: new ReadableStream<Uint8Array>({
-                start(controller) {
-                  controller.enqueue(channelPayload);
-                  controller.close();
-                },
-              }),
-            };
-          }
           if (!["YG-VPN-1.0.3-macOS-arm64.dmg", "YG-Windows.msi", "YG-Windows.exe"].includes(key)) return null;
           return {
             key,
@@ -421,19 +519,6 @@ describe("Client App Release Push API", () => {
         expect((await winDownload.arrayBuffer()).byteLength).toBe(method === "HEAD" ? 0 : payload.byteLength);
       }
     }
-
-    const channelRes = await app.fetch(
-      new Request(
-        `${BASE_URL}/api/v1/client/release/download/YG-VPN-Windows-Channel.zip`,
-        { method: "GET" }
-      ),
-      env
-    );
-    expect(channelRes.status).toBe(200);
-    expect(channelRes.headers.get("content-type")).toBe("application/zip");
-    expect(channelRes.headers.get("cache-control")).toBe("no-store");
-    expect(channelRes.headers.get("cdn-cache-control")).toBe("no-store");
-    expect(await channelRes.text()).toBe("fake-channel-zip-content");
 
     const missingRes = await app.fetch(
       new Request(

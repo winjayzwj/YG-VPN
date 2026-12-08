@@ -608,7 +608,7 @@ func (c *Client) login(ctx context.Context, s *state, identifier, password, rawU
 		host = "Windows PC"
 	}
 	body := map[string]string{
-		"identifier": identifier, "password": password,
+		"identifier": identifier, "password": password, "clientType": "windows",
 		"deviceName": host, "deviceFingerprint": s.Fingerprint,
 		"osVersion": osVersion(), "wgPublicKey": public,
 	}

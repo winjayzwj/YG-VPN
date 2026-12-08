@@ -14,7 +14,7 @@ func (*Tray) Notify(string, string) error          { return ErrUnsupported }
 func IsElevated() bool                             { return false }
 func Seal([]byte) ([]byte, error)                  { return nil, ErrUnsupported }
 func Unseal([]byte) ([]byte, error)                { return nil, ErrUnsupported }
-func ApplyProxy(string) error                      { return ErrUnsupported }
+func ApplyProxy(string, ...int) error              { return ErrUnsupported }
 func RestoreProxy() error                          { return nil }
 func GetAutostart() bool                           { return false }
 func SetAutostart(bool) error                      { return ErrUnsupported }
