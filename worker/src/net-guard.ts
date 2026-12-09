@@ -24,11 +24,16 @@ export function parseIPv4Octets(
   if (!m) {
     return null;
   }
+  const parts = [m[1]!, m[2]!, m[3]!, m[4]!];
+  // Reject leading-zero octal forms like 012.0.0.1 or 172.032.0.1.
+  if (parts.some((p) => p.length > 1 && p.startsWith("0"))) {
+    return null;
+  }
   const octets: [number, number, number, number] = [
-    Number(m[1]),
-    Number(m[2]),
-    Number(m[3]),
-    Number(m[4]),
+    Number(parts[0]),
+    Number(parts[1]),
+    Number(parts[2]),
+    Number(parts[3]),
   ];
   if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) {
     return null;
@@ -64,7 +69,9 @@ export function isBlockedIPv4Octets(
   if (a === 127) return true; // 127.0.0.0/8 loopback
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 RFC 2544 / Fake-IP
   if (a >= 224) return true; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
   return false;
 }
@@ -262,8 +269,13 @@ export function validatePublicHost(rawHost: string): HostValidationResult {
     return { ok: true, kind: "ipv6", host: clean };
   }
 
-  // Reject malformed IPv6 / zone-scoped / pure numeric hosts
-  if (clean.includes(":") || clean.includes("%") || /^\d+$/.test(clean)) {
+  // Reject malformed IPv6 / zone-scoped / pure numeric or hex hosts
+  if (
+    clean.includes(":") ||
+    clean.includes("%") ||
+    /^\d+$/.test(clean) ||
+    /^0x[0-9a-f]+$/i.test(clean)
+  ) {
     return { ok: false, reason: "invalid" };
   }
 
@@ -299,8 +311,9 @@ export function validatePublicHost(rawHost: string): HostValidationResult {
       return { ok: false, reason: "invalid" };
     }
   }
-  // Reject all-numeric TLDs (prevents non-canonical IPv4 forms like 127.1 or 0177.0.0.1)
-  if (/^\d+$/.test(labels[labels.length - 1]!)) {
+  // Reject all-numeric or hex-literal TLDs (prevents non-canonical IPv4 forms like 127.1, 0177.0.0.1, 127.0.0.0x1)
+  const lastLabel = labels[labels.length - 1]!;
+  if (/^\d+$/.test(lastLabel) || /^0x[0-9a-f]+$/i.test(lastLabel)) {
     return { ok: false, reason: "invalid" };
   }
 

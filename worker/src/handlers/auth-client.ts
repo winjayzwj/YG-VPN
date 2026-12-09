@@ -54,25 +54,25 @@ import {
   type DbPool,
 } from "../db.js";
 import {
+  TxAbortError,
   getStringField,
   jsonError,
-  jsonErrorWithRemaining,
   jsonOk,
+  jsonOkWithEtag,
   readJsonObject,
   runDeferred,
+  runTx,
   scheduleBackground,
 } from "../http.js";
 import type { NodeAgentClient } from "../node-agent.js";
 import type { TcpProbeFn } from "../node-probe.js";
 import type {
-  AdminCurrentUserView,
   AdminRow,
   AppReleasePlatform,
   AdminSessionRow,
   ClientNodeView,
   ClientSubscriptionView,
   DeviceRow,
-  DeviceView,
   NodeRow,
   SubscriptionRow,
   UserRow,
@@ -92,6 +92,17 @@ export const ADMIN_SESSION_COOKIE = "yg_vpn_admin_session";
 
 const ADMIN_SESSION_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
 const ADMIN_SESSION_SLIDE_THRESHOLD_MS = 6 * 24 * 60 * 60 * 1000;
+const CLIENT_LAST_SEEN_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
+
+// One round trip for user + device; device columns are aliased with a d_ prefix.
+const CLIENT_AUTH_SQL = `SELECT ${USER_SELECT_COLS.split(", ")
+  .map((col) => `u.${col}`)
+  .join(", ")}, ${DEVICE_SELECT_COLS.split(", ")
+  .map((col) => `d.${col} AS d_${col}`)
+  .join(", ")}
+ FROM users u
+ LEFT JOIN devices d ON d.id = $2 AND d.user_id = u.id
+ WHERE u.id = $1`;
 
 interface AdminSessionJoinedRow extends AdminRow {
   session_id: string;
@@ -436,9 +447,27 @@ export async function authenticateClient(
   }
 
   const db = services.getDb();
-  let user: UserRow | null;
+  let user: UserRow | null = null;
+  let found: DeviceRow | null = null;
   try {
-    user = await getUserById(db, claims.sub);
+    const res = await db.query<Record<string, unknown>>(CLIENT_AUTH_SQL, [
+      claims.sub,
+      claims.did,
+    ]);
+    const row = res.rows[0];
+    if (row) {
+      const userPart: Record<string, unknown> = {};
+      const devPart: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row)) {
+        if (k.startsWith("d_")) {
+          devPart[k.slice(2)] = v;
+        } else {
+          userPart[k] = v;
+        }
+      }
+      user = userPart as unknown as UserRow;
+      found = devPart["id"] ? (devPart as unknown as DeviceRow) : null;
+    }
   } catch {
     return {
       ok: false,
@@ -467,31 +496,19 @@ export async function authenticateClient(
     };
   }
 
-  try {
-    const devRes = await db.query<DeviceRow>(
-      `SELECT ${DEVICE_SELECT_COLS} FROM devices WHERE id = $1 AND user_id = $2`,
-      [claims.did, user.id]
-    );
-    const found = devRes.rows[0];
-    if (!found) {
-      return {
-        ok: false,
-        response: jsonError(c, 401, "token_expired", "设备会话不存在或已被移除"),
-      };
-    }
-    if (found.revoked_at !== null) {
-      return {
-        ok: false,
-        response: jsonError(c, 401, "token_expired", "当前设备已被吊销，请重新登录"),
-      };
-    }
-    return { ok: true, claims, user, device: found };
-  } catch {
+  if (!found) {
     return {
       ok: false,
-      response: jsonError(c, 500, "internal_error", "校验设备状态失败"),
+      response: jsonError(c, 401, "token_expired", "设备会话不存在或已被移除"),
     };
   }
+  if (found.revoked_at !== null) {
+    return {
+      ok: false,
+      response: jsonError(c, 401, "token_expired", "当前设备已被吊销，请重新登录"),
+    };
+  }
+  return { ok: true, claims, user, device: found };
 }
 
 export async function handleHealth(
@@ -557,24 +574,42 @@ async function handleAdminLogin(
 
   const passwordValid = await verifyPassword(password, admin.password_hash);
   if (!passwordValid) {
-    let attempts = Number(admin.failed_login_attempts);
-    if (lockedUntil && lockedUntil.getTime() <= now.getTime()) {
-      attempts = 0;
-    }
-    attempts += 1;
-    const nextLockedUntil =
-      attempts >= MAX_FAILED_LOGIN_ATTEMPTS
-        ? new Date(now.getTime() + ACCOUNT_LOCKOUT_MS)
-        : null;
-
-    await db
-      .query(
-        `UPDATE admins SET failed_login_attempts = $2, locked_until = $3, updated_at = NOW() WHERE id = $1`,
-        [admin.id, attempts, nextLockedUntil ? nextLockedUntil.toISOString() : null]
+    const lockoutUntilIso = new Date(
+      now.getTime() + ACCOUNT_LOCKOUT_MS
+    ).toISOString();
+    const failRes = await db
+      .query<{
+        failed_login_attempts: number | string;
+        locked_until: Date | string | null;
+      }>(
+        `UPDATE admins
+         SET failed_login_attempts = CASE
+               WHEN locked_until IS NOT NULL AND locked_until <= $4::timestamptz THEN 1
+               ELSE failed_login_attempts + 1
+             END,
+             locked_until = CASE
+               WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= $4::timestamptz THEN 1 ELSE failed_login_attempts + 1 END) >= $2
+                 THEN $3::timestamptz
+               ELSE NULL
+             END,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING failed_login_attempts, locked_until`,
+        [admin.id, MAX_FAILED_LOGIN_ATTEMPTS, lockoutUntilIso, now.toISOString()]
       )
-      .catch(() => {});
+      .catch(() => null);
 
-    if (nextLockedUntil) {
+    const row = failRes?.rows[0];
+    const fallbackAttempts =
+      (lockedUntil && lockedUntil.getTime() <= now.getTime()
+        ? 0
+        : Number(admin.failed_login_attempts)) + 1;
+    const attempts = row ? Number(row.failed_login_attempts) : fallbackAttempts;
+    const isLocked = row
+      ? row.locked_until !== null
+      : attempts >= MAX_FAILED_LOGIN_ATTEMPTS;
+
+    if (isLocked) {
       await writeAuditLog(db, {
         actorUserId: admin.id,
         actorType: "admin",
@@ -584,7 +619,7 @@ async function handleAdminLogin(
         targetId: admin.id,
         detail: { clientType: "web-admin", attempts },
       });
-      return jsonErrorWithRemaining(
+      return jsonError(
         c,
         429,
         "account_locked",
@@ -593,8 +628,8 @@ async function handleAdminLogin(
       );
     }
 
-    const remaining = MAX_FAILED_LOGIN_ATTEMPTS - attempts;
-    return jsonErrorWithRemaining(
+    const remaining = Math.max(0, MAX_FAILED_LOGIN_ATTEMPTS - attempts);
+    return jsonError(
       c,
       401,
       "invalid_credentials",
@@ -607,43 +642,24 @@ async function handleAdminLogin(
     return jsonError(c, 403, "account_disabled", "该管理员账号已被停用，请联系其他管理员");
   }
 
-  type AdminLoginTxOutcome =
-    | { kind: "error"; status: 403 | 500; code: string; message: string }
-    | {
-        kind: "ok";
-        body: {
-          accessToken: string;
-          sessionId: string;
-          expiresIn: number;
-          refreshToken: string;
-          user: AdminCurrentUserView;
-          device: null;
-        };
-      };
-
-  let outcome: AdminLoginTxOutcome;
-  try {
-    outcome = await db.withTransaction<AdminLoginTxOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const lockedRes = await tx.query<AdminRow>(
         `SELECT ${ADMIN_SELECT_COLS} FROM admins WHERE id = $1 FOR UPDATE`,
         [admin.id]
       );
       const lockedAdmin = lockedRes.rows[0];
       if (!lockedAdmin) {
-        return {
-          kind: "error",
-          status: 500,
-          code: "internal_error",
-          message: "读取管理员状态失败",
-        };
+        throw new TxAbortError(500, "internal_error", "读取管理员状态失败");
       }
       if (lockedAdmin.status !== "active") {
-        return {
-          kind: "error",
-          status: 403,
-          code: "account_disabled",
-          message: "该管理员账号已被停用，请联系其他管理员",
-        };
+        throw new TxAbortError(
+          403,
+          "account_disabled",
+          "该管理员账号已被停用，请联系其他管理员"
+        );
       }
 
       const updRes = await tx.query<AdminRow>(
@@ -674,16 +690,10 @@ async function handleAdminLogin(
       );
       const session = sessRes.rows[0];
       if (!session) {
-        return {
-          kind: "error",
-          status: 500,
-          code: "internal_error",
-          message: "创建管理员会话失败",
-        };
+        throw new TxAbortError(500, "internal_error", "创建管理员会话失败");
       }
 
       return {
-        kind: "ok",
         body: {
           accessToken: sessionToken,
           sessionId: session.id,
@@ -693,14 +703,13 @@ async function handleAdminLogin(
           device: null,
         },
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "提交登录会话失败");
+    },
+    "提交登录会话失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
-
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  const outcome = txRes.value;
 
   await runDeferred(
     c,
@@ -789,24 +798,42 @@ async function handleClientLogin(
 
   const passwordValid = await verifyPassword(password, user.password_hash);
   if (!passwordValid) {
-    let attempts = Number(user.failed_login_attempts);
-    if (lockedUntil && lockedUntil.getTime() <= now.getTime()) {
-      attempts = 0;
-    }
-    attempts += 1;
-    const nextLockedUntil =
-      attempts >= MAX_FAILED_LOGIN_ATTEMPTS
-        ? new Date(now.getTime() + ACCOUNT_LOCKOUT_MS)
-        : null;
-
-    await db
-      .query(
-        `UPDATE users SET failed_login_attempts = $2, locked_until = $3, updated_at = NOW() WHERE id = $1`,
-        [user.id, attempts, nextLockedUntil ? nextLockedUntil.toISOString() : null]
+    const lockoutUntilIso = new Date(
+      now.getTime() + ACCOUNT_LOCKOUT_MS
+    ).toISOString();
+    const failRes = await db
+      .query<{
+        failed_login_attempts: number | string;
+        locked_until: Date | string | null;
+      }>(
+        `UPDATE users
+         SET failed_login_attempts = CASE
+               WHEN locked_until IS NOT NULL AND locked_until <= $4::timestamptz THEN 1
+               ELSE failed_login_attempts + 1
+             END,
+             locked_until = CASE
+               WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= $4::timestamptz THEN 1 ELSE failed_login_attempts + 1 END) >= $2
+                 THEN $3::timestamptz
+               ELSE NULL
+             END,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING failed_login_attempts, locked_until`,
+        [user.id, MAX_FAILED_LOGIN_ATTEMPTS, lockoutUntilIso, now.toISOString()]
       )
-      .catch(() => {});
+      .catch(() => null);
 
-    if (nextLockedUntil) {
+    const row = failRes?.rows[0];
+    const fallbackAttempts =
+      (lockedUntil && lockedUntil.getTime() <= now.getTime()
+        ? 0
+        : Number(user.failed_login_attempts)) + 1;
+    const attempts = row ? Number(row.failed_login_attempts) : fallbackAttempts;
+    const isLocked = row
+      ? row.locked_until !== null
+      : attempts >= MAX_FAILED_LOGIN_ATTEMPTS;
+
+    if (isLocked) {
       await writeAuditLog(db, {
         actorUserId: user.id,
         actorType: "user",
@@ -816,7 +843,7 @@ async function handleClientLogin(
         targetId: user.id,
         detail: { clientType, attempts },
       });
-      return jsonErrorWithRemaining(
+      return jsonError(
         c,
         429,
         "account_locked",
@@ -825,8 +852,8 @@ async function handleClientLogin(
       );
     }
 
-    const remaining = MAX_FAILED_LOGIN_ATTEMPTS - attempts;
-    return jsonErrorWithRemaining(
+    const remaining = Math.max(0, MAX_FAILED_LOGIN_ATTEMPTS - attempts);
+    return jsonError(
       c,
       401,
       "invalid_credentials",
@@ -848,52 +875,47 @@ async function handleClientLogin(
   const osVersion = (getStringField(req, "osVersion") ?? "").trim() || (clientType === "windows" ? "Windows" : "");
   const wgPublicKey = (getStringField(req, "wgPublicKey") ?? "").trim();
 
-  type ClientLoginTxOutcome =
-    | { kind: "error"; status: 403 | 500; code: string; message: string }
-    | {
-        kind: "ok";
-        body: {
-          accessToken: string;
-          expiresIn: number;
-          refreshToken: string;
-          user: ReturnType<typeof userToSummary>;
-          device: ReturnType<typeof deviceToView>;
-        };
-        peerToSync?: { publicKey: string; allowedIPs: string };
-      };
-
-  let outcome: ClientLoginTxOutcome;
-  try {
-    outcome = await db.withTransaction<ClientLoginTxOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const lockedRes = await tx.query<UserRow>(
         `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
         [user.id]
       );
       const lockedUser = lockedRes.rows[0];
       if (!lockedUser) {
-        return {
-          kind: "error",
-          status: 500,
-          code: "internal_error",
-          message: "读取账号状态失败",
-        };
+        throw new TxAbortError(500, "internal_error", "读取账号状态失败");
       }
       if (lockedUser.status !== "active") {
-        return {
-          kind: "error",
-          status: 403,
-          code: "account_disabled",
-          message: "该账号已被停用，请联系管理员",
-        };
+        throw new TxAbortError(403, "account_disabled", "该账号已被停用，请联系管理员");
       }
       const lockedExp = toDate(lockedUser.expires_at);
       if (lockedExp && lockedExp.getTime() < now.getTime()) {
-        return {
-          kind: "error",
-          status: 403,
-          code: "account_expired",
-          message: "该账号已过期，请联系管理员续期",
-        };
+        throw new TxAbortError(403, "account_expired", "该账号已过期，请联系管理员续期");
+      }
+
+      const existingRes = await tx.query<DeviceRow>(
+        `SELECT ${DEVICE_SELECT_COLS}
+         FROM devices
+         WHERE user_id = $1 AND device_fingerprint = $2 AND revoked_at IS NULL
+         FOR UPDATE`,
+        [lockedUser.id, fp]
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) {
+        const countRes = await tx.query<{ cnt: string | number }>(
+          `SELECT COUNT(*)::INT AS cnt FROM devices WHERE user_id = $1 AND revoked_at IS NULL`,
+          [lockedUser.id]
+        );
+        const activeCount = Number(countRes.rows[0]?.cnt ?? 0);
+        if (activeCount >= Number(lockedUser.max_devices)) {
+          throw new TxAbortError(
+            403,
+            "device_quota_exceeded",
+            `已达到设备数量上限（${activeCount}/${lockedUser.max_devices}），请先移除旧设备后再登录`
+          );
+        }
       }
 
       await tx.query(
@@ -904,16 +926,7 @@ async function handleClientLogin(
       const { token: refreshToken, hash: refreshHash } =
         tokens.generateRefreshToken(CLIENT_REFRESH_TOKEN_TTL_SEC, clientType);
 
-      const existingRes = await tx.query<DeviceRow>(
-        `SELECT ${DEVICE_SELECT_COLS}
-         FROM devices
-         WHERE user_id = $1 AND device_fingerprint = $2 AND revoked_at IS NULL
-         FOR UPDATE`,
-        [lockedUser.id, fp]
-      );
-
       let dev: DeviceRow;
-      const existing = existingRes.rows[0];
       if (existing) {
         let tunnelIP = existing.tunnel_ip.trim();
         if (!tunnelIP) {
@@ -930,19 +943,6 @@ async function handleClientLogin(
         );
         dev = updRes.rows[0]!;
       } else {
-        const countRes = await tx.query<{ cnt: string | number }>(
-          `SELECT COUNT(*)::INT AS cnt FROM devices WHERE user_id = $1 AND revoked_at IS NULL`,
-          [lockedUser.id]
-        );
-        const activeCount = Number(countRes.rows[0]?.cnt ?? 0);
-        if (activeCount >= Number(lockedUser.max_devices)) {
-          return {
-            kind: "error",
-            status: 403,
-            code: "device_quota_exceeded",
-            message: `已达到设备数量上限（${activeCount}/${lockedUser.max_devices}），请先移除旧设备后再登录`,
-          };
-        }
         const tunnelIP = await allocateTunnelIP(tx, lockedUser.id);
         const insRes = await tx.query<DeviceRow>(
           `INSERT INTO devices (user_id, device_fingerprint, device_name, os_version, tunnel_ip, wg_public_key, refresh_token_hash)
@@ -964,21 +964,6 @@ async function handleClientLogin(
         CLIENT_ACCESS_TOKEN_TTL_SEC
       );
 
-      await writeAuditLog(tx, {
-        actorUserId: lockedUser.id,
-        actorType: "user",
-        actorName: lockedUser.username,
-        action: "auth.login",
-        targetType: "device",
-        targetId: dev.id,
-        detail: {
-          clientType,
-          deviceName: dev.device_name,
-          osVersion: dev.os_version,
-          tunnelIP: dev.tunnel_ip,
-        },
-      });
-
       const peerToSync =
         dev.wg_public_key && dev.tunnel_ip
           ? {
@@ -990,7 +975,6 @@ async function handleClientLogin(
           : undefined;
 
       return {
-        kind: "ok",
         body: {
           accessToken,
           expiresIn,
@@ -1000,14 +984,28 @@ async function handleClientLogin(
         },
         peerToSync,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "提交登录会话失败");
+    },
+    "提交登录会话失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: outcome.body.user.id,
+    actorType: "user",
+    actorName: outcome.body.user.username,
+    action: "auth.login",
+    targetType: "device",
+    targetId: outcome.body.device.id,
+    detail: {
+      clientType,
+      deviceName: outcome.body.device.deviceName,
+      osVersion: outcome.body.device.osVersion,
+      tunnelIP: outcome.body.device.tunnelIP,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1091,22 +1089,10 @@ export async function handleRefresh(
   const db = services.getDb();
   const now = services.now();
 
-  type RefreshTxOutcome =
-    | { kind: "error"; status: 401 | 403 | 500; code: string; message: string }
-    | {
-        kind: "ok";
-        body: {
-          accessToken: string;
-          expiresIn: number;
-          refreshToken: string;
-          user: ReturnType<typeof userToSummary>;
-          device: ReturnType<typeof deviceToView>;
-        };
-      };
-
-  let outcome: RefreshTxOutcome;
-  try {
-    outcome = await db.withTransaction<RefreshTxOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const devRes = await tx.query<DeviceRow>(
         `SELECT ${DEVICE_SELECT_COLS}
          FROM devices
@@ -1116,39 +1102,23 @@ export async function handleRefresh(
       );
       const dev = devRes.rows[0];
       if (!dev) {
-        return {
-          kind: "error",
-          status: 401,
-          code: "token_expired",
-          message: "设备会话已失效或已被吊销，请重新登录",
-        };
+        throw new TxAbortError(
+          401,
+          "token_expired",
+          "设备会话已失效或已被吊销，请重新登录"
+        );
       }
 
       const user = await getUserById(tx, dev.user_id);
       if (!user) {
-        return {
-          kind: "error",
-          status: 401,
-          code: "unauthorized",
-          message: "账号不存在",
-        };
+        throw new TxAbortError(401, "unauthorized", "账号不存在");
       }
       if (user.status !== "active") {
-        return {
-          kind: "error",
-          status: 403,
-          code: "account_disabled",
-          message: "该账号已被停用",
-        };
+        throw new TxAbortError(403, "account_disabled", "该账号已被停用");
       }
       const exp = toDate(user.expires_at);
       if (exp && exp.getTime() < now.getTime()) {
-        return {
-          kind: "error",
-          status: 403,
-          code: "account_expired",
-          message: "该账号已过期",
-        };
+        throw new TxAbortError(403, "account_expired", "该账号已过期");
       }
 
       const platform = validated.value.platform === "macos"
@@ -1182,24 +1152,19 @@ export async function handleRefresh(
       );
 
       return {
-        kind: "ok",
-        body: {
-          accessToken,
-          expiresIn,
-          refreshToken: newRefresh,
-          user: userToSummary(user),
-          device: deviceToView(updatedDev, updatedDev.id),
-        },
+        accessToken,
+        expiresIn,
+        refreshToken: newRefresh,
+        user: userToSummary(user),
+        device: deviceToView(updatedDev, updatedDev.id),
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "提交刷新会话失败");
+    },
+    "提交刷新会话失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
-
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
-  return jsonOk(c, outcome.body, 200);
+  return jsonOk(c, txRes.value, 200);
 }
 
 export async function handleLogout(
@@ -1363,12 +1328,14 @@ export async function handleClientSync(
   }
 
   try {
-    const seenRes = await db.query<{ last_seen_at: Date | string }>(
-      `UPDATE devices SET last_seen_at = NOW() WHERE id = $1 RETURNING last_seen_at`,
-      [device.id]
-    );
-    if (seenRes.rows[0]?.last_seen_at) {
-      device = { ...device, last_seen_at: seenRes.rows[0].last_seen_at };
+    const lastSeen = toDate(device.last_seen_at);
+    const nowMs = services.now().getTime();
+    if (!lastSeen || nowMs - lastSeen.getTime() >= CLIENT_LAST_SEEN_TOUCH_INTERVAL_MS) {
+      device = { ...device, last_seen_at: new Date(nowMs).toISOString() };
+      await runDeferred(
+        c,
+        db.query(`UPDATE devices SET last_seen_at = NOW() WHERE id = $1`, [device.id])
+      );
     }
 
     const syncVersion = Number(user.sync_version);
@@ -1431,33 +1398,33 @@ export async function handleClientSync(
           ? { nodes: baseNodes, subscriptionsOmitted: true }
           : { nodes: baseNodes, subscriptions };
 
-      await pgCacheSet(
-        db,
-        cacheKey,
-        CACHE_NS_CLIENT_SYNC,
-        cachePayload,
-        CACHE_TTL_CLIENT_SYNC_SEC
+      await runDeferred(
+        c,
+        pgCacheSet(db, cacheKey, CACHE_NS_CLIENT_SYNC, cachePayload, CACHE_TTL_CLIENT_SYNC_SEC)
       );
       cacheHeader = "MISS";
     }
 
-    const [
-      activeDevices,
-      userMonthly,
-      deviceTrafficMap,
-      nodeTrafficMap,
-      releaseRes,
-    ] = await Promise.all([
-      listUserActiveDevices(db, user.id),
-      getUserMonthlyTraffic(db, user.id, periodMonth),
-      getUserDeviceMonthlyTrafficMap(db, user.id, periodMonth),
-      getNodesMonthlyTrafficMap(
-        db,
-        periodMonth,
-        baseNodes.map((n) => n.id)
-      ),
-      getActiveAppRelease(db, platform),
-    ]);
+    const [activeDevices, deviceTrafficMap, nodeTrafficMap, releaseRes] =
+      await Promise.all([
+        listUserActiveDevices(db, user.id),
+        getUserDeviceMonthlyTrafficMap(db, user.id, periodMonth),
+        getNodesMonthlyTrafficMap(
+          db,
+          periodMonth,
+          baseNodes.map((n) => n.id)
+        ),
+        getActiveAppRelease(db, platform, (t) => runDeferred(c, t)),
+      ]);
+
+    // User total = sum over all of the user's devices (same rows as getUserMonthlyTraffic).
+    let userRx = 0;
+    let userTx = 0;
+    for (const t of deviceTrafficMap.values()) {
+      userRx += t.rxBytes;
+      userTx += t.txBytes;
+    }
+    const userMonthly = makeTrafficTotals(periodMonth, userRx, userTx);
 
     const nodes: ClientNodeView[] = baseNodes.map((n) => {
       const quota = resolveNodeQuotaBytes(n.monthlyQuotaBytes);
@@ -1480,26 +1447,28 @@ export async function handleClientSync(
     );
 
     c.header("X-YG-Cache", cacheHeader);
-    return jsonOk(
-      c,
-      {
-        user: userToSummary(user, userMonthly),
-        device: deviceToView(
-          device,
-          device.id,
-          deviceTrafficMap.get(device.id) ?? zeroTraffic
-        ),
-        periodMonth,
-        monthlyTraffic: userMonthly,
-        syncVersion,
-        syncedAt: formatRFC3339(services.now()),
-        nodes,
-        subscriptions,
-        devices: deviceViews,
-        latestRelease: releaseRes.release,
-      },
-      200
-    );
+    const payload = {
+      user: userToSummary(user, userMonthly),
+      device: deviceToView(
+        device,
+        device.id,
+        deviceTrafficMap.get(device.id) ?? zeroTraffic
+      ),
+      periodMonth,
+      monthlyTraffic: userMonthly,
+      syncVersion,
+      syncedAt: formatRFC3339(services.now()),
+      nodes,
+      subscriptions,
+      devices: deviceViews,
+      latestRelease: releaseRes.release,
+    };
+    // Hash subscription contentHash instead of multi-MB raw YAML.
+    return jsonOkWithEtag(c, payload, {
+      ...payload,
+      syncedAt: undefined,
+      subscriptions: subscriptions.map((s) => `${s.id}:${s.contentHash}`),
+    });
   } catch {
     return jsonError(c, 500, "internal_error", "同步节点列表失败");
   }
@@ -1578,25 +1547,17 @@ export async function handleClientUpdateProfile(
   const db = services.getDb();
   const userId = auth.user.id;
 
-  type UpdateProfileOutcome =
-    | { kind: "error"; status: 404 | 409; code: string; message: string }
-    | { kind: "ok"; user: UserRow };
-
-  let outcome: UpdateProfileOutcome;
-  try {
-    outcome = await db.withTransaction<UpdateProfileOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const curRes = await tx.query<UserRow>(
         `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
         [userId]
       );
       const cur = curRes.rows[0];
       if (!cur) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "账号不存在",
-        };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
       const finalUsername = nextUsername !== undefined ? nextUsername : cur.username;
@@ -1622,39 +1583,33 @@ export async function handleClientUpdateProfile(
         updated = updRes.rows[0]!;
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: "用户名已被其他账号占用",
-          };
+          throw new TxAbortError(409, "conflict", "用户名已被其他账号占用");
         }
         throw err;
       }
 
-      await writeAuditLog(tx, {
-        actorUserId: updated.id,
-        actorType: "user",
-        actorName: updated.username,
-        action: "client.profile_updated",
-        targetType: "user",
-        targetId: updated.id,
-        detail: {
-          changedFields,
-          username: updated.username,
-          avatarId: updated.avatar_id ?? "",
-        },
-      });
-
-      return { kind: "ok", user: updated };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新个人资料失败");
+      return { user: updated, changedFields };
+    },
+    "更新个人资料失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: outcome.user.id,
+    actorType: "user",
+    actorName: outcome.user.username,
+    action: "client.profile_updated",
+    targetType: "user",
+    targetId: outcome.user.id,
+    detail: {
+      changedFields: outcome.changedFields,
+      username: outcome.user.username,
+      avatarId: outcome.user.avatar_id ?? "",
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1713,30 +1668,17 @@ export async function handleClientChangePassword(
   const db = services.getDb();
   const periodMonth = currentPeriodMonth(services.now());
 
-  type ChangePwOutcome =
-    | { kind: "error"; status: 401; code: string; message: string }
-    | {
-        kind: "ok";
-        revokedOtherDevices: number;
-        revokedPubKeys: string[];
-        devices: DeviceView[];
-      };
-
-  let outcome: ChangePwOutcome;
-  try {
-    outcome = await db.withTransaction<ChangePwOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const curRes = await tx.query<UserRow>(
         `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
         [auth.user.id]
       );
       const cur = curRes.rows[0];
       if (!cur || cur.password_hash !== auth.user.password_hash) {
-        return {
-          kind: "error",
-          status: 401,
-          code: "invalid_credentials",
-          message: "当前密码已变更，请重试",
-        };
+        throw new TxAbortError(401, "invalid_credentials", "当前密码已变更，请重试");
       }
 
       await tx.query(
@@ -1758,19 +1700,6 @@ export async function handleClientChangePassword(
         .map((r) => r.wg_public_key)
         .filter((pk): pk is string => Boolean(pk));
 
-      await writeAuditLog(tx, {
-        actorUserId: auth.user.id,
-        actorType: "user",
-        actorName: cur.username,
-        action: "client.password_changed",
-        targetType: "user",
-        targetId: auth.user.id,
-        detail: {
-          currentDeviceId: auth.device.id,
-          revokedOtherDevices,
-        },
-      });
-
       const [activeDevices, devTrafficMap] = await Promise.all([
         listUserActiveDevices(tx, auth.user.id),
         getUserDeviceMonthlyTrafficMap(tx, auth.user.id, periodMonth),
@@ -1781,19 +1710,31 @@ export async function handleClientChangePassword(
       );
 
       return {
-        kind: "ok",
+        actorName: cur.username,
         revokedOtherDevices,
         revokedPubKeys,
         devices,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "修改密码失败");
+    },
+    "修改密码失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: auth.user.id,
+    actorType: "user",
+    actorName: outcome.actorName,
+    action: "client.password_changed",
+    targetType: "user",
+    targetId: auth.user.id,
+    detail: {
+      currentDeviceId: auth.device.id,
+      revokedOtherDevices: outcome.revokedOtherDevices,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1883,20 +1824,21 @@ export async function handleClientReportTraffic(
     );
 
     if (rxDelta > 0 || txDelta > 0) {
-      await db.withTransaction(async (tx) => {
-        await recordMonthlyTrafficDelta(tx, {
+      // Two independent single-statement writes over HTTP; no WebSocket transaction needed.
+      await Promise.all([
+        recordMonthlyTrafficDelta(db, {
           periodMonth,
           nodeId,
           userId: auth.user.id,
           deviceId: auth.device.id,
           rxDelta,
           txDelta,
-        });
-        await tx.query(`UPDATE devices SET last_seen_at = NOW() WHERE id = $1`, [
+        }),
+        db.query(`UPDATE devices SET last_seen_at = NOW() WHERE id = $1`, [
           auth.device.id,
-        ]);
-      });
-      await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
+        ]),
+      ]);
+      await runDeferred(c, pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]));
     }
 
     const [userMonthly, nodeMonthly] = await Promise.all([

@@ -13,6 +13,7 @@ import {
   handleAdminDeleteAdmin,
   handleAdminDeleteNode,
   handleAdminGetNode,
+  handleAdminGetSettings,
   handleAdminGrantAccountNode,
   handleAdminListAdmins,
   handleAdminListNodes,
@@ -25,6 +26,7 @@ import {
   handleAdminUpdateAccount,
   handleAdminUpdateAdmin,
   handleAdminUpdateNode,
+  handleAdminUpdateSettings,
 } from "./handlers/admin.js";
 import {
   handleAdminCreateNodeEnrollToken,
@@ -82,102 +84,6 @@ export interface AppOptions {
   now?: () => Date;
   enableRequestLogs?: boolean;
 }
-
-const KNOWN_API_METHODS: ReadonlyArray<{
-  pattern: RegExp;
-  methods: ReadonlySet<string>;
-}> = [
-  { pattern: /^\/api\/v1\/health$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/auth\/login$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/auth\/refresh$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/auth\/logout$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/client\/sync$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/client\/release$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/client\/releases$/, methods: new Set(["GET"]) },
-  {
-    pattern: /^\/api\/v1\/client\/release\/download\/[^/]+$/,
-    methods: new Set(["GET", "HEAD"]),
-  },
-  { pattern: /^\/api\/v1\/client\/profile$/, methods: new Set(["PATCH"]) },
-  { pattern: /^\/api\/v1\/client\/password$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/client\/traffic$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/client\/devices\/[^/]+$/, methods: new Set(["DELETE"]) },
-  { pattern: /^\/api\/v1\/admin\/bootstrap-init$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/admin\/bootstrap$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/admin\/admins$/, methods: new Set(["GET", "POST"]) },
-  { pattern: /^\/api\/v1\/admin\/admins\/[^/]+$/, methods: new Set(["PATCH", "DELETE"]) },
-  { pattern: /^\/api\/v1\/admin\/accounts$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/admin\/accounts\/[^/]+$/, methods: new Set(["PATCH", "DELETE"]) },
-  {
-    pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/nodes\/[^/]+$/,
-    methods: new Set(["PUT", "DELETE"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/subscriptions\/[^/]+$/,
-    methods: new Set(["PUT", "DELETE"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/accounts\/[^/]+\/devices\/[^/]+$/,
-    methods: new Set(["DELETE"]),
-  },
-  { pattern: /^\/api\/v1\/admin\/subscriptions$/, methods: new Set(["GET", "POST"]) },
-  {
-    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+$/,
-    methods: new Set(["GET", "PATCH", "DELETE"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/refresh$/,
-    methods: new Set(["POST"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/nodes$/,
-    methods: new Set(["GET"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/subscriptions\/[^/]+\/probe$/,
-    methods: new Set(["POST"]),
-  },
-  { pattern: /^\/api\/v1\/nodes\/register$/, methods: new Set(["POST"]) },
-  { pattern: /^\/api\/v1\/admin\/nodes$/, methods: new Set(["GET", "POST"]) },
-  {
-    pattern: /^\/api\/v1\/admin\/nodes\/deploy-template$/,
-    methods: new Set(["GET"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/nodes\/enroll-token$/,
-    methods: new Set(["POST"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/nodes\/[^/]+$/,
-    methods: new Set(["GET", "PATCH", "DELETE"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/nodes\/[^/]+\/deploy-script$/,
-    methods: new Set(["GET"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/nodes\/[^/]+\/probe$/,
-    methods: new Set(["POST"]),
-  },
-  { pattern: /^\/api\/v1\/admin\/audit$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/admin\/sessions$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/admin\/sessions\/[^/]+$/, methods: new Set(["DELETE"]) },
-  { pattern: /^\/api\/v1\/admin\/cache\/stats$/, methods: new Set(["GET"]) },
-  { pattern: /^\/api\/v1\/admin\/cache$/, methods: new Set(["DELETE"]) },
-  { pattern: /^\/api\/v1\/admin\/releases$/, methods: new Set(["GET", "POST"]) },
-  {
-    pattern: /^\/api\/v1\/admin\/releases\/github-latest$/,
-    methods: new Set(["GET"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/releases\/github-publish$/,
-    methods: new Set(["POST"]),
-  },
-  {
-    pattern: /^\/api\/v1\/admin\/releases\/[^/]+$/,
-    methods: new Set(["PATCH", "DELETE"]),
-  },
-];
 
 const WEB_UNAVAILABLE_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>YG VPN 控制面</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:40px;max-width:560px;margin:auto;color:#1f2937"><h2>管理后台静态文件未就绪</h2><p>控制面 API 已运行，但未检测到 Workers Static Assets 绑定（<code>./web/index.html</code>）。请确认已放置管理后台构建产物后刷新重试。</p></body></html>`;
 
@@ -260,19 +166,10 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
     const corsOrigin = (c.env.YG_CORS_ORIGIN ?? c.env.CORS_ORIGIN ?? "").trim();
     if (corsOrigin) {
       const origin = c.req.header("Origin") ?? "";
-      if (corsOrigin === "*") {
-        c.header("Access-Control-Allow-Origin", "*");
-        c.header("Vary", "Origin");
-        c.header(
-          "Access-Control-Allow-Headers",
-          "Authorization, Content-Type, X-Bootstrap-Token"
-        );
-        c.header(
-          "Access-Control-Allow-Methods",
-          "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-        );
-      } else if (origin && origin === corsOrigin) {
-        c.header("Access-Control-Allow-Origin", origin);
+      const allowOrigin =
+        corsOrigin === "*" ? "*" : origin && origin === corsOrigin ? origin : "";
+      if (allowOrigin) {
+        c.header("Access-Control-Allow-Origin", allowOrigin);
         c.header("Vary", "Origin");
         c.header(
           "Access-Control-Allow-Headers",
@@ -324,130 +221,116 @@ export function createApp(options: AppOptions = {}): Hono<{ Bindings: WorkerEnv 
       }
     };
 
+  const routeMethods = new Map<string, { pattern: RegExp; methods: Set<string> }>();
+  const register = (
+    methods: string | readonly string[],
+    path: string,
+    handler: (
+      c: Context<{ Bindings: WorkerEnv }>,
+      services: RuntimeServices
+    ) => Promise<Response>,
+    opts?: { skipSchemaInit?: boolean }
+  ): void => {
+    const list = typeof methods === "string" ? [methods] : [...methods];
+    let entry = routeMethods.get(path);
+    if (!entry) {
+      const regexSrc =
+        "^" +
+        path
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/:[^/]+/g, "[^/]+") +
+        "$";
+      entry = { pattern: new RegExp(regexSrc), methods: new Set<string>() };
+      routeMethods.set(path, entry);
+    }
+    for (const m of list) {
+      entry.methods.add(m);
+    }
+    app.on(list, path, withServices(handler, opts));
+  };
+
   // Client & auth routes
-  app.get("/api/v1/health", withServices(handleHealth, { skipSchemaInit: true }));
-  app.post("/api/v1/auth/login", withServices(handleLogin));
-  app.post("/api/v1/auth/refresh", withServices(handleRefresh));
-  app.post("/api/v1/auth/logout", withServices(handleLogout));
-  app.get("/api/v1/client/sync", withServices(handleClientSync));
-  app.get("/api/v1/client/release", withServices(handleClientGetRelease));
-  app.get("/api/v1/client/releases", withServices(handleClientListReleases));
-  app.on(
+  register("GET", "/api/v1/health", handleHealth, { skipSchemaInit: true });
+  register("POST", "/api/v1/auth/login", handleLogin);
+  register("POST", "/api/v1/auth/refresh", handleRefresh);
+  register("POST", "/api/v1/auth/logout", handleLogout);
+  register("GET", "/api/v1/client/sync", handleClientSync);
+  register("GET", "/api/v1/client/release", handleClientGetRelease);
+  register("GET", "/api/v1/client/releases", handleClientListReleases);
+  register(
     ["GET", "HEAD"],
     "/api/v1/client/release/download/:filename",
-    withServices(handleClientDownloadReleaseAsset, { skipSchemaInit: true })
+    handleClientDownloadReleaseAsset,
+    { skipSchemaInit: true }
   );
-  app.patch("/api/v1/client/profile", withServices(handleClientUpdateProfile));
-  app.post("/api/v1/client/password", withServices(handleClientChangePassword));
-  app.post("/api/v1/client/traffic", withServices(handleClientReportTraffic));
-  app.delete("/api/v1/client/devices/:id", withServices(handleClientRevokeDevice));
+  register("PATCH", "/api/v1/client/profile", handleClientUpdateProfile);
+  register("POST", "/api/v1/client/password", handleClientChangePassword);
+  register("POST", "/api/v1/client/traffic", handleClientReportTraffic);
+  register("DELETE", "/api/v1/client/devices/:id", handleClientRevokeDevice);
 
   // Admin routes
-  app.post("/api/v1/admin/bootstrap-init", withServices(handleAdminBootstrapInit));
-  app.get("/api/v1/admin/bootstrap", withServices(handleAdminBootstrap));
-  app.get("/api/v1/admin/admins", withServices(handleAdminListAdmins));
-  app.post("/api/v1/admin/admins", withServices(handleAdminCreateAdmin));
-  app.patch("/api/v1/admin/admins/:id", withServices(handleAdminUpdateAdmin));
-  app.delete("/api/v1/admin/admins/:id", withServices(handleAdminDeleteAdmin));
-  app.post("/api/v1/admin/accounts", withServices(handleAdminCreateAccount));
-  app.patch("/api/v1/admin/accounts/:id", withServices(handleAdminUpdateAccount));
-  app.delete("/api/v1/admin/accounts/:id", withServices(handleAdminDeleteAccount));
-  app.put(
-    "/api/v1/admin/accounts/:id/nodes/:nodeId",
-    withServices(handleAdminGrantAccountNode)
-  );
-  app.delete(
-    "/api/v1/admin/accounts/:id/nodes/:nodeId",
-    withServices(handleAdminRevokeAccountNode)
-  );
-  app.put(
+  register("POST", "/api/v1/admin/bootstrap-init", handleAdminBootstrapInit);
+  register("GET", "/api/v1/admin/bootstrap", handleAdminBootstrap);
+  register("GET", "/api/v1/admin/admins", handleAdminListAdmins);
+  register("POST", "/api/v1/admin/admins", handleAdminCreateAdmin);
+  register("PATCH", "/api/v1/admin/admins/:id", handleAdminUpdateAdmin);
+  register("DELETE", "/api/v1/admin/admins/:id", handleAdminDeleteAdmin);
+  register("POST", "/api/v1/admin/accounts", handleAdminCreateAccount);
+  register("PATCH", "/api/v1/admin/accounts/:id", handleAdminUpdateAccount);
+  register("DELETE", "/api/v1/admin/accounts/:id", handleAdminDeleteAccount);
+  register("PUT", "/api/v1/admin/accounts/:id/nodes/:nodeId", handleAdminGrantAccountNode);
+  register("DELETE", "/api/v1/admin/accounts/:id/nodes/:nodeId", handleAdminRevokeAccountNode);
+  register(
+    "PUT",
     "/api/v1/admin/accounts/:id/subscriptions/:subId",
-    withServices(handleAdminGrantAccountSubscription)
+    handleAdminGrantAccountSubscription
   );
-  app.delete(
+  register(
+    "DELETE",
     "/api/v1/admin/accounts/:id/subscriptions/:subId",
-    withServices(handleAdminRevokeAccountSubscription)
+    handleAdminRevokeAccountSubscription
   );
-  app.get(
-    "/api/v1/admin/subscriptions",
-    withServices(handleAdminListSubscriptions)
-  );
-  app.post(
-    "/api/v1/admin/subscriptions",
-    withServices(handleAdminCreateSubscription)
-  );
-  app.get(
-    "/api/v1/admin/subscriptions/:id",
-    withServices(handleAdminGetSubscription)
-  );
-  app.patch(
-    "/api/v1/admin/subscriptions/:id",
-    withServices(handleAdminUpdateSubscription)
-  );
-  app.post(
-    "/api/v1/admin/subscriptions/:id/refresh",
-    withServices(handleAdminRefreshSubscription)
-  );
-  app.get(
-    "/api/v1/admin/subscriptions/:id/nodes",
-    withServices(handleAdminListSubscriptionNodes)
-  );
-  app.post(
-    "/api/v1/admin/subscriptions/:id/probe",
-    withServices(handleAdminProbeSubscriptionNodes)
-  );
-  app.delete(
-    "/api/v1/admin/subscriptions/:id",
-    withServices(handleAdminDeleteSubscription)
-  );
-  app.delete(
+  register("GET", "/api/v1/admin/subscriptions", handleAdminListSubscriptions);
+  register("POST", "/api/v1/admin/subscriptions", handleAdminCreateSubscription);
+  register("GET", "/api/v1/admin/subscriptions/:id", handleAdminGetSubscription);
+  register("PATCH", "/api/v1/admin/subscriptions/:id", handleAdminUpdateSubscription);
+  register("POST", "/api/v1/admin/subscriptions/:id/refresh", handleAdminRefreshSubscription);
+  register("GET", "/api/v1/admin/subscriptions/:id/nodes", handleAdminListSubscriptionNodes);
+  register("POST", "/api/v1/admin/subscriptions/:id/probe", handleAdminProbeSubscriptionNodes);
+  register("DELETE", "/api/v1/admin/subscriptions/:id", handleAdminDeleteSubscription);
+  register(
+    "DELETE",
     "/api/v1/admin/accounts/:id/devices/:deviceId",
-    withServices(handleAdminRevokeAccountDevice)
+    handleAdminRevokeAccountDevice
   );
-  app.post("/api/v1/nodes/register", withServices(handleNodeRegisterByToken));
-  app.get("/api/v1/admin/nodes", withServices(handleAdminListNodes));
-  app.post("/api/v1/admin/nodes", withServices(handleAdminCreateNode));
-  app.get(
-    "/api/v1/admin/nodes/deploy-template",
-    withServices(handleAdminGetNodeDeployTemplate)
-  );
-  app.post(
-    "/api/v1/admin/nodes/enroll-token",
-    withServices(handleAdminCreateNodeEnrollToken)
-  );
-  app.get("/api/v1/admin/nodes/:id", withServices(handleAdminGetNode));
-  app.get(
-    "/api/v1/admin/nodes/:id/deploy-script",
-    withServices(handleAdminGetNodeDeployScript)
-  );
-  app.post(
-    "/api/v1/admin/nodes/:id/probe",
-    withServices(handleAdminProbeNode)
-  );
-  app.patch("/api/v1/admin/nodes/:id", withServices(handleAdminUpdateNode));
-  app.delete("/api/v1/admin/nodes/:id", withServices(handleAdminDeleteNode));
-  app.get("/api/v1/admin/audit", withServices(handleAdminAudit));
-  app.get("/api/v1/admin/sessions", withServices(handleAdminListSessions));
-  app.delete("/api/v1/admin/sessions/:id", withServices(handleAdminRevokeSession));
-  app.get("/api/v1/admin/cache/stats", withServices(handleAdminCacheStats));
-  app.delete("/api/v1/admin/cache", withServices(handleAdminPurgeCache));
-  app.get("/api/v1/admin/releases", withServices(handleAdminListReleases));
-  app.get(
-    "/api/v1/admin/releases/github-latest",
-    withServices(handleAdminFetchGithubLatestRelease)
-  );
-  app.post(
-    "/api/v1/admin/releases/github-publish",
-    withServices(handleAdminPublishGithubRelease)
-  );
-  app.post("/api/v1/admin/releases", withServices(handleAdminPublishRelease));
-  app.patch("/api/v1/admin/releases/:id", withServices(handleAdminUpdateRelease));
-  app.delete("/api/v1/admin/releases/:id", withServices(handleAdminDeleteRelease));
+  register("POST", "/api/v1/nodes/register", handleNodeRegisterByToken);
+  register("GET", "/api/v1/admin/nodes", handleAdminListNodes);
+  register("POST", "/api/v1/admin/nodes", handleAdminCreateNode);
+  register("GET", "/api/v1/admin/nodes/deploy-template", handleAdminGetNodeDeployTemplate);
+  register("POST", "/api/v1/admin/nodes/enroll-token", handleAdminCreateNodeEnrollToken);
+  register("GET", "/api/v1/admin/nodes/:id", handleAdminGetNode);
+  register("GET", "/api/v1/admin/nodes/:id/deploy-script", handleAdminGetNodeDeployScript);
+  register("POST", "/api/v1/admin/nodes/:id/probe", handleAdminProbeNode);
+  register("PATCH", "/api/v1/admin/nodes/:id", handleAdminUpdateNode);
+  register("DELETE", "/api/v1/admin/nodes/:id", handleAdminDeleteNode);
+  register("GET", "/api/v1/admin/audit", handleAdminAudit);
+  register("GET", "/api/v1/admin/sessions", handleAdminListSessions);
+  register("DELETE", "/api/v1/admin/sessions/:id", handleAdminRevokeSession);
+  register("GET", "/api/v1/admin/cache/stats", handleAdminCacheStats);
+  register("DELETE", "/api/v1/admin/cache", handleAdminPurgeCache);
+  register("GET", "/api/v1/admin/settings", handleAdminGetSettings);
+  register("PATCH", "/api/v1/admin/settings", handleAdminUpdateSettings);
+  register("GET", "/api/v1/admin/releases", handleAdminListReleases);
+  register("GET", "/api/v1/admin/releases/github-latest", handleAdminFetchGithubLatestRelease);
+  register("POST", "/api/v1/admin/releases/github-publish", handleAdminPublishGithubRelease);
+  register("POST", "/api/v1/admin/releases", handleAdminPublishRelease);
+  register("PATCH", "/api/v1/admin/releases/:id", handleAdminUpdateRelease);
+  register("DELETE", "/api/v1/admin/releases/:id", handleAdminDeleteRelease);
 
   // Method-not-allowed & 404 JSON guards for /api/*
   app.all("/api/*", (c) => {
     const pathname = c.req.path;
-    for (const route of KNOWN_API_METHODS) {
+    for (const route of routeMethods.values()) {
       if (route.pattern.test(pathname) && !route.methods.has(c.req.method)) {
         return jsonError(c, 405, "bad_request", "当前接口不支持该 HTTP 方法");
       }

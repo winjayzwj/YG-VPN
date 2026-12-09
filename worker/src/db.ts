@@ -6,6 +6,7 @@ import type {
   AdminRow,
   AdminSubscriptionDetailView,
   AdminSubscriptionView,
+  AdminSystemSettingsView,
   AdminView,
   AppReleasePlatform,
   AppReleaseRow,
@@ -56,6 +57,10 @@ export const DEFAULT_NODE_MONTHLY_QUOTA_BYTES = 1_000_000_000_000;
 export const MIN_NODE_MONTHLY_QUOTA_BYTES = 1_000_000_000;
 export const MAX_NODE_MONTHLY_QUOTA_BYTES = 100_000_000_000_000;
 export const MAX_TRAFFIC_DELTA_BYTES = 500_000_000_000;
+export const DEFAULT_MAX_DEVICES = 3;
+export const MIN_MAX_DEVICES = 1;
+export const MAX_MAX_DEVICES = 50;
+export const APP_SETTING_KEY_DEFAULT_MAX_DEVICES = "default_max_devices";
 export const VALID_AVATAR_ID_RE = /^(?:|A(?:0[1-9]|[12][0-9]|30))$/;
 
 export function isValidAvatarId(s: string): boolean {
@@ -129,6 +134,12 @@ export const USER_SELECT_COLS =
 export const NODE_SELECT_COLS =
   "id, name, region_code, server_label, exit_ip, status, latency_ms, protocols, wireguard_config, extra_proxies_yaml, protocol_type, endpoint_host, endpoint_port, relay_json, sort_order, monthly_quota_bytes, created_at, updated_at";
 
+/** Admin list row: config presence flags computed in SQL instead of shipping full config text. */
+export type NodeListRow = Omit<NodeRow, "wireguard_config" | "extra_proxies_yaml"> & {
+  has_wg: boolean;
+  has_extra: boolean;
+};
+
 export const DEVICE_SELECT_COLS =
   "id, user_id, device_fingerprint, device_name, os_version, tunnel_ip, wg_public_key, refresh_token_hash, last_seen_at, revoked_at, created_at";
 
@@ -142,6 +153,7 @@ export const CACHE_NS_BOOTSTRAP = "bootstrap";
 export const CACHE_NS_CLIENT_SYNC = "client_sync";
 export const CACHE_NS_NODE_PROBE = "node_probe";
 export const CACHE_NS_APP_RELEASE = "app_release";
+export const CACHE_NS_NODE_ENROLL = "node_enroll";
 
 export const CACHE_KEY_BOOTSTRAP = "admin:bootstrap:v1";
 export const CACHE_TTL_BOOTSTRAP_SEC = 30;
@@ -310,6 +322,13 @@ const EXTENDED_SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_app_releases_platform_active ON app_releases (platform, is_active, published_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_subscriptions_source_url ON subscriptions (source_url) WHERE source_type = 'url'`,
+  `CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
 ];
 
 const EXTENDED_SCHEMA_CHECK_SQL = `SELECT
@@ -317,13 +336,15 @@ const EXTENDED_SCHEMA_CHECK_SQL = `SELECT
   to_regclass('subscriptions') IS NOT NULL AS has_subscriptions,
   to_regclass('user_subscriptions') IS NOT NULL AS has_user_subscriptions,
   to_regclass('app_releases') IS NOT NULL AS has_app_releases,
+  to_regclass('app_settings') IS NOT NULL AS has_app_settings,
+  to_regclass('idx_subscriptions_source_url') IS NOT NULL AS has_subscriptions_source_url_idx,
   EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = current_schema() AND table_name = 'users' AND column_name = 'avatar_id'
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = to_regclass('users') AND attname = 'avatar_id' AND NOT attisdropped
   ) AS has_users_avatar_id,
   EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = current_schema() AND table_name = 'nodes' AND column_name = 'monthly_quota_bytes'
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = to_regclass('nodes') AND attname = 'monthly_quota_bytes' AND NOT attisdropped
   ) AS has_nodes_monthly_quota_bytes`;
 
 interface ExtendedSchemaCheckRow {
@@ -331,6 +352,8 @@ interface ExtendedSchemaCheckRow {
   has_subscriptions: boolean;
   has_user_subscriptions: boolean;
   has_app_releases: boolean;
+  has_app_settings: boolean;
+  has_subscriptions_source_url_idx: boolean;
   has_users_avatar_id: boolean;
   has_nodes_monthly_quota_bytes: boolean;
 }
@@ -350,6 +373,8 @@ async function runExtendedSchemaMigrations(db: DbPool): Promise<void> {
     Boolean(check.has_subscriptions) &&
     Boolean(check.has_user_subscriptions) &&
     Boolean(check.has_app_releases) &&
+    Boolean(check.has_app_settings) &&
+    Boolean(check.has_subscriptions_source_url_idx) &&
     Boolean(check.has_users_avatar_id) &&
     Boolean(check.has_nodes_monthly_quota_bytes)
   ) {
@@ -511,15 +536,17 @@ export function nodeToClientView(
 }
 
 export function nodeToAdminView(
-  n: NodeRow,
+  n: NodeRow | NodeListRow,
   assignedCount: number,
   monthlyTraffic?: NodeTrafficSummary,
   periodMonth?: string
 ): AdminNodeView {
-  const hasWG = stripBom(n.wireguard_config ?? "").trim() !== "";
+  const hasWG =
+    "has_wg" in n ? Boolean(n.has_wg) : stripBom(n.wireguard_config ?? "").trim() !== "";
   const hasExtra =
-    n.extra_proxies_yaml !== null &&
-    stripBom(n.extra_proxies_yaml).trim() !== "";
+    "has_extra" in n
+      ? Boolean(n.has_extra)
+      : n.extra_proxies_yaml !== null && stripBom(n.extra_proxies_yaml).trim() !== "";
   const monthlyQuotaBytes = resolveNodeQuotaBytes(n.monthly_quota_bytes);
   const traffic =
     monthlyTraffic ??
@@ -1099,6 +1126,41 @@ export async function verifyNodesExist(
   return null;
 }
 
+export async function insertUserNodes(
+  q: DbQueryable,
+  userId: string,
+  nodeIds: readonly string[],
+  defaultNodeId: string | null,
+  grantedBy: string | null
+): Promise<void> {
+  if (nodeIds.length === 0) {
+    return;
+  }
+  await q.query(
+    `INSERT INTO user_nodes (user_id, node_id, is_default, granted_by)
+     SELECT $1::uuid, n, n = $3::text, $4::uuid FROM unnest($2::text[]) AS n
+     ON CONFLICT (user_id, node_id) DO NOTHING`,
+    [userId, [...nodeIds], defaultNodeId ?? "", grantedBy]
+  );
+}
+
+/** Inserts (userIds[i], subscriptionIds[i]) pairs in one statement. */
+export async function insertUserSubscriptions(
+  q: DbQueryable,
+  userIds: readonly string[],
+  subscriptionIds: readonly string[]
+): Promise<void> {
+  if (userIds.length === 0) {
+    return;
+  }
+  await q.query(
+    `INSERT INTO user_subscriptions (user_id, subscription_id)
+     SELECT u, s FROM unnest($1::uuid[], $2::text[]) AS t(u, s)
+     ON CONFLICT (user_id, subscription_id) DO NOTHING`,
+    [[...userIds], [...subscriptionIds]]
+  );
+}
+
 export async function allocateTunnelIP(
   q: DbQueryable,
   userId: string
@@ -1124,6 +1186,9 @@ export async function allocateTunnelIP(
     }
   }
 
+  // Serialize tunnel IP allocation within the /16 pool across concurrent logins.
+  await q.query(`SELECT pg_advisory_xact_lock($1, $2)`, [0x59475449, (o1 << 8) | o2]);
+
   const usedRes = await q.query<{ tunnel_ip: string }>(
     `SELECT tunnel_ip FROM devices WHERE revoked_at IS NULL AND tunnel_ip <> ''`
   );
@@ -1143,7 +1208,7 @@ export async function allocateTunnelIP(
       }
     }
   }
-  return `${o1}.${o2}.${o3}.254`;
+  throw new Error(`隧道 IP 地址池已耗尽（${o1}.${o2}.${o3}.2–${o1}.${o2}.254.254）`);
 }
 
 export async function writeAuditLog(
@@ -1320,7 +1385,8 @@ export async function readActiveAppRelease(q: DbQueryable, platform: AppReleaseP
 
 export async function getActiveAppRelease(
   q: DbQueryable,
-  platform: AppReleasePlatform = "macos"
+  platform: AppReleasePlatform = "macos",
+  defer: (task: Promise<void>) => Promise<void> = (task) => task
 ): Promise<{ release: AppReleaseView | null; cacheHit: boolean }> {
   const key = appReleaseCacheKey(platform);
   const cached = await pgCacheGet<{ release: AppReleaseView | null }>(q, key);
@@ -1329,12 +1395,8 @@ export async function getActiveAppRelease(
   }
 
   const release = await readActiveAppRelease(q, platform);
-  await pgCacheSet(
-    q,
-    key,
-    CACHE_NS_APP_RELEASE,
-    { release },
-    CACHE_TTL_APP_RELEASE_SEC
+  await defer(
+    pgCacheSet(q, key, CACHE_NS_APP_RELEASE, { release }, CACHE_TTL_APP_RELEASE_SEC)
   );
   return { release, cacheHit: false };
 }
@@ -1389,7 +1451,8 @@ function toClientAppReleaseLogItem(view: AppReleaseView): ClientAppReleaseLogIte
 export async function getCachedClientAppReleases(
   q: DbQueryable,
   platform: AppReleasePlatform = "macos",
-  limit = 30
+  limit = 30,
+  defer: (task: Promise<void>) => Promise<void> = (task) => task
 ): Promise<{
   latestRelease: ClientAppReleaseLogItem | null;
   releases: ClientAppReleaseLogItem[];
@@ -1412,12 +1475,90 @@ export async function getCachedClientAppReleases(
   const allViews = await listAppReleases(q, platform, safeLimit);
   const releases = allViews.map(toClientAppReleaseLogItem);
   const latestRelease = releases.find((item) => item.isActive) ?? null;
-  await pgCacheSet(
-    q,
-    key,
-    CACHE_NS_APP_RELEASE,
-    { latestRelease, releases },
-    CACHE_TTL_APP_RELEASE_SEC
+  await defer(
+    pgCacheSet(
+      q,
+      key,
+      CACHE_NS_APP_RELEASE,
+      { latestRelease, releases },
+      CACHE_TTL_APP_RELEASE_SEC
+    )
   );
   return { latestRelease, releases, cacheHit: false };
+}
+
+interface AppSettingRow {
+  key: string;
+  value_json: string;
+  updated_by: string;
+  updated_at: Date | string;
+}
+
+export async function getSystemSettings(
+  q: DbQueryable
+): Promise<AdminSystemSettingsView> {
+  const res = await q.query<AppSettingRow>(
+    `SELECT key, value_json, updated_by, updated_at
+     FROM app_settings
+     WHERE key = $1`,
+    [APP_SETTING_KEY_DEFAULT_MAX_DEVICES]
+  );
+  const row = res.rows[0];
+  let defaultMaxDevices = DEFAULT_MAX_DEVICES;
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value_json);
+      const num =
+        typeof parsed === "number"
+          ? parsed
+          : typeof parsed === "object" && parsed !== null
+            ? Number((parsed as { value?: unknown }).value)
+            : Number.NaN;
+      if (
+        Number.isSafeInteger(num) &&
+        num >= MIN_MAX_DEVICES &&
+        num <= MAX_MAX_DEVICES
+      ) {
+        defaultMaxDevices = num;
+      }
+    } catch {
+      // Fall back to DEFAULT_MAX_DEVICES if stored JSON is malformed.
+    }
+  }
+  return {
+    defaultMaxDevices,
+    minMaxDevices: MIN_MAX_DEVICES,
+    maxMaxDevices: MAX_MAX_DEVICES,
+    updatedBy: row?.updated_by ?? "",
+    updatedAt: row ? formatRFC3339Nullable(row.updated_at) : null,
+  };
+}
+
+export async function saveDefaultMaxDevices(
+  q: DbQueryable,
+  defaultMaxDevices: number,
+  updatedBy: string
+): Promise<AdminSystemSettingsView> {
+  const res = await q.query<AppSettingRow>(
+    `INSERT INTO app_settings (key, value_json, updated_by, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (key) DO UPDATE
+       SET value_json = EXCLUDED.value_json,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()
+     RETURNING key, value_json, updated_by, updated_at`,
+    [
+      APP_SETTING_KEY_DEFAULT_MAX_DEVICES,
+      JSON.stringify(defaultMaxDevices),
+      updatedBy,
+    ]
+  );
+  const row = res.rows[0];
+  return {
+    defaultMaxDevices,
+    minMaxDevices: MIN_MAX_DEVICES,
+    maxMaxDevices: MAX_MAX_DEVICES,
+    updatedBy: row?.updated_by ?? updatedBy,
+    updatedAt: row ? formatRFC3339Nullable(row.updated_at) : null,
+  };
 }

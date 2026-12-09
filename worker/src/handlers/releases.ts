@@ -6,6 +6,7 @@ import { randomHex } from "../crypto.js";
 import {
   APP_RELEASE_SELECT_COLS,
   CACHE_NS_APP_RELEASE,
+  CACHE_TTL_APP_RELEASE_SEC,
   appReleaseToView,
   getActiveAppRelease,
   readActiveAppRelease,
@@ -15,13 +16,19 @@ import {
   writeAuditLog,
 } from "../db.js";
 import {
+  TxAbortError,
+  etagMatches,
   getBooleanField,
   getIntField,
   getStringField,
   jsonError,
   jsonOk,
+  jsonOkWithEtag,
   readJsonObject,
   readResponseTextLimited,
+  runDeferred,
+  runTx,
+  scheduleBackground,
 } from "../http.js";
 import {
   getWindowsAssets,
@@ -39,6 +46,7 @@ import type {
   AppReleasePlatform,
   AppReleaseRow,
   R2ReleaseBucket,
+  R2ReleaseObject,
   WorkerEnv,
 } from "../types.js";
 import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
@@ -130,11 +138,15 @@ export function validateReleaseDownloadUrl(raw: string, platform: AppReleasePlat
   if (!trimmed || trimmed.length > 1024) {
     return null;
   }
+  const publicCheck = validatePublicHttpUrl(trimmed);
+  if (!publicCheck.ok) {
+    return null;
+  }
+  const parsed = publicCheck.url;
+  if (parsed.protocol !== "https:") {
+    return null;
+  }
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:") {
-      return null;
-    }
     const filename = decodeURIComponent(parsed.pathname.split("/").pop() ?? "");
     const wrongPlatform = platform === "windows"
       ? /\.(?:dmg|pkg)$/i.test(filename) || MACOS_FILENAME.test(filename)
@@ -345,17 +357,72 @@ async function fetchWithTimeout(
 
 function getRequestOrigin(c: Context<{ Bindings: WorkerEnv }>): string {
   try {
-    const url = new URL(c.req.url);
-    const proto =
-      (c.req.header("X-Forwarded-Proto") ?? "").trim().toLowerCase() === "https"
-        ? "https:"
-        : url.protocol === "https:"
-          ? "https:"
-          : "https:";
-    return `${proto}//${url.host}`;
+    return `https://${new URL(c.req.url).host}`;
   } catch {
     return "https://vpn.zelya.ai";
   }
+}
+
+interface ParsedReleaseOverrides {
+  version?: string;
+  build?: number;
+  downloadUrl?: string;
+  sha256?: string;
+  releaseNotes?: string;
+  forceUpdate?: boolean;
+  isActive?: boolean;
+}
+
+function parseReleaseOverrides(
+  req: Record<string, unknown>,
+  platform: AppReleasePlatform,
+  opts: { strictBooleans?: boolean; validateDownloadUrl?: boolean } = {}
+): { ok: true; value: ParsedReleaseOverrides } | { ok: false; error: string } {
+  const out: ParsedReleaseOverrides = {};
+  if (req["version"] !== undefined) {
+    const v = normalizeReleaseVersion(getStringField(req, "version") ?? "");
+    if (!v) return { ok: false, error: "版本号格式无效，请使用三段语义化版本（例如 1.0.3）" };
+    out.version = v;
+  }
+  if (req["build"] !== undefined) {
+    const b = getIntField(req, "build");
+    if (b === undefined || b < 1 || b > 999_999) {
+      return { ok: false, error: "Build 号须为 1 ~ 999999 的整数" };
+    }
+    out.build = b;
+  }
+  if (opts.validateDownloadUrl && req["downloadUrl"] !== undefined) {
+    const u = validateReleaseDownloadUrl(getStringField(req, "downloadUrl") ?? "", platform);
+    if (!u) return { ok: false, error: "请填写所选平台安装包的 HTTPS 下载地址" };
+    out.downloadUrl = u;
+  }
+  if (req["sha256"] !== undefined) {
+    const s = normalizeReleaseSha256(getStringField(req, "sha256") ?? "");
+    if (s === null) {
+      return { ok: false, error: "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空" };
+    }
+    out.sha256 = s;
+  }
+  if (req["releaseNotes"] !== undefined) {
+    const notes = (getStringField(req, "releaseNotes") ?? "").trim();
+    if (notes.length > MAX_RELEASE_NOTES_LEN) {
+      return { ok: false, error: `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符` };
+    }
+    out.releaseNotes = notes;
+  }
+  if (opts.strictBooleans) {
+    if (req["forceUpdate"] !== undefined) {
+      const f = getBooleanField(req, "forceUpdate");
+      if (f === undefined) return { ok: false, error: "forceUpdate 必须为布尔值" };
+      out.forceUpdate = f;
+    }
+    if (req["isActive"] !== undefined) {
+      const a = getBooleanField(req, "isActive");
+      if (a === undefined) return { ok: false, error: "isActive 必须为布尔值" };
+      out.isActive = a;
+    }
+  }
+  return { ok: true, value: out };
 }
 
 async function fetchGithubAssetFollowingRedirects(
@@ -931,25 +998,25 @@ async function insertAppReleaseRecord(
       throw new Error("insert app_release failed");
     }
 
-    await writeAuditLog(tx, {
-      actorUserId: admin.id,
-      actorType: "admin",
-      actorName: admin.username,
-      action: "admin.release_published",
-      targetType: "release",
-      targetId: row.id,
-      detail: {
-        platform: params.platform,
-        version: params.version,
-        build: params.build,
-        forceUpdate: params.forceUpdate,
-        isActive: params.isActive,
-        hasSha256: params.sha256.length === 64,
-        ...(params.auditExtra ?? {}),
-      },
-    });
-
     return row;
+  });
+
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.release_published",
+    targetType: "release",
+    targetId: inserted.id,
+    detail: {
+      platform: params.platform,
+      version: params.version,
+      build: params.build,
+      forceUpdate: params.forceUpdate,
+      isActive: params.isActive,
+      hasSha256: params.sha256.length === 64,
+      ...(params.auditExtra ?? {}),
+    },
   });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
@@ -965,14 +1032,18 @@ export async function handleClientGetRelease(
     return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
-  const db = services.getDb();
-  try {
-    const { release, cacheHit } = await getActiveAppRelease(db, platform);
-    c.header("X-YG-Cache", cacheHit ? "HIT" : "MISS");
-    return jsonOk(c, { platform, latestRelease: release }, 200);
-  } catch {
-    return jsonError(c, 500, "internal_error", "查询客户端最新版本失败");
-  }
+  return serveWithEdgeCache(c, releaseEdgeKeys(c, platform)[0], async () => {
+    const db = services.getDb();
+    try {
+      const { release, cacheHit } = await getActiveAppRelease(db, platform, (t) =>
+        runDeferred(c, t)
+      );
+      c.header("X-YG-Cache", cacheHit ? "HIT" : "MISS");
+      return jsonOkWithEtag(c, { platform, latestRelease: release });
+    } catch {
+      return jsonError(c, 500, "internal_error", "查询客户端最新版本失败");
+    }
+  });
 }
 
 export async function handleClientListReleases(
@@ -994,14 +1065,77 @@ export async function handleClientListReleases(
     limit = Math.min(50, parsed);
   }
 
-  const db = services.getDb();
-  try {
-    const { latestRelease, releases, cacheHit } =
-      await getCachedClientAppReleases(db, platform, limit);
-    c.header("X-YG-Cache", cacheHit ? "HIT" : "MISS");
-    return jsonOk(c, { platform, latestRelease, releases }, 200);
-  } catch {
-    return jsonError(c, 500, "internal_error", "查询客户端版本日志失败");
+  const build = async (): Promise<Response> => {
+    const db = services.getDb();
+    try {
+      const { latestRelease, releases, cacheHit } =
+        await getCachedClientAppReleases(db, platform, limit, (t) => runDeferred(c, t));
+      c.header("X-YG-Cache", cacheHit ? "HIT" : "MISS");
+      return jsonOkWithEtag(c, { platform, latestRelease, releases });
+    } catch {
+      return jsonError(c, 500, "internal_error", "查询客户端版本日志失败");
+    }
+  };
+  // Only the default page is edge-cached so publish-time purge covers every cached key.
+  return limit === 30 ? serveWithEdgeCache(c, releaseEdgeKeys(c, platform)[1], build) : build();
+}
+
+// shortcut: Cache API is per-colo and a no-op on *.workers.dev; purge only hits the admin's colo,
+// other colos converge within CACHE_TTL_APP_RELEASE_SEC. Bind a custom domain to activate.
+function edgeCache(): Cache | undefined {
+  return typeof caches !== "undefined" ? caches.default : undefined;
+}
+
+function releaseEdgeKeys(
+  c: Context<{ Bindings: WorkerEnv }>,
+  platform: AppReleasePlatform
+): [string, string] {
+  const origin = getRequestOrigin(c);
+  return [
+    `${origin}/api/v1/client/release?platform=${platform}`,
+    `${origin}/api/v1/client/releases?platform=${platform}&limit=30`,
+  ];
+}
+
+async function serveWithEdgeCache(
+  c: Context<{ Bindings: WorkerEnv }>,
+  key: string,
+  build: () => Promise<Response>
+): Promise<Response> {
+  const edge = edgeCache();
+  const hit = edge ? await edge.match(key).catch(() => undefined) : undefined;
+  if (hit) {
+    const etag = hit.headers.get("ETag") ?? "";
+    if (etagMatches(c.req.header("If-None-Match"), etag)) {
+      await hit.body?.cancel().catch(() => {});
+      return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-store" } });
+    }
+    const out = new Response(hit.body, hit);
+    out.headers.set("Cache-Control", "no-store");
+    out.headers.set("X-YG-Cache", "EDGE");
+    return out;
+  }
+  const res = await build();
+  if (edge && res.status === 200) {
+    // Strip Vary/Set-Cookie/CORS headers because Cloudflare Cache API skips responses with Vary: Origin.
+    const cacheHeaders = new Headers();
+    cacheHeaders.set("Content-Type", res.headers.get("Content-Type") || "application/json; charset=utf-8");
+    const etag = res.headers.get("ETag");
+    if (etag) cacheHeaders.set("ETag", etag);
+    cacheHeaders.set("Cache-Control", `public, max-age=${CACHE_TTL_APP_RELEASE_SEC}`);
+    const copy = new Response(res.clone().body, { status: 200, headers: cacheHeaders });
+    scheduleBackground(c, edge.put(key, copy));
+  }
+  return res;
+}
+
+async function purgeReleaseEdgeCache(
+  c: Context<{ Bindings: WorkerEnv }>,
+  platform: AppReleasePlatform
+): Promise<void> {
+  const edge = edgeCache();
+  if (edge) {
+    await Promise.all(releaseEdgeKeys(c, platform).map((k) => edge.delete(k).catch(() => false)));
   }
 }
 
@@ -1042,29 +1176,74 @@ export async function handleClientDownloadReleaseAsset(
         return jsonError(c, 503, "release_unavailable", "当前 Windows 版本尚无有效的双架构安装清单");
       }
     }
-    const obj = isHead ? await bucket.head(filename) : await bucket.get(filename);
-    if (!obj || (!isHead && !obj.body)) {
+    const rangeHeader = isHead ? undefined : c.req.header("Range");
+    let obj: R2ReleaseObject | null;
+    try {
+      obj = isHead
+        ? await bucket.head(filename)
+        : await bucket.get(filename, rangeHeader ? { range: c.req.raw.headers } : undefined);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (rangeHeader && /range|416|unsatisfiable|invalid/i.test(msg)) {
+        return jsonError(c, 416, "range_not_satisfiable", "请求的字节范围无效");
+      }
+      throw err;
+    }
+    if (!obj) {
+      return jsonError(c, 404, "not_found", "安装包文件不存在");
+    }
+
+    const etag = obj.httpEtag || obj.etag || "";
+    const isMutableChannel = /-Channel\.zip$/i.test(filename);
+    const cacheControl = isMutableChannel ? "no-store" : "public, max-age=31536000, immutable";
+    if (etagMatches(c.req.header("If-None-Match"), etag)) {
+      await obj.body?.cancel().catch(() => {});
+      return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": cacheControl } });
+    }
+    if (!isHead && !obj.body) {
       return jsonError(c, 404, "not_found", "安装包文件不存在");
     }
 
     const headers = new Headers();
     headers.set("Content-Type", obj.httpMetadata?.contentType || releaseContentType(filename));
     headers.set("Content-Length", String(obj.size));
-    if (obj.httpEtag || obj.etag) {
-      headers.set("ETag", obj.httpEtag || obj.etag || "");
+    headers.set("Accept-Ranges", "bytes");
+    if (etag) {
+      headers.set("ETag", etag);
     }
     headers.set("Content-Disposition", `attachment; filename="${filename}"`);
-    const isMutableChannel = /-Channel\.zip$/i.test(filename);
+    headers.set("Cache-Control", cacheControl);
     if (isMutableChannel) {
-      headers.set("Cache-Control", "no-store");
       headers.set("CDN-Cache-Control", "no-store");
-    } else {
-      headers.set("Cache-Control", "public, max-age=31536000, immutable");
     }
     headers.set("X-Content-Type-Options", "nosniff");
 
+    let status = 200;
+    const r = obj.range;
+    if (rangeHeader && r) {
+      const offset = r.suffix !== undefined ? Math.max(0, obj.size - r.suffix) : (r.offset ?? 0);
+      const length = r.suffix !== undefined ? obj.size - offset : (r.length ?? obj.size - offset);
+      if (obj.size <= 0 || offset < 0 || offset >= obj.size || length <= 0) {
+        await obj.body?.cancel().catch(() => {});
+        return new Response(
+          JSON.stringify({ error: { code: "range_not_satisfiable", message: "请求的字节范围无效" } }),
+          {
+            status: 416,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Range": `bytes */${obj.size}`,
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
+      status = 206;
+      headers.set("Content-Range", `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+      headers.set("Content-Length", String(length));
+    }
+
     return new Response(isHead ? null : obj.body, {
-      status: 200,
+      status,
       headers,
     });
   } catch {
@@ -1096,7 +1275,7 @@ export async function handleAdminListReleases(
   }
 }
 
-async function windowsReleaseReady(c: Context<{ Bindings: WorkerEnv }>, version: string): Promise<Response | null> {
+async function windowsReleaseReadyError(c: Context<{ Bindings: WorkerEnv }>, version: string): Promise<string | null> {
   const bucket = c.env.RELEASES_BUCKET;
   try {
     if (!bucket) throw new Error("请先配置 Windows 安装包分发存储");
@@ -1105,7 +1284,7 @@ async function windowsReleaseReady(c: Context<{ Bindings: WorkerEnv }>, version:
     if (packages.some(pkg => !pkg || pkg.size < 1)) throw new Error("请先上传该 Windows 版本的 x64 和 ARM64 更新包");
     return null;
   } catch (err) {
-    return jsonError(c, 409, "release_unavailable", err instanceof Error ? err.message : "检查 Windows 分发文件失败");
+    return err instanceof Error ? err.message : "检查 Windows 分发文件失败";
   }
 }
 
@@ -1129,7 +1308,11 @@ export async function handleAdminPublishRelease(
     return jsonError(c, 400, "bad_request", "平台须为 macos 或 windows");
   }
 
-  const version = normalizeReleaseVersion(getStringField(req, "version") ?? "");
+  const fields = parseReleaseOverrides(req, platform, { validateDownloadUrl: true });
+  if (!fields.ok) {
+    return jsonError(c, 400, "bad_request", fields.error);
+  }
+  const version = fields.value.version;
   if (!version) {
     return jsonError(
       c,
@@ -1138,10 +1321,7 @@ export async function handleAdminPublishRelease(
       "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
     );
   }
-
-  const downloadUrl = validateReleaseDownloadUrl(
-    getStringField(req, "downloadUrl") ?? "", platform
-  );
+  const downloadUrl = fields.value.downloadUrl;
   if (!downloadUrl) {
     return jsonError(
       c,
@@ -1150,39 +1330,15 @@ export async function handleAdminPublishRelease(
       "请填写所选平台安装包的 HTTPS 下载地址"
     );
   }
-
-  const sha256 = normalizeReleaseSha256(getStringField(req, "sha256") ?? "");
-  if (sha256 === null) {
-    return jsonError(
-      c,
-      400,
-      "bad_request",
-      "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
-    );
-  }
-
-  const buildRaw = getIntField(req, "build");
-  const build = buildRaw === undefined ? 1 : buildRaw;
-  if (build < 1 || build > 999_999) {
-    return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
-  }
-
-  const releaseNotes = (getStringField(req, "releaseNotes") ?? "").trim();
-  if (releaseNotes.length > MAX_RELEASE_NOTES_LEN) {
-    return jsonError(
-      c,
-      400,
-      "bad_request",
-      `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
-    );
-  }
-
+  const sha256 = fields.value.sha256 ?? "";
+  const build = fields.value.build ?? 1;
+  const releaseNotes = fields.value.releaseNotes ?? "";
   const forceUpdate = getBooleanField(req, "forceUpdate") ?? false;
   const isActive = getBooleanField(req, "isActive") ?? true;
 
   if (platform === "windows" && isActive) {
-    const unavailable = await windowsReleaseReady(c, version);
-    if (unavailable) return unavailable;
+    const unavailableErr = await windowsReleaseReadyError(c, version);
+    if (unavailableErr) return jsonError(c, 409, "release_unavailable", unavailableErr);
   }
 
   try {
@@ -1196,6 +1352,7 @@ export async function handleAdminPublishRelease(
       forceUpdate,
       isActive,
     });
+    await purgeReleaseEdgeCache(c, platform);
     return jsonOk(c, { release: appReleaseToView(inserted) }, 201);
   } catch {
     return jsonError(c, 500, "internal_error", "发布客户端更新失败");
@@ -1275,64 +1432,14 @@ export async function handleAdminPublishGithubRelease(
     );
   }
   const candidate = candidateRes.candidate;
-
-  let version = candidate.version;
-  if (req["version"] !== undefined) {
-    const normalized = normalizeReleaseVersion(
-      getStringField(req, "version") ?? ""
-    );
-    if (!normalized) {
-      return jsonError(
-        c,
-        400,
-        "bad_request",
-        "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
-      );
-    }
-    version = normalized;
+  const overrides = parseReleaseOverrides(req, platform);
+  if (!overrides.ok) {
+    return jsonError(c, 400, "bad_request", overrides.error);
   }
-
-  let build = candidate.build;
-  if (req["build"] !== undefined) {
-    const b = getIntField(req, "build");
-    if (b === undefined || b < 1 || b > 999_999) {
-      return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
-    }
-    build = b;
-  }
-
-  let sha256 = candidate.sha256;
-  if (req["sha256"] !== undefined) {
-    const normalized = normalizeReleaseSha256(
-      getStringField(req, "sha256") ?? ""
-    );
-    if (normalized === null) {
-      return jsonError(
-        c,
-        400,
-        "bad_request",
-        "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
-      );
-    }
-    if (normalized) {
-      sha256 = normalized;
-    }
-  }
-
-  let releaseNotes = candidate.releaseNotes;
-  if (req["releaseNotes"] !== undefined) {
-    const notes = (getStringField(req, "releaseNotes") ?? "").trim();
-    if (notes.length > MAX_RELEASE_NOTES_LEN) {
-      return jsonError(
-        c,
-        400,
-        "bad_request",
-        `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
-      );
-    }
-    releaseNotes = notes;
-  }
-
+  const version = overrides.value.version ?? candidate.version;
+  const build = overrides.value.build ?? candidate.build;
+  const sha256 = overrides.value.sha256 || candidate.sha256;
+  const releaseNotes = overrides.value.releaseNotes ?? candidate.releaseNotes;
   const forceUpdate = getBooleanField(req, "forceUpdate") ?? false;
   const isActive = getBooleanField(req, "isActive") ?? true;
   const forceMirror = getBooleanField(req, "forceMirror") ?? false;
@@ -1355,10 +1462,44 @@ export async function handleAdminPublishGithubRelease(
   }
 
   if (bucket) {
+    let mirrorCandidate = candidate;
+    if (version !== candidate.version || sha256 !== candidate.sha256) {
+      const nextR2Filename = buildMirroredAssetFilename(
+        candidate.asset.name,
+        version,
+        platform
+      );
+      let nextR2Mirrored = false;
+      if (!forceMirror) {
+        try {
+          const headObj = await bucket.head(nextR2Filename);
+          if (headObj && headObj.size > 0) {
+            const metaSha = (headObj.customMetadata?.sha256 ?? "").toLowerCase();
+            const sizeMatches =
+              !candidate.asset.size || headObj.size === Number(candidate.asset.size);
+            const shaMatches = !sha256 || !metaSha || metaSha === sha256;
+            nextR2Mirrored = sizeMatches && shaMatches;
+          }
+        } catch {
+          nextR2Mirrored = false;
+        }
+      }
+      mirrorCandidate = {
+        ...candidate,
+        version,
+        sha256,
+        asset: {
+          ...candidate.asset,
+          r2Filename: nextR2Filename,
+          r2Mirrored: nextR2Mirrored,
+        },
+      };
+    }
+
     const mirrorRes = await mirrorGithubAssetToR2(
       bucket,
       services.fetchGithub,
-      candidate,
+      mirrorCandidate,
       c.env.GITHUB_TOKEN,
       forceMirror
     );
@@ -1396,6 +1537,7 @@ export async function handleAdminPublishGithubRelease(
         r2Key,
       },
     });
+    await purgeReleaseEdgeCache(c, platform);
     return jsonOk(
       c,
       {
@@ -1437,8 +1579,10 @@ export async function handleAdminUpdateRelease(
   const req = parsed.data;
   const db = services.getDb();
 
-  try {
-    const response = await db.withTransaction(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       await tx.query("LOCK TABLE app_releases IN SHARE ROW EXCLUSIVE MODE");
       const existingRes = await tx.query<AppReleaseRow>(
         `SELECT ${APP_RELEASE_SELECT_COLS} FROM app_releases WHERE id = $1`,
@@ -1446,105 +1590,35 @@ export async function handleAdminUpdateRelease(
       );
       const existing = existingRes.rows[0];
       if (!existing) {
-        return jsonError(c, 404, "not_found", "发布记录不存在");
+        throw new TxAbortError(404, "not_found", "发布记录不存在");
+      }
+      if (
+        req["platform"] !== undefined &&
+        parseReleasePlatform(req["platform"]) !== existing.platform
+      ) {
+        throw new TxAbortError(400, "bad_request", "不能更改发布记录所属平台");
       }
 
-      if (req["platform"] !== undefined && parseReleasePlatform(req["platform"]) !== existing.platform) {
-        return jsonError(c, 400, "bad_request", "不能更改发布记录所属平台");
+      const patch = parseReleaseOverrides(req, existing.platform, {
+        strictBooleans: true,
+        validateDownloadUrl: true,
+      });
+      if (!patch.ok) {
+        throw new TxAbortError(400, "bad_request", patch.error);
       }
-
-      let nextVersion = existing.version;
-      if (req["version"] !== undefined) {
-        const normalized = normalizeReleaseVersion(
-          getStringField(req, "version") ?? ""
-        );
-        if (!normalized) {
-          return jsonError(
-            c,
-            400,
-            "bad_request",
-            "版本号格式无效，请使用三段语义化版本（例如 1.0.3）"
-          );
-        }
-        nextVersion = normalized;
-      }
-
-      let nextBuild = Math.max(1, Number(existing.build) || 1);
-      if (req["build"] !== undefined) {
-        const b = getIntField(req, "build");
-        if (b === undefined || b < 1 || b > 999_999) {
-          return jsonError(c, 400, "bad_request", "Build 号须为 1 ~ 999999 的整数");
-        }
-        nextBuild = b;
-      }
-
-      let nextUrl = existing.download_url;
-      if (req["downloadUrl"] !== undefined) {
-        const validated = validateReleaseDownloadUrl(
-          getStringField(req, "downloadUrl") ?? "", existing.platform
-        );
-        if (!validated) {
-          return jsonError(
-            c,
-            400,
-            "bad_request",
-            "请填写所选平台安装包的 HTTPS 下载地址"
-          );
-        }
-        nextUrl = validated;
-      }
-
-      let nextSha256 = existing.sha256;
-      if (req["sha256"] !== undefined) {
-        const normalized = normalizeReleaseSha256(
-          getStringField(req, "sha256") ?? ""
-        );
-        if (normalized === null) {
-          return jsonError(
-            c,
-            400,
-            "bad_request",
-            "SHA-256 校验值格式无效，应为 64 位十六进制字符串或留空"
-          );
-        }
-        nextSha256 = normalized;
-      }
-
-      let nextNotes = existing.release_notes;
-      if (req["releaseNotes"] !== undefined) {
-        const notes = (getStringField(req, "releaseNotes") ?? "").trim();
-        if (notes.length > MAX_RELEASE_NOTES_LEN) {
-          return jsonError(
-            c,
-            400,
-            "bad_request",
-            `更新说明不能超过 ${MAX_RELEASE_NOTES_LEN} 个字符`
-          );
-        }
-        nextNotes = notes;
-      }
-
-      let nextForce = Boolean(existing.force_update);
-      if (req["forceUpdate"] !== undefined) {
-        const f = getBooleanField(req, "forceUpdate");
-        if (f === undefined) {
-          return jsonError(c, 400, "bad_request", "forceUpdate 必须为布尔值");
-        }
-        nextForce = f;
-      }
-
-      let nextActive = Boolean(existing.is_active);
-      if (req["isActive"] !== undefined) {
-        const a = getBooleanField(req, "isActive");
-        if (a === undefined) {
-          return jsonError(c, 400, "bad_request", "isActive 必须为布尔值");
-        }
-        nextActive = a;
-      }
+      const nextVersion = patch.value.version ?? existing.version;
+      const nextBuild = patch.value.build ?? Math.max(1, Number(existing.build) || 1);
+      const nextUrl = patch.value.downloadUrl ?? existing.download_url;
+      const nextSha256 = patch.value.sha256 ?? existing.sha256;
+      const nextNotes = patch.value.releaseNotes ?? existing.release_notes;
+      const nextForce = patch.value.forceUpdate ?? Boolean(existing.force_update);
+      const nextActive = patch.value.isActive ?? Boolean(existing.is_active);
 
       if (existing.platform === "windows" && nextActive && (!existing.is_active || nextVersion !== existing.version)) {
-        const unavailable = await windowsReleaseReady(c, nextVersion);
-        if (unavailable) return unavailable;
+        const unavailableErr = await windowsReleaseReadyError(c, nextVersion);
+        if (unavailableErr) {
+          throw new TxAbortError(409, "release_unavailable", unavailableErr);
+        }
       }
 
       if (nextActive && !existing.is_active) {
@@ -1586,29 +1660,34 @@ export async function handleAdminUpdateRelease(
         existing.is_active && !nextActive
           ? "admin.release_recalled"
           : "admin.release_updated";
-      await writeAuditLog(tx, {
-        actorUserId: auth.admin.id,
-        actorType: "admin",
-        actorName: auth.admin.username,
-        action,
-        targetType: "release",
-        targetId: row.id,
-        detail: {
-          platform: existing.platform,
-          version: nextVersion,
-          build: nextBuild,
-          isActive: nextActive,
-          forceUpdate: nextForce,
-        },
-      });
 
-      return jsonOk(c, { release: appReleaseToView(row) }, 200);
-    });
-    if (response.ok) await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
-    return response;
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新版本推送记录失败");
+      return { row, action };
+    },
+    "更新版本推送记录失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+
+  const { row, action } = txRes.value;
+  await writeAuditLog(db, {
+    actorUserId: auth.admin.id,
+    actorType: "admin",
+    actorName: auth.admin.username,
+    action,
+    targetType: "release",
+    targetId: row.id,
+    detail: {
+      platform: row.platform,
+      version: row.version,
+      build: Math.max(1, Number(row.build) || 1),
+      isActive: Boolean(row.is_active),
+      forceUpdate: Boolean(row.force_update),
+    },
+  });
+  await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
+  await purgeReleaseEdgeCache(c, row.platform);
+  return jsonOk(c, { release: appReleaseToView(row) }, 200);
 }
 
 export async function handleAdminDeleteRelease(
@@ -1640,16 +1719,6 @@ export async function handleAdminDeleteRelease(
       if (!row) {
         return null;
       }
-
-      await writeAuditLog(tx, {
-        actorUserId: auth.admin.id,
-        actorType: "admin",
-        actorName: auth.admin.username,
-        action: "admin.release_deleted",
-        targetType: "release",
-        targetId: row.id,
-        detail: { platform: row.platform, version: row.version, build: Number(row.build) || 1 },
-      });
       return row;
     });
 
@@ -1657,7 +1726,18 @@ export async function handleAdminDeleteRelease(
       return jsonError(c, 404, "not_found", "发布记录不存在");
     }
 
+    await writeAuditLog(db, {
+      actorUserId: auth.admin.id,
+      actorType: "admin",
+      actorName: auth.admin.username,
+      action: "admin.release_deleted",
+      targetType: "release",
+      targetId: deleted.id,
+      detail: { platform: deleted.platform, version: deleted.version, build: Number(deleted.build) || 1 },
+    });
+
     await pgCacheInvalidateNamespaces(db, [CACHE_NS_APP_RELEASE]);
+    await purgeReleaseEdgeCache(c, deleted.platform);
     return jsonOk(c, { ok: true, id: deleted.id }, 200);
   } catch {
     return jsonError(c, 500, "internal_error", "删除发布记录失败");

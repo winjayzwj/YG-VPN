@@ -12,10 +12,6 @@ export interface NodeAgentClient {
   readonly enabled: boolean;
   putPeer(spec: NodeAgentPeerSpec): Promise<void>;
   deletePeer(publicKey: string): Promise<void>;
-  reconcilePeers(
-    peers: readonly { publicKey: string; allowedIPs: string }[],
-    dryRun?: boolean
-  ): Promise<void>;
 }
 
 /**
@@ -54,7 +50,6 @@ export function createNodeAgentClient(
       enabled: false,
       async putPeer() {},
       async deletePeer() {},
-      async reconcilePeers() {},
     };
   }
 
@@ -62,7 +57,7 @@ export function createNodeAgentClient(
   const nowFn = options?.nowFn ?? (() => new Date());
 
   const sendSigned = async (
-    method: "PUT" | "DELETE" | "POST",
+    method: "PUT" | "DELETE",
     path: string,
     payload?: unknown
   ): Promise<void> => {
@@ -138,12 +133,6 @@ export function createNodeAgentClient(
       }
       const path = `/agent/v1/peers/${encodeURIComponent(pub)}`;
       await sendSigned("DELETE", path);
-    },
-    async reconcilePeers(peers, dryRun = false) {
-      await sendSigned("POST", "/agent/v1/peers/reconcile", {
-        peers,
-        dryRun,
-      });
     },
   };
 }

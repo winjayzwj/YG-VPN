@@ -5,9 +5,10 @@ const NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const UUID_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const USERNAME_RE = /^[a-zA-Z0-9._@-]{2,64}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const RFC3339_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
 
 export function parseReleasePlatform(raw: unknown = "macos"): AppReleasePlatform | null {
   const platform = typeof raw === "string" ? raw.trim().toLowerCase() : null;
@@ -23,14 +24,27 @@ export function isValidUsername(s: string): boolean {
 }
 
 export function isValidEmail(s: string): boolean {
-  return s !== "" && s.includes("@") && s.length <= 254;
+  if (!s || s.length > 254) {
+    return false;
+  }
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return EMAIL_RE.test(s);
+}
+
+export function validateSlugId(id: string, label: string): string | null {
+  if (!NODE_ID_RE.test(id) || id === "." || id === ".." || id.includes("..")) {
+    return `${label}须为 1–64 位字母、数字、点、下划线或连字符，且不能包含 ..`;
+  }
+  return null;
 }
 
 export function validateNodeId(id: string): string | null {
-  if (!NODE_ID_RE.test(id) || id === "." || id === ".." || id.includes("..")) {
-    return "节点 ID 须为 1–64 位字母、数字、点、下划线或连字符，且不能包含 ..";
-  }
-  return null;
+  return validateSlugId(id, "节点 ID");
 }
 
 export function slugifyNodeId(name: string): string {
@@ -549,10 +563,31 @@ export function parseOptionalTime(
   if (s === "") {
     return { ok: true, value: null };
   }
-  if (RFC3339_RE.test(s)) {
-    const d = new Date(s);
-    if (!Number.isNaN(d.getTime())) {
-      return { ok: true, value: d };
+  const rfcMatch = RFC3339_RE.exec(s);
+  if (rfcMatch) {
+    const year = Number(rfcMatch[1]);
+    const month = Number(rfcMatch[2]);
+    const day = Number(rfcMatch[3]);
+    const hour = Number(rfcMatch[4]);
+    const minute = Number(rfcMatch[5]);
+    const second = Number(rfcMatch[6]);
+    const tzHour = rfcMatch[8] !== undefined ? Number(rfcMatch[8]) : 0;
+    const tzMin = rfcMatch[9] !== undefined ? Number(rfcMatch[9]) : 0;
+    const cal = new Date(Date.UTC(year, month - 1, day));
+    if (
+      cal.getUTCFullYear() === year &&
+      cal.getUTCMonth() === month - 1 &&
+      cal.getUTCDate() === day &&
+      hour <= 23 &&
+      minute <= 59 &&
+      second <= 59 &&
+      tzHour <= 23 &&
+      tzMin <= 59
+    ) {
+      const d = new Date(s);
+      if (!Number.isNaN(d.getTime())) {
+        return { ok: true, value: d };
+      }
     }
   }
   const m = DATE_ONLY_RE.exec(s);
@@ -611,4 +646,82 @@ export function parseRelayJson(raw: unknown): RelayConfig | null {
     result.knownHostsFile = rec["knownHostsFile"];
   }
   return result;
+}
+
+export function stripYamlInlineComment(raw: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      if (inSingle && raw[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === "#") {
+      if (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t") {
+        return raw.slice(0, i);
+      }
+    }
+  }
+  return raw;
+}
+
+export function splitTopLevelFlowItems(inner: string): string[] {
+  const items: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      if (inSingle && inner[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === "," && depth === 0) {
+      items.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(inner.slice(start));
+  return items;
 }

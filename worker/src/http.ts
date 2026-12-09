@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import type { Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import type { DbQueryable } from "./db.js";
 import type { ApiErrorEnvelope, WorkerEnv } from "./types.js";
 
 export const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
@@ -14,31 +16,81 @@ export function jsonOk(
   return c.json(payload, status);
 }
 
+export function etagMatches(ifNoneMatch: string | null | undefined, etag: string): boolean {
+  if (!ifNoneMatch || !etag) {
+    return false;
+  }
+  const bare = etag.replace(/^W\//, "");
+  return ifNoneMatch
+    .split(",")
+    .some((t) => t.trim() === "*" || t.trim().replace(/^W\//, "") === bare);
+}
+
+/**
+ * jsonOk plus a weak ETag over `etagBasis` (defaults to payload); answers 304 on If-None-Match hit.
+ */
+export function jsonOkWithEtag(
+  c: Context<{ Bindings: WorkerEnv }>,
+  payload: unknown,
+  etagBasis: unknown = payload
+): Response {
+  const etag = `W/"${createHash("sha1").update(JSON.stringify(etagBasis)).digest("base64url")}"`;
+  c.header("ETag", etag);
+  if (etagMatches(c.req.header("If-None-Match"), etag)) {
+    c.header("Cache-Control", "no-store");
+    return c.body(null, 304);
+  }
+  return jsonOk(c, payload, 200);
+}
+
 export function jsonError(
   c: Context<{ Bindings: WorkerEnv }>,
   status: ContentfulStatusCode,
   code: string,
-  message: string
+  message: string,
+  remainingAttempts?: number
 ): Response {
   const body: ApiErrorEnvelope = {
-    error: { code, message },
+    error:
+      remainingAttempts === undefined
+        ? { code, message }
+        : { code, message, remainingAttempts },
   };
   c.header("Cache-Control", "no-store");
   return c.json(body, status);
 }
 
-export function jsonErrorWithRemaining(
+export class TxAbortError extends Error {
+  constructor(
+    readonly status: ContentfulStatusCode,
+    readonly code: string,
+    readonly errorMessage: string
+  ) {
+    super(errorMessage);
+    this.name = "TxAbortError";
+  }
+}
+
+export async function runTx<T>(
   c: Context<{ Bindings: WorkerEnv }>,
-  status: ContentfulStatusCode,
-  code: string,
-  message: string,
-  remainingAttempts: number
-): Response {
-  const body: ApiErrorEnvelope = {
-    error: { code, message, remainingAttempts },
-  };
-  c.header("Cache-Control", "no-store");
-  return c.json(body, status);
+  db: { withTransaction<R>(fn: (tx: DbQueryable) => Promise<R>): Promise<R> },
+  fn: (tx: DbQueryable) => Promise<T>,
+  fallbackMessage: string
+): Promise<{ ok: true; value: T } | { ok: false; response: Response }> {
+  try {
+    return { ok: true, value: await db.withTransaction(fn) };
+  } catch (err) {
+    if (err instanceof TxAbortError) {
+      return {
+        ok: false,
+        response: jsonError(c, err.status, err.code, err.errorMessage),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonError(c, 500, "internal_error", fallbackMessage),
+    };
+  }
 }
 
 export type ReadLimitedTextResult =
@@ -199,51 +251,48 @@ export async function readJsonObject(
   return { ok: true, data: parsed as Record<string, unknown> };
 }
 
-export function scheduleBackground(
+function tryWaitUntil(
   c: Context<{ Bindings: WorkerEnv }>,
   task: Promise<unknown>
-): void {
-  const safeTask = task.catch((err: unknown) => {
-    console.error(
-      JSON.stringify({
-        message: "background_task_error",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
-  });
+): Promise<void> | null {
+  const safeTask: Promise<void> = task.then(
+    () => undefined,
+    (err: unknown) => {
+      console.error(
+        JSON.stringify({
+          message: "background_task_error",
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  );
   try {
     const execCtx = c.executionCtx;
     if (execCtx && typeof execCtx.waitUntil === "function") {
       execCtx.waitUntil(safeTask);
-      return;
+      return null;
     }
   } catch {
-    // No ExecutionContext in unit test environments; promise is already caught.
+    // No ExecutionContext in unit test environments.
   }
+  return safeTask;
+}
+
+export function scheduleBackground(
+  c: Context<{ Bindings: WorkerEnv }>,
+  task: Promise<unknown>
+): void {
+  void tryWaitUntil(c, task);
 }
 
 export async function runDeferred(
   c: Context<{ Bindings: WorkerEnv }>,
   task: Promise<unknown>
 ): Promise<void> {
-  const safeTask = task.catch((err: unknown) => {
-    console.error(
-      JSON.stringify({
-        message: "background_task_error",
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
-  });
-  try {
-    const execCtx = c.executionCtx;
-    if (execCtx && typeof execCtx.waitUntil === "function") {
-      execCtx.waitUntil(safeTask);
-      return;
-    }
-  } catch {
-    // Fall through to await in test environments without ExecutionContext.
+  const pending = tryWaitUntil(c, task);
+  if (pending) {
+    await pending;
   }
-  await safeTask;
 }
 
 export function getStringField(

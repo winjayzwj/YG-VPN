@@ -7,7 +7,30 @@
   const URL_PARAMS = new URLSearchParams(window.location.search);
   const FORCE_DEMO = URL_PARAMS.get("demo") === "1";
   const STANDALONE_DEMO_FALLBACK = Boolean(window.__YG_STANDALONE_DEMO__);
-  const API_BASE = (URL_PARAMS.get("api") || "").replace(/\/$/, "");
+  function resolveApiBase(raw) {
+    const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+    if (!trimmed) return "";
+    const isLocalDebug =
+      window.location.protocol === "file:" ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    try {
+      const base = window.location.protocol === "file:" ? undefined : window.location.origin;
+      const parsed = new URL(trimmed, base);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      if (parsed.username || parsed.password) return "";
+      if (!isLocalDebug && parsed.origin !== window.location.origin) return "";
+      const cleanPath = parsed.pathname.replace(/\/+$/, "");
+      if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/\\") && parsed.origin === window.location.origin) {
+        return cleanPath;
+      }
+      return `${parsed.origin}${cleanPath}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  const API_BASE = resolveApiBase(URL_PARAMS.get("api"));
 
   // Admin auth relies solely on the HttpOnly cookie backed by PostgreSQL `admin_sessions`.
   // Actively purge any legacy browser-stored tokens from older builds.
@@ -282,6 +305,22 @@
       .replaceAll(">", "&gt;")
       .replaceAll('"', "&quot;")
       .replaceAll("'", "&#39;");
+  }
+
+  function cssEscape(value) {
+    const str = String(value ?? "");
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(str);
+    }
+    return str.replace(/[\0-\x1f\x7f"\\]/g, (c) => `\\${c.codePointAt(0).toString(16)} `);
+  }
+
+  function sanitizeDownloadHref(raw) {
+    const url = String(raw || "").trim();
+    if (/^https?:\/\//i.test(url) || (url.startsWith("/") && !url.startsWith("//") && !url.startsWith("/\\"))) {
+      return url;
+    }
+    return "";
   }
 
   // ================================================================
@@ -626,6 +665,13 @@
           updatedAt: ago(180)
         }
       ],
+      settings: {
+        defaultMaxDevices: 3,
+        minMaxDevices: 1,
+        maxMaxDevices: 50,
+        updatedBy: "winjay",
+        updatedAt: ago(1520)
+      },
       auditLogs: [
         { id: 107, actorType: "user", actorName: "alice", action: "client.profile_updated", targetType: "user", targetId: "alice", detail: { username: "alice", avatarId: "A03", changedFields: ["avatarId"] }, createdAt: ago(6) },
         { id: 106, actorType: "user", actorName: "studio-dev", action: "client.password_changed", targetType: "user", targetId: "studio-dev", detail: { username: "studio-dev", revokedOtherDevices: 1 }, createdAt: ago(9) },
@@ -648,6 +694,14 @@
     nodes: [],
     subscriptions: [],
     accounts: [],
+    settings: {
+      defaultMaxDevices: 3,
+      minMaxDevices: 1,
+      maxMaxDevices: 50,
+      updatedBy: "",
+      updatedAt: null
+    },
+    devicePolicyDirty: false,
     stats: null,
     auditLogs: [],
     releases: [],
@@ -677,6 +731,27 @@
 
   let demoStore = createDemoState();
   let toastTimer = null;
+  let bootstrapReqSeq = 0;
+  let auditReqSeq = 0;
+  let adminOpsReqSeq = 0;
+  let releaseListRequest = 0;
+  let deployScriptReqSeq = 0;
+  let enrollIssueSeq = 0;
+  let devicePolicySaveSeq = 0;
+  let devicePolicySaving = false;
+  let intendedOpenMenuId = null;
+  let intendedOpenMenuTab = null;
+  const dirtyTabs = new Set();
+  const TAB_LOAD_TTL_MS = 15_000;
+  const tabLoadState = new Map();
+
+  function debounce(fn, ms) {
+    let timer = null;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), ms);
+    };
+  }
 
   // ================================================================
   // Toast & Screen Reader Announcements
@@ -684,17 +759,67 @@
   const toastEl = document.getElementById("lg-toast");
   const toastText = document.getElementById("lg-toast-text");
   const srLive = document.getElementById("sr-live");
+  const toastHomeParent = toastEl?.parentElement || document.body;
+  let toastActive = false;
+  let toastReparenting = false;
+  const openDialogStack = [];
+
+  function getTopOpenDialog() {
+    for (let i = openDialogStack.length - 1; i >= 0; i -= 1) {
+      const dlg = openDialogStack[i];
+      if (dlg?.open && !dlg.hasAttribute("data-closing")) return dlg;
+      openDialogStack.splice(i, 1);
+    }
+    const openDialogs = document.querySelectorAll("dialog[open]:not([data-closing])");
+    return openDialogs.length ? openDialogs[openDialogs.length - 1] : null;
+  }
+
+  function restoreToastHost(keepOpen = false, forceTopLayer = false, preferredHost = null) {
+    if (!toastEl) return;
+    const isOpen = Boolean(toastEl.matches?.(":popover-open"));
+    const shouldKeep = Boolean(keepOpen && (toastActive || isOpen));
+    const validPreferred = preferredHost?.open && !preferredHost.hasAttribute("data-closing") ? preferredHost : null;
+    const targetHost = shouldKeep ? (validPreferred || getTopOpenDialog() || toastHomeParent) : toastHomeParent;
+    const needsMove = toastEl.parentElement !== targetHost;
+    const needsPromote = Boolean(shouldKeep && (needsMove || forceTopLayer || !isOpen));
+    if (!needsMove && !needsPromote) return;
+    toastReparenting = true;
+    try {
+      if (isOpen && typeof toastEl.hidePopover === "function") {
+        try { toastEl.hidePopover(); } catch (_) {}
+      }
+      if (needsMove) {
+        targetHost.appendChild(toastEl);
+      }
+      if (shouldKeep && typeof toastEl.showPopover === "function") {
+        try { toastEl.showPopover(); } catch (_) {}
+      }
+    } finally {
+      queueMicrotask(() => { toastReparenting = false; });
+    }
+  }
+
+  toastEl?.querySelector('[popovertargetaction="hide"]')?.addEventListener("click", () => {
+    toastActive = false;
+  });
+
+  toastEl?.addEventListener("toggle", (e) => {
+    if (
+      e.newState === "closed"
+      && !toastReparenting
+      && !toastEl.matches?.(":popover-open")
+      && !toastEl.closest("dialog:not([open])")
+    ) {
+      toastActive = false;
+      restoreToastHost(false);
+    }
+  });
 
   function notify(msg) {
     if (!msg) return;
-    if (document.querySelector("dialog[open]")) {
-      srLive.textContent = msg;
-      return;
-    }
     toastText.textContent = msg;
-    if (typeof toastEl.showPopover === "function") {
-      try { toastEl.showPopover(); } catch (_) {}
-    }
+    toastActive = true;
+    restoreToastHost(true, true);
     if (typeof document.ariaNotify === "function") {
       document.ariaNotify(msg);
     } else {
@@ -704,9 +829,26 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (!toastEl.matches(":focus-within") && typeof toastEl.hidePopover === "function") {
+        toastActive = false;
         try { toastEl.hidePopover(); } catch (_) {}
+        restoreToastHost(false);
       }
     }, 3000);
+  }
+
+  const nativeDialogShowModal = typeof HTMLDialogElement !== "undefined" ? HTMLDialogElement.prototype.showModal : null;
+  if (typeof nativeDialogShowModal === "function") {
+    document.querySelectorAll("dialog").forEach((dlg) => {
+      dlg.showModal = function showModalWithToastHost() {
+        nativeDialogShowModal.call(this);
+        const idx = openDialogStack.indexOf(this);
+        if (idx >= 0) openDialogStack.splice(idx, 1);
+        openDialogStack.push(this);
+        if (toastActive) {
+          restoreToastHost(true, true, this);
+        }
+      };
+    });
   }
 
   // ================================================================
@@ -811,17 +953,72 @@
     return payload;
   }
 
-  function clearSessionAndReturnToLogin(reason) {
+  function resetSessionUI({ broadcast = false, reason = "" } = {}) {
     state.currentUser = null;
+    state.admins = [];
+    state.nodes = [];
+    state.subscriptions = [];
+    state.accounts = [];
+    state.stats = null;
+    state.auditLogs = [];
+    state.releases = [];
+    state.adminSessions = [];
+    state.cacheStats = null;
+    state.lastSyncedAt = null;
+    state.devicePolicyDirty = false;
+    state.pendingConfirm = null;
+    state.busyKeys.clear();
+    state.nodeProbeMeta.clear();
     state.nodeDetailAutoProbedIds.clear();
-    if (nodeMembersDialog.open) nodeMembersDialog.close();
-    if (nodeDetailDialog?.open) nodeDetailDialog.close();
-    purgeLegacyBrowserTokens();
-    delete document.documentElement.dataset.booting;
-    showScreen("login");
-    if (reason) {
-      document.getElementById("login-error").textContent = reason;
+    state.subNodesCache.clear();
+    state.subProbeResults.clear();
+    state.subNodesProbeRunId += 1;
+
+    bootstrapReqSeq += 1;
+    auditReqSeq += 1;
+    adminOpsReqSeq += 1;
+    releaseListRequest += 1;
+    accountDialogGuard.bump();
+    adminDialogGuard.bump();
+    nodeDialogGuard.bump();
+    deployScriptReqSeq += 1;
+    enrollIssueSeq += 1;
+    devicePolicySaveSeq += 1;
+    devicePolicySaving = false;
+    tabLoadState.clear();
+    setButtonLoading(document.getElementById("btn-save-device-policy"), false);
+
+    toastActive = false;
+    clearTimeout(toastTimer);
+    if (typeof toastEl?.hidePopover === "function") {
+      try { toastEl.hidePopover(); } catch (_) {}
     }
+    restoreToastHost(false);
+
+    document.querySelectorAll("dialog[open]").forEach((dlg) => {
+      dlg.removeAttribute("data-closing");
+      dlg.close();
+    });
+    const secretValEl = document.getElementById("secret-dialog-value");
+    if (secretValEl) secretValEl.textContent = "";
+    const deployOutEl = document.getElementById("deploy-script-output");
+    if (deployOutEl) deployOutEl.value = "";
+    if (!FORCE_DEMO && !STANDALONE_DEMO_FALLBACK) {
+      const loginPwEl = document.getElementById("login-password");
+      if (loginPwEl) loginPwEl.value = "";
+    }
+
+    purgeLegacyBrowserTokens();
+    if (broadcast) broadcastSignout();
+    delete document.documentElement.dataset.booting;
+    renderAll();
+    showScreen("login");
+    const errEl = document.getElementById("login-error");
+    if (errEl) errEl.textContent = reason || "";
+  }
+
+  function clearSessionAndReturnToLogin(reason, opts = {}) {
+    resetSessionUI({ broadcast: opts.broadcast !== false, reason });
   }
 
   function pushDemoAudit(action, targetType, targetId, detail) {
@@ -877,6 +1074,7 @@
   }
 
   async function loadBootstrap(silent = false, extraOptions = {}) {
+    const reqSeq = ++bootstrapReqSeq;
     if (state.mode === "demo") {
       syncDemoAssignedCounts();
       state.currentUser = demoStore.currentUser;
@@ -884,6 +1082,7 @@
       state.nodes = demoStore.nodes;
       state.subscriptions = demoStore.subscriptions || [];
       state.accounts = demoStore.accounts;
+      state.settings = normalizeSystemSettings(demoStore.settings);
       state.stats = computeDemoStats();
       state.auditLogs = demoStore.auditLogs;
       demoStore.releases ??= [
@@ -906,7 +1105,7 @@
       state.lastSyncedAt = new Date();
       renderAll();
       if (!silent) notify("已刷新本地演示数据");
-      return;
+      return true;
     }
 
     const bootstrapPath = extraOptions.probe
@@ -915,6 +1114,7 @@
         ? "/api/v1/admin/bootstrap?refresh=1"
         : "/api/v1/admin/bootstrap";
     const data = await apiRequest(bootstrapPath, extraOptions);
+    if (reqSeq !== bootstrapReqSeq) return null;
     if (extraOptions.probe && data.authenticated === false) {
       return false;
     }
@@ -923,6 +1123,7 @@
     state.nodes = Array.isArray(data.nodes) ? data.nodes : [];
     state.subscriptions = Array.isArray(data.subscriptions) ? data.subscriptions : [];
     state.accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    state.settings = normalizeSystemSettings(data.settings);
     state.stats = data.stats && typeof data.stats === "object" ? data.stats : null;
     state.lastSyncedAt = new Date();
     renderAll();
@@ -931,11 +1132,12 @@
   }
 
   async function loadAuditLogs(silent = true) {
+    const reqSeq = ++auditReqSeq;
     if (state.mode === "demo") {
       state.auditLogs = demoStore.auditLogs;
       renderAudit();
       if (!silent) notify("已刷新审计日志");
-      return;
+      return true;
     }
 
     const refreshBtn = document.getElementById("btn-refresh-audit");
@@ -946,15 +1148,20 @@
     if (!silent) setButtonLoading(refreshBtn, true, "刷新中…");
     try {
       const data = await apiRequest("/api/v1/admin/audit?limit=50");
+      if (reqSeq !== auditReqSeq) return;
       state.auditLogs = Array.isArray(data.logs) ? data.logs : [];
       renderAudit();
       if (!silent) notify("已刷新审计日志");
+      return true;
     } catch (err) {
+      if (reqSeq !== auditReqSeq) return;
       if (err.status !== 401) {
         notify(err.message || "加载审计日志失败");
       }
     } finally {
-      if (!silent) setButtonLoading(refreshBtn, false);
+      if (reqSeq === auditReqSeq) {
+        setButtonLoading(refreshBtn, false);
+      }
     }
   }
 
@@ -962,6 +1169,8 @@
   // Glisse Menu Manager (Smart Viewport Clamping + Light Dismiss)
   // ================================================================
   function closeAllMenus() {
+    intendedOpenMenuId = null;
+    intendedOpenMenuTab = null;
     document.querySelectorAll(".lg-menu-card.open").forEach((m) => {
       m.classList.remove("open");
       if (!m.dataset.staticDropUp) {
@@ -1005,6 +1214,9 @@
     const willOpen = !menu.classList.contains("open");
     closeAllMenus();
     if (willOpen) {
+      intendedOpenMenuId = menuId;
+      intendedOpenMenuTab = state.activeTab;
+      fillLazyMenu(menu);
       menu.style.left = "";
       menu.style.right = "";
       menu.classList.add("open");
@@ -1074,7 +1286,64 @@
   // ================================================================
   // Glisse Visual Effects, Motion Helpers & Top-Layer Dialog Exit
   // ================================================================
-  const PLUS_ICON_SVG = '<svg class="lg-btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>';
+  const PLUS_ICON_SVG = '<svg class="lg-btn-icon" aria-hidden="true"><use href="#ic-plus"/></svg>';
+  const MORE_ICON_SVG = '<svg width="15" height="15" aria-hidden="true"><use href="#ic-more"/></svg>';
+  const CHEVRON_ICON_SVG = '<svg width="10" height="10" aria-hidden="true"><use href="#ic-chevron"/></svg>';
+
+  function emptyStateCTA(text, btnId, btnLabel, extraHtml = "") {
+    const btn = `<button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="${btnId}">${PLUS_ICON_SVG}<span>${btnLabel}</span></button>`;
+    const actions = extraHtml ? `<div style="display:flex;gap:10px;flex-wrap:wrap;">${btn}${extraHtml}</div>` : btn;
+    return `<div class="empty-state empty-state-cta"><div>${text}</div>${actions}</div>`;
+  }
+
+  function createDialogSubmitGuard({ dialog, submitBtnId, errorEl, fallbackError, smoothClose = false, onClose }) {
+    let seq = 0;
+    let busySeq = -1;
+    const getBtn = () => document.getElementById(submitBtnId);
+    dialog.addEventListener("close", () => {
+      seq += 1;
+      setButtonLoading(getBtn(), false);
+      onClose?.();
+    });
+    return {
+      get seq() { return seq; },
+      beginOpen() {
+        if (dialog.hasAttribute("data-closing")) {
+          dialog.removeAttribute("data-closing");
+          if (dialog.open) dialog.close();
+        }
+        seq += 1;
+        setButtonLoading(getBtn(), false);
+        return seq;
+      },
+      bump() { seq += 1; },
+      isBusy() { return busySeq === seq; },
+      async run(loadingLabel, work) {
+        const openSeq = seq;
+        if (busySeq === openSeq) return;
+        busySeq = openSeq;
+        const btn = getBtn();
+        setButtonLoading(btn, true, loadingLabel);
+        const closeIfCurrent = () => {
+          if (openSeq !== seq || !dialog.open) return;
+          if (smoothClose) closeDialogSmooth(dialog);
+          else dialog.close();
+        };
+        try {
+          await work(closeIfCurrent);
+        } catch (err) {
+          if (openSeq === seq && dialog.open) {
+            errorEl.textContent = err.message || fallbackError;
+          } else if (err.status !== 401) {
+            notify(err.message || fallbackError);
+          }
+        } finally {
+          if (busySeq === openSeq) busySeq = 0;
+          if (openSeq === seq) setButtonLoading(btn, false);
+        }
+      }
+    };
+  }
   const SUPPORTS_SIBLING_INDEX = Boolean(window.CSS?.supports?.("animation-delay: calc(sibling-index() * 0.1s)"));
   const reducedMotionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 
@@ -1121,15 +1390,33 @@
     if (loginCard) loginCard.setAttribute("data-glint", "true");
 
     let activePressedBtn = null;
+    let glintTarget = null;
+    let glintRect = null;
+    let glintX = 0;
+    let glintY = 0;
+    let glintFrame = 0;
+    const resetGlintRect = () => { glintTarget = null; };
 
+    // Measure the hovered element once (re-measured on enter/scroll/resize) and batch writes to one per frame.
     document.addEventListener("pointermove", (e) => {
       const target = e.target.closest?.('.lg-button, .lg-glass[data-glint="true"]');
       if (!target) return;
-      const rect = target.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      target.style.setProperty("--lg-x", `${Math.round(e.clientX - rect.left)}px`);
-      target.style.setProperty("--lg-y", `${Math.round(e.clientY - rect.top)}px`);
+      if (target !== glintTarget) {
+        glintTarget = target;
+        glintRect = target.getBoundingClientRect();
+      }
+      glintX = e.clientX;
+      glintY = e.clientY;
+      if (glintFrame) return;
+      glintFrame = requestAnimationFrame(() => {
+        glintFrame = 0;
+        if (!glintTarget || !glintRect?.width || !glintRect.height) return;
+        glintTarget.style.setProperty("--lg-x", `${Math.round(glintX - glintRect.left)}px`);
+        glintTarget.style.setProperty("--lg-y", `${Math.round(glintY - glintRect.top)}px`);
+      });
     }, { passive: true });
+    document.addEventListener("pointerover", resetGlintRect, { passive: true });
+    window.addEventListener("scroll", resetGlintRect, { passive: true, capture: true });
 
     document.addEventListener("pointerdown", (e) => {
       const btn = e.target.closest?.(".lg-button");
@@ -1151,7 +1438,10 @@
     document.addEventListener("pointerup", releasePressed);
     document.addEventListener("pointercancel", releasePressed);
     window.addEventListener("blur", releasePressed);
-    window.addEventListener("resize", () => requestAnimationFrame(syncSidebarActivePill), { passive: true });
+    window.addEventListener("resize", () => {
+      resetGlintRect();
+      requestAnimationFrame(syncSidebarActivePill);
+    }, { passive: true });
   }
 
   let supportsDisplayTransition;
@@ -1202,7 +1492,6 @@
   function applyScreenState(name) {
     document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("active", s.id === `screen-${name}`));
     if (name === "console") {
-      renderAll();
       requestAnimationFrame(() => {
         syncSidebarActivePill();
         document.getElementById(`${state.activeTab}-heading`)?.focus();
@@ -1240,18 +1529,36 @@
         btn.removeAttribute("aria-current");
       }
     });
+    document.querySelectorAll("[data-no-reveal]").forEach((el) => { delete el.dataset.noReveal; });
+    if (dirtyTabs.has(tabName)) renderTab(tabName);
     document.querySelectorAll(".sub-tab").forEach((panel) => {
       panel.classList.toggle("active", panel.id === `tab-${tabName}`);
     });
     document.getElementById("mobile-page-title").textContent = TAB_TITLES[tabName];
     requestAnimationFrame(syncSidebarActivePill);
-    if (tabName === "audit") {
-      loadAuditLogs(true);
-    } else if (tabName === "admins") {
-      loadAdminOps(true);
-    } else if (tabName === "releases") {
-      loadReleases(true);
-    }
+    const loader = TAB_LOADERS[tabName];
+    if (loader) loadTabDataOnce(tabName, loader);
+  }
+
+  const TAB_LOADERS = {
+    audit: loadAuditLogs,
+    admins: loadAdminOps,
+    releases: loadReleases
+  };
+
+  // Short TTL + in-flight dedupe so rapid tab hopping never refetches the same list; failed loads retry next time.
+  function loadTabDataOnce(tabName, loader) {
+    const entry = tabLoadState.get(tabName);
+    if (entry?.promise) return entry.promise;
+    if (entry && Date.now() - entry.at < TAB_LOAD_TTL_MS) return Promise.resolve(true);
+    const promise = loader(true).catch(() => false).then((ok) => {
+      if (tabLoadState.get(tabName)?.promise === promise) {
+        tabLoadState.set(tabName, { at: ok ? Date.now() : 0, promise: null });
+      }
+      return ok;
+    });
+    tabLoadState.set(tabName, { at: 0, promise });
+    return promise;
   }
 
   document.querySelectorAll(".sidebar-item[data-tab]").forEach((btn) => {
@@ -1380,14 +1687,11 @@
     setButtonLoading(mobileBtn, true);
     setProfileLoading(true, "同步中…");
     try {
-      await loadBootstrap(false, { forceRefresh: true });
-      if (state.activeTab === "audit") {
-        await loadAuditLogs(true);
-      } else if (state.activeTab === "admins") {
-        await loadAdminOps(true);
-      } else if (state.activeTab === "releases") {
-        await loadReleases(true);
-      }
+      const tabLoader = TAB_LOADERS[state.activeTab];
+      await Promise.all([
+        loadBootstrap(false, { forceRefresh: true }),
+        tabLoader ? tabLoader(true) : null
+      ]);
     } catch (err) {
       if (err.status !== 401) notify(err.message || "同步失败");
     } finally {
@@ -1411,13 +1715,7 @@
           await apiRequest("/api/v1/auth/logout", { method: "POST", silentAuth: true });
         } catch (_) {}
       }
-      state.currentUser = null;
-      purgeLegacyBrowserTokens();
-      broadcastSignout();
-      if (!FORCE_DEMO && !STANDALONE_DEMO_FALLBACK) {
-        pwInput.value = "";
-      }
-      showScreen("login");
+      resetSessionUI({ broadcast: true });
     } finally {
       setProfileLoading(false);
     }
@@ -1503,12 +1801,7 @@
 
     if (!rows.length) {
       if (!state.accounts.length && !q && !state.filterNodeId) {
-        container.innerHTML = `
-          <div class="empty-state empty-state-cta">
-            <div>暂无用户</div>
-            <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-account">${PLUS_ICON_SVG}<span>新增用户</span></button>
-          </div>
-        `;
+        container.innerHTML = emptyStateCTA("暂无用户", "btn-empty-add-account", "新增用户");
       } else {
         container.innerHTML = `<div class="empty-state">没有匹配的用户</div>`;
       }
@@ -1568,26 +1861,9 @@
                   <div class="lg-menu-anchor">
                     <button type="button" class="assign-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
                       <span>节点</span>
-                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      ${CHEVRON_ICON_SVG}
                     </button>
-                    <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配节点">
-                      <div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用节点</div>
-                      ${state.nodes.map((n) => {
-                        const checked = nids.includes(n.id);
-                        const badge = getLatencyBadge(n);
-                        const busy = state.busyKeys.has(`toggle:${acc.id}:${n.id}`);
-                        return `
-                          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-node="${escapeHtml(acc.id)}|${escapeHtml(n.id)}" ${busy ? "disabled" : ""}>
-                            <span class="lg-menu-item-left">
-                              <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
-                              ${flagIcon(n.regionCode)}
-                              <span>${escapeHtml(n.name)}</span>
-                            </span>
-                            <span class="mono" style="font-size:var(--type-caption);color:${badge.colorVar};">${escapeHtml(badge.text)}</span>
-                          </button>
-                        `;
-                      }).join("")}
-                    </div>
+                    <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" data-menu-kind="acc-nodes" data-entity-id="${escapeHtml(acc.id)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配节点"></div>
                   </div>
                 </div>
                 ${state.subscriptions.length > 0 || assignedSubs.length > 0 ? `
@@ -1596,24 +1872,9 @@
                   <div class="lg-menu-anchor">
                     <button type="button" class="assign-trigger sub-trigger" data-menu-trigger="${escapeHtml(assignSubMenuId)}" aria-haspopup="menu" aria-expanded="false">
                       <span>订阅</span>
-                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      ${CHEVRON_ICON_SVG}
                     </button>
-                    <div class="lg-menu-card" id="${escapeHtml(assignSubMenuId)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配订阅">
-                      <div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用订阅</div>
-                      ${state.subscriptions.map((s) => {
-                        const checked = sids.includes(s.id);
-                        const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${s.id}`);
-                        return `
-                          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-sub="${escapeHtml(acc.id)}|${escapeHtml(s.id)}|${escapeHtml(assignSubMenuId)}" ${busy ? "disabled" : ""}>
-                            <span class="lg-menu-item-left">
-                              <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
-                              <span>${escapeHtml(s.name)}</span>
-                            </span>
-                            <span class="mono" style="font-size:var(--type-caption);color:${s.status === "disabled" ? "var(--lg-muted)" : "var(--lg-subtle)"};">${s.status === "disabled" ? "停用" : `${s.proxyCount} 节点`}</span>
-                          </button>
-                        `;
-                      }).join("")}
-                    </div>
+                    <div class="lg-menu-card" id="${escapeHtml(assignSubMenuId)}" data-menu-kind="acc-subs" data-entity-id="${escapeHtml(acc.id)}" data-align="start" role="menu" aria-label="为 ${escapeHtml(acc.username)} 分配订阅"></div>
                   </div>
                 </div>` : ""}
               </div>
@@ -1626,7 +1887,7 @@
             <div class="row-actions-cell">
               <div class="lg-menu-anchor">
                 <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(moreMenuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(acc.username)} 更多操作">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                  ${MORE_ICON_SVG}
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(moreMenuId)}" role="menu" aria-label="${escapeHtml(acc.username)} 操作菜单">
                   <button type="button" class="lg-menu-item" role="menuitem" data-open-detail="${escapeHtml(acc.id)}">
@@ -1661,61 +1922,45 @@
         ? `同步于 ${formatLocalDateTime(state.lastSyncedAt.toISOString()).slice(11)}`
         : "";
 
-    bindAccountRowEvents(container);
   }
 
-  function bindAccountRowEvents(container) {
-    const emptyAddBtn = container.querySelector("#btn-empty-add-account");
-    if (emptyAddBtn) {
-      emptyAddBtn.addEventListener("click", () => openAccountDialog(null));
+  // One delegated listener for the whole list instead of re-binding every row button on each render.
+  document.getElementById("accounts-list").addEventListener("click", (e) => {
+    const hit = (sel) => {
+      const el = e.target.closest(sel);
+      return el && !el.disabled ? el : null;
+    };
+    let btn;
+    if (hit("#btn-empty-add-account")) {
+      openAccountDialog(null);
+    } else if ((btn = hit("[data-toggle-node]"))) {
+      e.stopPropagation();
+      const [accId, nodeId] = btn.dataset.toggleNode.split("|");
+      handleToggleAccountNode(accId, nodeId);
+    } else if ((btn = hit("[data-toggle-sub]"))) {
+      e.stopPropagation();
+      const [accId, subId, menuId] = btn.dataset.toggleSub.split("|");
+      handleToggleAccountSubscription(accId, subId, menuId);
+    } else if ((btn = hit("[data-open-detail]"))) {
+      closeAllMenus();
+      openDetailDialog(btn.dataset.openDetail);
+    } else if ((btn = hit("[data-edit-acc]"))) {
+      closeAllMenus();
+      const acc = state.accounts.find((a) => a.id === btn.dataset.editAcc);
+      if (acc) openAccountDialog(acc);
+    } else if ((btn = hit("[data-delete-acc]"))) {
+      closeAllMenus();
+      const acc = state.accounts.find((a) => a.id === btn.dataset.deleteAcc);
+      if (!acc) return;
+      openConfirmDialog({
+        title: `删除用户「${acc.username}」`,
+        message: `确定要删除用户 ${acc.username}（${acc.email}）吗？`,
+        note: "其已绑定设备与节点权限将同步清除。",
+        confirmText: "删除",
+        onConfirm: () => deleteAccount(acc)
+      });
     }
-
-    container.querySelectorAll("[data-toggle-node]").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const [accId, nodeId] = btn.dataset.toggleNode.split("|");
-        await handleToggleAccountNode(accId, nodeId);
-      });
-    });
-
-    container.querySelectorAll("[data-toggle-sub]").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const [accId, subId, menuId] = btn.dataset.toggleSub.split("|");
-        await handleToggleAccountSubscription(accId, subId, menuId);
-      });
-    });
-
-    container.querySelectorAll("[data-open-detail]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        openDetailDialog(btn.dataset.openDetail);
-      });
-    });
-
-    container.querySelectorAll("[data-edit-acc]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        const acc = state.accounts.find((a) => a.id === btn.dataset.editAcc);
-        if (acc) openAccountDialog(acc);
-      });
-    });
-
-    container.querySelectorAll("[data-delete-acc]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        const acc = state.accounts.find((a) => a.id === btn.dataset.deleteAcc);
-        if (!acc) return;
-        openConfirmDialog({
-          title: `删除用户「${acc.username}」`,
-          message: `确定要删除用户 ${acc.username}（${acc.email}）吗？`,
-          note: "其已绑定设备与节点权限将同步清除。",
-          confirmText: "删除",
-          onConfirm: () => deleteAccount(acc)
-        });
-      });
-    });
-  }
+  });
 
   async function handleToggleAccountNode(accId, nodeId, requestedAssignment) {
     const acc = state.accounts.find((a) => a.id === accId);
@@ -1727,6 +1972,7 @@
     const currentlyAssigned = (acc.nodeIds || []).includes(nodeId);
     const fromMembersDialog = requestedAssignment !== undefined;
     if (currentlyAssigned === requestedAssignment) return;
+    const originTab = state.activeTab;
     state.busyKeys.add(key);
 
     try {
@@ -1759,13 +2005,9 @@
       state.busyKeys.delete(key);
       renderAll();
 
-      // Keep the assign menu open for smooth multi-node toggling
-      const menu = document.getElementById(`assign-menu-${acc.id}`);
-      const trig = document.querySelector(`[data-menu-trigger="assign-menu-${acc.id}"]`);
-      if (!fromMembersDialog && menu && trig) {
-        menu.classList.add("open");
-        trig.setAttribute("aria-expanded", "true");
-        positionMenuCard(menu, trig);
+      // Keep the assign menu open only when the user stayed on the same tab with open intent
+      if (!fromMembersDialog) {
+        reopenMenuCard(`assign-menu-${acc.id}`, originTab);
       }
 
       notify(
@@ -1801,15 +2043,87 @@
     }
   }
 
-  function reopenMenuCard(menuId) {
+  function reopenMenuCard(menuId, expectedTab) {
     if (!menuId) return;
+    if (expectedTab && state.activeTab !== expectedTab) return;
+    if (intendedOpenMenuId !== menuId || intendedOpenMenuTab !== state.activeTab) return;
+    if (document.querySelector("dialog[open]")) return;
     const menu = document.getElementById(menuId);
-    const trig = document.querySelector(`[data-menu-trigger="${menuId}"]`);
-    if (menu && trig) {
-      menu.classList.add("open");
-      trig.setAttribute("aria-expanded", "true");
-      positionMenuCard(menu, trig);
+    const trig = document.querySelector(`[data-menu-trigger="${cssEscape(menuId)}"]`);
+    if (!menu || !trig) return;
+    const panel = menu.closest(".sub-tab");
+    if (panel && !panel.classList.contains("active")) return;
+    fillLazyMenu(menu);
+    menu.classList.add("open");
+    trig.setAttribute("aria-expanded", "true");
+    positionMenuCard(menu, trig);
+  }
+
+  const MENU_CHECK_SPINNER = '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>';
+
+  // Assign menus are filled only when opened: rows carry an empty shell, so list DOM is O(rows) not O(rows × items).
+  function buildLazyMenuHTML(kind, entityId, menuId) {
+    if (kind === "sub-users") {
+      const sub = state.subscriptions.find((s) => s.id === entityId);
+      if (!sub) return "";
+      const assignedIds = new Set(sub.assignedUserIds || []);
+      return `<div class="lg-menu-label">分配「${escapeHtml(sub.name)}」给用户</div>` + (state.accounts.length ? state.accounts.map((acc) => {
+        const checked = assignedIds.has(acc.id);
+        const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${sub.id}`);
+        return `
+          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-sub-toggle-user="${escapeHtml(acc.id)}|${escapeHtml(sub.id)}|${escapeHtml(menuId)}" ${busy ? "disabled" : ""}>
+            <span class="lg-menu-item-left">
+              <span class="lg-menu-check">${busy ? MENU_CHECK_SPINNER : (checked ? "✓" : "")}</span>
+              <span>${escapeHtml(acc.username)}</span>
+            </span>
+            <span style="font-size:var(--type-caption);color:var(--lg-subtle);">${escapeHtml(acc.role || "成员")}</span>
+          </button>
+        `;
+      }).join("") : '<div class="lg-menu-label">暂无可分配用户</div>');
     }
+
+    const acc = state.accounts.find((a) => a.id === entityId);
+    if (!acc) return "";
+    if (kind === "acc-nodes") {
+      const nids = acc.nodeIds || [];
+      return `<div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用节点</div>` + state.nodes.map((n) => {
+        const checked = nids.includes(n.id);
+        const badge = getLatencyBadge(n);
+        const busy = state.busyKeys.has(`toggle:${acc.id}:${n.id}`);
+        return `
+          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-node="${escapeHtml(acc.id)}|${escapeHtml(n.id)}" ${busy ? "disabled" : ""}>
+            <span class="lg-menu-item-left">
+              <span class="lg-menu-check">${busy ? MENU_CHECK_SPINNER : (checked ? "✓" : "")}</span>
+              ${flagIcon(n.regionCode)}
+              <span>${escapeHtml(n.name)}</span>
+            </span>
+            <span class="mono" style="font-size:var(--type-caption);color:${badge.colorVar};">${escapeHtml(badge.text)}</span>
+          </button>
+        `;
+      }).join("");
+    }
+    if (kind === "acc-subs") {
+      const sids = acc.subscriptionIds || [];
+      return `<div class="lg-menu-label">为 ${escapeHtml(acc.username)} 指定可用订阅</div>` + state.subscriptions.map((s) => {
+        const checked = sids.includes(s.id);
+        const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${s.id}`);
+        return `
+          <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-toggle-sub="${escapeHtml(acc.id)}|${escapeHtml(s.id)}|${escapeHtml(menuId)}" ${busy ? "disabled" : ""}>
+            <span class="lg-menu-item-left">
+              <span class="lg-menu-check">${busy ? MENU_CHECK_SPINNER : (checked ? "✓" : "")}</span>
+              <span>${escapeHtml(s.name)}</span>
+            </span>
+            <span class="mono" style="font-size:var(--type-caption);color:${s.status === "disabled" ? "var(--lg-muted)" : "var(--lg-subtle)"};">${s.status === "disabled" ? "停用" : `${s.proxyCount} 节点`}</span>
+          </button>
+        `;
+      }).join("");
+    }
+    return "";
+  }
+
+  function fillLazyMenu(menu) {
+    const kind = menu?.dataset.menuKind;
+    if (kind) menu.innerHTML = buildLazyMenuHTML(kind, menu.dataset.entityId, menu.id);
   }
 
   async function handleToggleAccountSubscription(accId, subId, reopenMenuId) {
@@ -1820,11 +2134,12 @@
     if (state.busyKeys.has(key)) return;
 
     const currentlyAssigned = (acc.subscriptionIds || []).includes(subId);
+    const originTab = state.activeTab;
     state.busyKeys.add(key);
     if (state.mode !== "demo") {
       renderAccounts();
       renderSubscriptionsTable();
-      reopenMenuCard(reopenMenuId);
+      reopenMenuCard(reopenMenuId, originTab);
     }
 
     try {
@@ -1855,7 +2170,7 @@
 
       state.busyKeys.delete(key);
       renderAll();
-      reopenMenuCard(reopenMenuId);
+      reopenMenuCard(reopenMenuId, originTab);
 
       const latestAcc = state.accounts.find((a) => a.id === accId) || acc;
       notify(
@@ -1866,7 +2181,7 @@
     } catch (err) {
       state.busyKeys.delete(key);
       renderAll();
-      reopenMenuCard(reopenMenuId);
+      reopenMenuCard(reopenMenuId, originTab);
       if (err.status !== 401) notify(err.message || "更新订阅分配失败");
     }
   }
@@ -1908,12 +2223,7 @@
 
     if (!rows.length) {
       if (!state.subscriptions.length && !q) {
-        container.innerHTML = `
-          <div class="empty-state empty-state-cta">
-            <div>暂无公司导入订阅，支持上传 Clash YAML、直接粘贴或远程 URL 拉取</div>
-            <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-sub">${PLUS_ICON_SVG}<span>新增订阅</span></button>
-          </div>
-        `;
+        container.innerHTML = emptyStateCTA("暂无公司导入订阅，支持上传 Clash YAML、直接粘贴或远程 URL 拉取", "btn-empty-add-sub", "新增订阅");
       } else {
         container.innerHTML = `<div class="empty-state">没有匹配的订阅</div>`;
       }
@@ -1993,24 +2303,9 @@
                 <div class="lg-menu-anchor">
                   <button type="button" class="assign-trigger sub-trigger" data-menu-trigger="${escapeHtml(assignMenuId)}" aria-haspopup="menu" aria-expanded="false">
                     <span>分配</span>
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                    ${CHEVRON_ICON_SVG}
                   </button>
-                  <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" role="menu" aria-label="为「${escapeHtml(sub.name)}」分配用户">
-                    <div class="lg-menu-label">分配「${escapeHtml(sub.name)}」给用户</div>
-                    ${state.accounts.length ? state.accounts.map((acc) => {
-                      const checked = assignedIds.has(acc.id);
-                      const busy = state.busyKeys.has(`toggle-sub:${acc.id}:${sub.id}`);
-                      return `
-                        <button type="button" class="lg-menu-item" role="menuitemcheckbox" aria-checked="${checked}" data-sub-toggle-user="${escapeHtml(acc.id)}|${escapeHtml(sub.id)}|${escapeHtml(assignMenuId)}" ${busy ? "disabled" : ""}>
-                          <span class="lg-menu-item-left">
-                            <span class="lg-menu-check">${busy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span>' : (checked ? "✓" : "")}</span>
-                            <span>${escapeHtml(acc.username)}</span>
-                          </span>
-                          <span style="font-size:var(--type-caption);color:var(--lg-subtle);">${escapeHtml(acc.role || "成员")}</span>
-                        </button>
-                      `;
-                    }).join("") : '<div class="lg-menu-label">暂无可分配用户</div>'}
-                  </div>
+                  <div class="lg-menu-card" id="${escapeHtml(assignMenuId)}" data-menu-kind="sub-users" data-entity-id="${escapeHtml(sub.id)}" role="menu" aria-label="为「${escapeHtml(sub.name)}」分配用户"></div>
                 </div>
               </div>
               ${userNames ? `<span class="node-users-names">${escapeHtml(userNames)}</span>` : ""}
@@ -2021,7 +2316,7 @@
               ${sub.sourceType === "url" ? `<button type="button" class="lg-button" data-size="sm" data-refresh-sub="${escapeHtml(sub.id)}" ${refreshBusy ? 'data-loading="true" disabled' : ""}>${refreshBusy ? '<span class="lg-spinner lg-spinner-sm" aria-hidden="true"></span><span>拉取中…</span>' : "拉取更新"}</button>` : ""}
               <div class="lg-menu-anchor">
                 <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(moreMenuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(sub.name)} 更多操作">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                  ${MORE_ICON_SVG}
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(moreMenuId)}" role="menu" aria-label="${escapeHtml(sub.name)} 操作菜单">
                   <button type="button" class="lg-menu-item" role="menuitem" data-open-sub-nodes="${escapeHtml(sub.id)}">
@@ -2054,63 +2349,46 @@
       metaEl.textContent = `累计 ${totalProxies} 个订阅节点`;
     }
 
-    const emptyAddBtn = container.querySelector("#btn-empty-add-sub");
-    if (emptyAddBtn) {
-      emptyAddBtn.addEventListener("click", () => openSubscriptionDialog(null));
-    }
-
-    container.querySelectorAll("[data-sub-status]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        setSubscriptionStatus(btn.dataset.subId, btn.dataset.subStatus);
-      });
-    });
-
-    container.querySelectorAll("[data-sub-toggle-user]").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const [accId, subId, menuId] = btn.dataset.subToggleUser.split("|");
-        await handleToggleAccountSubscription(accId, subId, menuId);
-      });
-    });
-
-    container.querySelectorAll("[data-open-sub-nodes]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        openSubscriptionNodesDialog(btn.dataset.openSubNodes);
-      });
-    });
-
-    container.querySelectorAll("[data-edit-sub]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        const sub = state.subscriptions.find((s) => s.id === btn.dataset.editSub);
-        if (sub) openSubscriptionDialog(sub);
-      });
-    });
-
-    container.querySelectorAll("[data-refresh-sub]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        const sub = state.subscriptions.find((s) => s.id === btn.dataset.refreshSub);
-        if (sub) refreshSubscription(sub);
-      });
-    });
-
-    container.querySelectorAll("[data-delete-sub]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        closeAllMenus();
-        const sub = state.subscriptions.find((s) => s.id === btn.dataset.deleteSub);
-        if (!sub) return;
-        openConfirmDialog({
-          title: `删除订阅「${sub.name}」`,
-          message: `确定永久删除订阅 ${sub.name} 吗？`,
-          note: "已分配该订阅的客户端下次同步时将自动移除此订阅。",
-          confirmText: "删除",
-          onConfirm: () => deleteSubscription(sub)
-        });
-      });
-    });
   }
+
+  document.getElementById("subscriptions-list")?.addEventListener("click", (e) => {
+    const hit = (sel) => {
+      const el = e.target.closest(sel);
+      return el && !el.disabled ? el : null;
+    };
+    let btn;
+    if (hit("#btn-empty-add-sub")) {
+      openSubscriptionDialog(null);
+    } else if ((btn = hit("[data-sub-status]"))) {
+      setSubscriptionStatus(btn.dataset.subId, btn.dataset.subStatus);
+    } else if ((btn = hit("[data-sub-toggle-user]"))) {
+      e.stopPropagation();
+      const [accId, subId, menuId] = btn.dataset.subToggleUser.split("|");
+      handleToggleAccountSubscription(accId, subId, menuId);
+    } else if ((btn = hit("[data-open-sub-nodes]"))) {
+      closeAllMenus();
+      openSubscriptionNodesDialog(btn.dataset.openSubNodes);
+    } else if ((btn = hit("[data-edit-sub]"))) {
+      closeAllMenus();
+      const sub = state.subscriptions.find((s) => s.id === btn.dataset.editSub);
+      if (sub) openSubscriptionDialog(sub);
+    } else if ((btn = hit("[data-refresh-sub]"))) {
+      closeAllMenus();
+      const sub = state.subscriptions.find((s) => s.id === btn.dataset.refreshSub);
+      if (sub) refreshSubscription(sub);
+    } else if ((btn = hit("[data-delete-sub]"))) {
+      closeAllMenus();
+      const sub = state.subscriptions.find((s) => s.id === btn.dataset.deleteSub);
+      if (!sub) return;
+      openConfirmDialog({
+        title: `删除订阅「${sub.name}」`,
+        message: `确定永久删除订阅 ${sub.name} 吗？`,
+        note: "已分配该订阅的客户端下次同步时将自动移除此订阅。",
+        confirmText: "删除",
+        onConfirm: () => deleteSubscription(sub)
+      });
+    }
+  });
 
   async function setSubscriptionStatus(subId, nextStatus) {
     const sub = state.subscriptions.find((s) => s.id === subId);
@@ -2893,11 +3171,11 @@
     if (subId) toggleProbeAllSubNodes(subId);
   });
 
-  subNodesSearchInput?.addEventListener("input", () => {
+  subNodesSearchInput?.addEventListener("input", debounce(() => {
     state.subNodesDialogSearch = subNodesSearchInput.value || "";
     const subId = subNodesDialog?.dataset.subId;
     if (subId) renderSubNodesList(subId);
-  });
+  }, 150));
 
   subNodesFilterSeg?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-sub-node-filter]");
@@ -3115,7 +3393,7 @@
     const id = nodeMembersDialog.dataset.nodeId;
     delete nodeMembersDialog.dataset.nodeId;
     if (id && state.currentUser && state.activeTab === "nodes") {
-      document.querySelector(`[data-node-members="${CSS.escape(id)}"]`)?.focus();
+      document.querySelector(`[data-node-members="${cssEscape(id)}"]`)?.focus();
     }
   });
 
@@ -3373,7 +3651,7 @@
     const id = nodeDetailDialog.dataset.nodeId;
     delete nodeDetailDialog.dataset.nodeId;
     if (id && state.currentUser && state.activeTab === "nodes" && !document.querySelector("dialog[open]")) {
-      document.querySelector(`.node-summary[data-node-detail="${CSS.escape(id)}"]`)?.focus();
+      document.querySelector(`.node-summary[data-node-detail="${cssEscape(id)}"]`)?.focus();
     }
   });
 
@@ -3398,15 +3676,12 @@
     }
 
     if (!state.nodes.length) {
-      container.innerHTML = `
-        <div class="empty-state empty-state-cta">
-          <div>暂无节点</div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-node">${PLUS_ICON_SVG}<span>新增服务器</span></button>
-            <button type="button" class="lg-button" data-size="md" id="btn-empty-deploy-node">生成部署脚本</button>
-          </div>
-        </div>
-      `;
+      container.innerHTML = emptyStateCTA(
+        "暂无节点",
+        "btn-empty-add-node",
+        "新增服务器",
+        '<button type="button" class="lg-button" data-size="md" id="btn-empty-deploy-node">生成部署脚本</button>'
+      );
       container.querySelector("#btn-empty-add-node")?.addEventListener("click", () => openNodeDialog(null));
       container.querySelector("#btn-empty-deploy-node")?.addEventListener("click", () => openDeployDialog(null));
       summaryEl.textContent = "共 0 个节点";
@@ -3492,7 +3767,7 @@
             <div class="row-actions-cell" role="cell">
               <div class="lg-menu-anchor">
                 <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(menuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(n.name)} 更多操作">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                  ${MORE_ICON_SVG}
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(menuId)}" role="menu" aria-label="${escapeHtml(n.name)} 操作菜单">
                   <button type="button" class="lg-menu-item" role="menuitem" data-menu-probe-node="${escapeHtml(n.id)}"${probing ? " disabled" : ""}>
@@ -3856,6 +4131,7 @@
     const totalDevBytes = flattened.reduce((sum, d) => sum + normalizeTrafficTotals(d.monthlyTraffic).totalBytes, 0);
     document.getElementById("devices-summary-text").textContent =
       `共 ${flattened.length} 台设备 · ${state.accounts.filter((a) => (a.devices?.length || 0) > 0).length} 位用户 · 本月流量 ${formatBytes(totalDevBytes)}`;
+    renderDevicePolicy(false);
 
     container.querySelectorAll("[data-revoke-device]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3864,6 +4140,158 @@
       });
     });
   }
+
+  function normalizeSystemSettings(raw) {
+    const min = Number.isInteger(raw?.minMaxDevices) ? raw.minMaxDevices : 1;
+    const max = Number.isInteger(raw?.maxMaxDevices) ? raw.maxMaxDevices : 50;
+    const parsed = Number(raw?.defaultMaxDevices);
+    const defaultMaxDevices = Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : 3;
+    return {
+      defaultMaxDevices,
+      minMaxDevices: min,
+      maxMaxDevices: max,
+      updatedBy: typeof raw?.updatedBy === "string" ? raw.updatedBy : "",
+      updatedAt: typeof raw?.updatedAt === "string" && raw.updatedAt ? raw.updatedAt : null
+    };
+  }
+
+  function getDefaultMaxDevices() {
+    return normalizeSystemSettings(state.settings).defaultMaxDevices;
+  }
+
+  function renderDevicePolicy(forceSync = false) {
+    const input = document.getElementById("setting-default-max-devices");
+    const metaEl = document.getElementById("device-policy-meta");
+    if (!input) return;
+    const cfg = normalizeSystemSettings(state.settings);
+    input.min = String(cfg.minMaxDevices);
+    input.max = String(cfg.maxMaxDevices);
+    if (forceSync || !state.devicePolicyDirty) {
+      input.value = String(cfg.defaultMaxDevices);
+    }
+    if (metaEl) {
+      if (cfg.updatedAt) {
+        const who = cfg.updatedBy ? `${cfg.updatedBy} · ` : "";
+        metaEl.textContent = `当前默认 ${cfg.defaultMaxDevices} 台（${who}${formatRelativeTime(cfg.updatedAt)}修改）`;
+      } else {
+        metaEl.textContent = `当前默认 ${cfg.defaultMaxDevices} 台`;
+      }
+    }
+  }
+
+  async function saveDevicePolicy(defaultMaxDevices, applyToExistingUsers) {
+    if (devicePolicySaving) return;
+    devicePolicySaving = true;
+    const saveSeq = ++devicePolicySaveSeq;
+    const btn = document.getElementById("btn-save-device-policy");
+    const checkbox = document.getElementById("setting-apply-existing-users");
+    setButtonLoading(btn, true, "保存中…");
+    try {
+      let affectedUsers = 0;
+      if (state.mode === "demo") {
+        const prev = getDefaultMaxDevices();
+        const updated = {
+          ...normalizeSystemSettings(state.settings),
+          defaultMaxDevices,
+          updatedBy: state.currentUser?.username || "winjay",
+          updatedAt: new Date().toISOString()
+        };
+        demoStore.settings = updated;
+        state.settings = updated;
+        if (applyToExistingUsers) {
+          for (const acc of demoStore.accounts) {
+            if (Number(acc.maxDevices) !== defaultMaxDevices) {
+              acc.maxDevices = defaultMaxDevices;
+              acc.syncVersion = (acc.syncVersion || 1) + 1;
+              affectedUsers += 1;
+            }
+          }
+          state.accounts = demoStore.accounts;
+        }
+        pushDemoAudit("admin.settings_updated", "settings", "default_max_devices", {
+          previousDefaultMaxDevices: prev,
+          defaultMaxDevices,
+          applyToExistingUsers,
+          affectedUsers
+        });
+      } else {
+        const res = await apiRequest("/api/v1/admin/settings", {
+          method: "PATCH",
+          body: { defaultMaxDevices, applyToExistingUsers }
+        });
+        if (saveSeq !== devicePolicySaveSeq) return;
+        if (res?.settings) {
+          state.settings = normalizeSystemSettings(res.settings);
+        }
+        affectedUsers = Number(res?.affectedUsers || 0);
+        if (applyToExistingUsers) {
+          for (const acc of state.accounts) {
+            if (Number(acc.maxDevices) !== defaultMaxDevices) {
+              acc.maxDevices = defaultMaxDevices;
+              acc.syncVersion = (acc.syncVersion || 1) + 1;
+            }
+          }
+        }
+      }
+      state.devicePolicyDirty = false;
+      if (checkbox) checkbox.checked = false;
+      renderDevicePolicy(true);
+      renderAll();
+      if (applyToExistingUsers) {
+        notify(
+          affectedUsers > 0
+            ? `默认设备上限已设为 ${defaultMaxDevices} 台，并同步更新了 ${affectedUsers} 位现有用户`
+            : `默认设备上限已设为 ${defaultMaxDevices} 台（所有现有用户已符合该上限）`
+        );
+      } else {
+        notify(`默认设备上限已设为 ${defaultMaxDevices} 台（后续新建用户生效）`);
+      }
+    } catch (err) {
+      if (saveSeq === devicePolicySaveSeq && err.status !== 401) {
+        notify(err.message || "保存设备上限配置失败");
+      }
+    } finally {
+      if (saveSeq === devicePolicySaveSeq) {
+        devicePolicySaving = false;
+        setButtonLoading(btn, false);
+      }
+    }
+  }
+
+  document.getElementById("setting-default-max-devices")?.addEventListener("input", () => {
+    state.devicePolicyDirty = true;
+  });
+
+  document.getElementById("device-policy-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (devicePolicySaving) return;
+    const input = document.getElementById("setting-default-max-devices");
+    const checkbox = document.getElementById("setting-apply-existing-users");
+    const cfg = normalizeSystemSettings(state.settings);
+    const rawVal = Number(input?.value);
+    if (!Number.isInteger(rawVal) || rawVal < cfg.minMaxDevices || rawVal > cfg.maxMaxDevices) {
+      notify(`默认最大设备数须为 ${cfg.minMaxDevices} 至 ${cfg.maxMaxDevices} 之间的整数`);
+      input?.focus();
+      return;
+    }
+    const applyToExistingUsers = Boolean(checkbox?.checked);
+    if (applyToExistingUsers) {
+      const diffCount = state.accounts.filter((a) => Number(a.maxDevices) !== rawVal).length;
+      openConfirmDialog({
+        title: `应用设备上限（${rawVal} 台）到全部现有用户`,
+        message: diffCount > 0
+          ? `确定将默认最大设备数设为 ${rawVal} 台，并同步更新 ${diffCount} 位现有用户的设备上限吗？`
+          : `确定将默认最大设备数设为 ${rawVal} 台吗？当前所有用户已为该上限。`,
+        note: "此操作不会强制下线已登录设备；若某用户现有设备数超过新上限，仅阻止其继续新增登录设备。",
+        confirmText: "确认保存并应用",
+        onConfirm: async () => {
+          await saveDevicePolicy(rawVal, true);
+        }
+      });
+      return;
+    }
+    saveDevicePolicy(rawVal, false);
+  });
 
   function promptRevokeDevice(accId, devId, reopenDetail) {
     const acc = state.accounts.find((a) => a.id === accId);
@@ -3964,7 +4392,7 @@
             <div class="row-actions-cell">
               <div class="lg-menu-anchor">
                 <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(menuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="${escapeHtml(adm.username)} 更多操作">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                  ${MORE_ICON_SVG}
                 </button>
                 <div class="lg-menu-card" id="${escapeHtml(menuId)}" role="menu" aria-label="${escapeHtml(adm.username)} 操作菜单">
                   <button type="button" class="lg-menu-item" role="menuitem" data-edit-admin="${escapeHtml(adm.id)}">
@@ -4099,7 +4527,12 @@
     "admin.node_enroll_created": { label: "签发节点注册令牌", dot: "ok", group: "node" },
     "admin.node_enrolled": { label: "节点自动注册入库", dot: "ok", group: "node" },
     "admin.session_revoked": { label: "踢出管理员会话", dot: "warn", group: "admin" },
-    "admin.cache_cleared": { label: "清理热数据缓存", dot: "", group: "admin" }
+    "admin.cache_cleared": { label: "清理热数据缓存", dot: "", group: "admin" },
+    "admin.settings_updated": { label: "修改全局设备上限", dot: "ok", group: "admin" },
+    "admin.release_published": { label: "发布客户端版本", dot: "ok", group: "release" },
+    "admin.release_updated": { label: "更新客户端版本", dot: "", group: "release" },
+    "admin.release_recalled": { label: "撤回版本推送", dot: "warn", group: "release" },
+    "admin.release_deleted": { label: "删除客户端版本", dot: "danger", group: "release" }
   };
 
   const AUDIT_FIELD_LABELS = {
@@ -4171,7 +4604,21 @@
     if (typeof detail.monthlyQuotaBytes === "number" && detail.monthlyQuotaBytes > 0) {
       parts.push(`月上限 ${formatBytes(detail.monthlyQuotaBytes)}`);
     }
-    if (typeof detail.affectedUsers === "number" && detail.affectedUsers > 0) {
+    if (entry.action === "admin.settings_updated") {
+      if (typeof detail.previousDefaultMaxDevices === "number" && typeof detail.defaultMaxDevices === "number") {
+        parts.push(`默认上限 ${detail.previousDefaultMaxDevices} → ${detail.defaultMaxDevices} 台`);
+      } else if (typeof detail.defaultMaxDevices === "number") {
+        parts.push(`默认上限 ${detail.defaultMaxDevices} 台`);
+      }
+      if (detail.applyToExistingUsers) {
+        parts.push(
+          typeof detail.affectedUsers === "number" && detail.affectedUsers > 0
+            ? `已同步 ${detail.affectedUsers} 位现有用户`
+            : "已勾选同步全部用户（无变更）"
+        );
+      }
+    }
+    if (typeof detail.affectedUsers === "number" && detail.affectedUsers > 0 && entry.action !== "admin.settings_updated") {
       parts.push(`触发 ${detail.affectedUsers} 位用户同步`);
     }
     if (detail.deviceName) parts.push(`设备 ${detail.deviceName}`);
@@ -4182,6 +4629,11 @@
     }
     if (Array.isArray(detail.nodeIds)) {
       parts.push(`初始节点 ${detail.nodeIds.length} 个`);
+    }
+    if (detail.version) {
+      const plat = detail.platform ? `${({ macos: "macOS", windows: "Windows" }[detail.platform] || detail.platform)} ` : "";
+      const bld = detail.build ? ` (Build ${detail.build})` : "";
+      parts.push(`${plat}v${detail.version}${bld}`);
     }
     if (!parts.length && entry.targetId) {
       parts.push(`${entry.targetType || "target"} · ${entry.targetId}`);
@@ -4226,57 +4678,65 @@
     document.getElementById("audit-summary-text").textContent = `显示 ${logs.length} / ${state.auditLogs.length} 条记录`;
   }
 
+  const TAB_RENDERERS = {
+    accounts: () => { renderFilterMenu(); renderAccounts(); },
+    nodes: renderNodesTable,
+    subscriptions: renderSubscriptionsTable,
+    devices: renderDevices,
+    admins: () => { renderAdmins(); renderAdminSessions(); renderCacheStats(); },
+    releases: renderReleases,
+    audit: renderAudit
+  };
+
+  function renderTab(tabName) {
+    dirtyTabs.delete(tabName);
+    TAB_RENDERERS[tabName]?.();
+    applySiblingIndices(document.getElementById(`${tabName}-list`));
+  }
+
+  // Only the visible tab renders now; the others are marked dirty and render when switched to.
   function renderAll() {
     if (nodeMembersDialog.open) renderNodeMembers();
     if (nodeDetailDialog?.open && nodeDetailDialog.dataset.nodeId) {
       renderNodeDetailDialog(nodeDetailDialog.dataset.nodeId);
     }
     renderSidebarMeta();
-    renderFilterMenu();
-    renderAccounts();
-    renderNodesTable();
-    renderSubscriptionsTable();
-    renderDevices();
-    renderAdmins();
-    renderAdminSessions();
-    renderCacheStats();
-    renderReleases();
-    renderAudit();
-    applySiblingIndices(document.getElementById("accounts-list"));
-    applySiblingIndices(document.getElementById("nodes-list"));
-    applySiblingIndices(document.getElementById("subscriptions-list"));
-    applySiblingIndices(document.getElementById("devices-list"));
-    applySiblingIndices(document.getElementById("admins-list"));
-    applySiblingIndices(document.getElementById("releases-list"));
-    applySiblingIndices(document.getElementById("audit-list"));
+    syncReleaseNavBadge();
+    for (const tab of Object.keys(TAB_RENDERERS)) dirtyTabs.add(tab);
+    renderTab(state.activeTab);
     requestAnimationFrame(syncSidebarActivePill);
   }
 
   // ================================================================
   // Search & Audit Filter Bindings
   // ================================================================
-  document.getElementById("search-input").addEventListener("input", (e) => {
-    state.searchQuery = e.target.value;
+  function bindListSearch(inputId, listId, apply) {
+    document.getElementById(inputId)?.addEventListener("input", debounce((e) => {
+      // Filtering must not replay the staggered row entrance animation.
+      const listEl = document.getElementById(listId);
+      if (listEl) listEl.dataset.noReveal = "1";
+      apply(e.target.value);
+    }, 150));
+  }
+
+  bindListSearch("search-input", "accounts-list", (value) => {
+    state.searchQuery = value;
     renderAccounts();
   });
-
-  document.getElementById("node-search-input").addEventListener("input", (e) => {
-    state.nodeSearchQuery = e.target.value;
+  bindListSearch("node-search-input", "nodes-list", (value) => {
+    state.nodeSearchQuery = value;
     renderNodesTable();
   });
-
-  document.getElementById("subscription-search-input")?.addEventListener("input", (e) => {
-    state.subSearchQuery = e.target.value;
+  bindListSearch("subscription-search-input", "subscriptions-list", (value) => {
+    state.subSearchQuery = value;
     renderSubscriptionsTable();
   });
-
-  document.getElementById("device-search-input").addEventListener("input", (e) => {
-    state.deviceSearchQuery = e.target.value;
+  bindListSearch("device-search-input", "devices-list", (value) => {
+    state.deviceSearchQuery = value;
     renderDevices();
   });
-
-  document.getElementById("admin-search-input").addEventListener("input", (e) => {
-    state.adminSearchQuery = e.target.value;
+  bindListSearch("admin-search-input", "admins-list", (value) => {
+    state.adminSearchQuery = value;
     renderAdmins();
   });
 
@@ -4296,7 +4756,6 @@
   const releasePlatformNames = { macos: "macOS", windows: "Windows" };
   const platformTabs = [...document.querySelectorAll("#release-platform-tabs [role=tab]")];
   const releasePanel = document.getElementById("release-panel");
-  let releaseListRequest = 0;
 
   function demoReleases(platform = state.releasePlatform) {
     return (demoStore.releases || []).filter(r => r.platform === platform);
@@ -4312,7 +4771,6 @@
       }
       releasePanel.setAttribute("aria-labelledby", tab.id);
       state.releases = [];
-      renderReleases();
       loadReleases();
     });
     tab.addEventListener("keydown", event => {
@@ -4327,6 +4785,12 @@
     });
   }
 
+  function syncReleaseNavBadge() {
+    const navBadgeEl = document.getElementById("nav-release-badge");
+    const activeRelease = (Array.isArray(state.releases) ? state.releases : []).find((r) => r.isActive);
+    if (navBadgeEl) navBadgeEl.textContent = activeRelease ? `v${activeRelease.version}` : "";
+  }
+
   async function loadReleases(silent = true) {
     const request = ++releaseListRequest;
     const platform = state.releasePlatform;
@@ -4334,7 +4798,7 @@
       state.releases = demoReleases();
       renderReleases();
       if (!silent) notify("已刷新版本推送列表");
-      return;
+      return true;
     }
 
     const refreshBtn = document.getElementById("btn-refresh-releases");
@@ -4353,6 +4817,7 @@
       state.releases = data.releases.filter(rel => rel.platform === platform);
       renderReleases();
       if (!silent) notify("已刷新版本推送列表");
+      return true;
     } catch (err) {
       if (request !== releaseListRequest) return;
       if (!state.releases.length) listEl.textContent = "版本列表加载失败，请刷新重试";
@@ -4369,22 +4834,18 @@
     const container = document.getElementById("releases-list");
     const summaryEl = document.getElementById("releases-summary-text");
     const activeMetaEl = document.getElementById("releases-active-meta");
-    const navBadgeEl = document.getElementById("nav-release-badge");
     if (!container) return;
 
     const releases = Array.isArray(state.releases) ? state.releases : [];
     const activeRelease = releases.find((r) => r.isActive) || null;
-    if (navBadgeEl) {
-      navBadgeEl.textContent = activeRelease ? `v${activeRelease.version}` : "";
-    }
+    syncReleaseNavBadge();
 
     if (!releases.length) {
-      container.innerHTML = `
-        <div class="empty-state empty-state-cta">
-          <div>暂无 ${releasePlatformNames[state.releasePlatform]} 版本</div>
-          <button type="button" class="lg-button lg-button-add" data-size="md" data-icon="true" id="btn-empty-add-release">${PLUS_ICON_SVG}<span>推送新版本</span></button>
-        </div>
-      `;
+      container.innerHTML = emptyStateCTA(
+        `暂无 ${releasePlatformNames[state.releasePlatform]} 版本`,
+        "btn-empty-add-release",
+        "推送新版本"
+      );
       container.querySelector("#btn-empty-add-release")?.addEventListener("click", () => openReleaseDialog(null));
       summaryEl.textContent = "共 0 条发布记录";
       activeMetaEl.textContent = "当前无生效推送";
@@ -4398,6 +4859,10 @@
       const publishedRel = formatRelativeTime(rel.publishedAt);
       const publishedFull = `${formatLocalDateTime(rel.publishedAt)}${rel.publishedBy ? ` · ${rel.publishedBy}` : ""}`;
       const busy = state.busyKeys.has(`release:${rel.id}`);
+      const safeDownloadHref = sanitizeDownloadHref(rel.downloadUrl);
+      const downloadLinkHTML = safeDownloadHref
+        ? `<a class="release-url-link mono" href="${escapeHtml(safeDownloadHref)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(rel.downloadUrl)}">${escapeHtml(rel.downloadUrl)}</a>`
+        : `<a class="release-url-link mono" href="#" aria-disabled="true" tabindex="-1" title="下载地址无效">${escapeHtml(rel.downloadUrl || "无效下载地址")}</a>`;
 
       return `
         <div class="release-row ${rel.isActive ? "" : "inactive-row"}" role="row">
@@ -4415,7 +4880,7 @@
           </div>
 
           <div class="release-pkg" role="cell">
-            <a class="release-url-link mono" href="${escapeHtml(rel.downloadUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(rel.downloadUrl)}">${escapeHtml(rel.downloadUrl)}</a>
+            ${downloadLinkHTML}
             <span class="release-sha mono" title="${escapeHtml(rel.sha256 || "")}">${escapeHtml(shaShort)}</span>
           </div>
 
@@ -4427,7 +4892,7 @@
           <div class="row-actions-cell" role="cell">
             <div class="lg-menu-anchor">
               <button type="button" class="lg-button" data-size="icon" data-variant="ghost" data-menu-trigger="${escapeHtml(menuId)}" aria-haspopup="menu" aria-expanded="false" aria-label="v${escapeHtml(rel.version)} 更多操作">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+                ${MORE_ICON_SVG}
               </button>
               <div class="lg-menu-card" id="${escapeHtml(menuId)}" role="menu" aria-label="v${escapeHtml(rel.version)} 操作菜单">
                 <button type="button" class="lg-menu-item" role="menuitem" data-toggle-release="${escapeHtml(rel.id)}" ${busy ? "disabled" : ""}>
@@ -4676,7 +5141,6 @@
         body: { platform, isActive: true, forceUpdate: false }
       });
       await loadReleases(true);
-      renderReleases();
       const rel = data.release;
       const gh = data.github;
       const mirrorTip = gh?.r2Mirrored
@@ -4782,7 +5246,6 @@
         await apiRequest("/api/v1/admin/releases", { method: "POST", body: payload });
         await loadReleases(true);
       }
-      renderReleases();
       if (formRequest === releaseGithubFetchSeq) releaseDialog.close();
       notify(`${isActive ? "已推送" : "已保存"} ${releasePlatformNames[platform]} v${version}${mirrorTip}`);
     } catch (err) {
@@ -4798,40 +5261,48 @@
   async function toggleReleaseActive(rel) {
     const key = `release:${rel.id}`;
     if (state.busyKeys.has(key)) return;
+    const platform = rel.platform;
     const nextActive = !rel.isActive;
     state.busyKeys.add(key);
-    renderReleases();
+    if (state.releasePlatform === platform) renderReleases();
     try {
       if (state.mode === "demo") {
-        if (nextActive) demoReleases(rel.platform).forEach((r) => { r.isActive = false; });
+        if (nextActive) demoReleases(platform).forEach((r) => { r.isActive = false; });
         rel.isActive = nextActive;
         rel.updatedAt = new Date().toISOString();
       } else {
         await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}`, {
           method: "PATCH",
-          body: { platform: rel.platform, isActive: nextActive }
+          body: { platform, isActive: nextActive }
         });
-        await loadReleases(true);
+        if (state.releasePlatform === platform) {
+          await loadReleases(true);
+        }
       }
       notify(nextActive ? `已恢复推送 v${rel.version}` : `已撤回 v${rel.version} 的更新推送`);
     } catch (err) {
       if (err.status !== 401) notify(err.message || "更新推送状态失败");
     } finally {
       state.busyKeys.delete(key);
-      renderReleases();
+      if (state.releasePlatform === platform) {
+        renderReleases();
+      }
     }
   }
 
   async function deleteRelease(rel) {
+    const platform = rel.platform;
     try {
       if (state.mode === "demo") {
         demoStore.releases = (demoStore.releases || []).filter((r) => r.id !== rel.id);
         state.releases = demoReleases();
+        renderReleases();
       } else {
-        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}?platform=${rel.platform}`, { method: "DELETE" });
-        await loadReleases(true);
+        await apiRequest(`/api/v1/admin/releases/${encodeURIComponent(rel.id)}?platform=${platform}`, { method: "DELETE" });
+        if (state.releasePlatform === platform) {
+          await loadReleases(true);
+        }
       }
-      renderReleases();
       notify(`已删除发布记录 v${rel.version}`);
     } catch (err) {
       if (err.status !== 401) notify(err.message || "删除发布记录失败");
@@ -4852,6 +5323,12 @@
   const accAvatarPanel = document.getElementById("acc-avatar-picker-panel");
   const accAvatarGrid = document.getElementById("acc-avatar-grid");
   const accUsernameInput = document.getElementById("acc-username");
+  const accountDialogGuard = createDialogSubmitGuard({
+    dialog: accountDialog,
+    submitBtnId: "account-submit-btn",
+    errorEl: accountFormError,
+    fallbackError: "保存用户失败"
+  });
 
   function setAvatarPickerExpanded(expanded) {
     accAvatarPanel.hidden = !expanded;
@@ -4913,6 +5390,7 @@
   });
 
   function openAccountDialog(existingAcc) {
+    accountDialogGuard.beginOpen();
     const isEdit = Boolean(existingAcc);
     accountForm.reset();
     accountFormError.textContent = "";
@@ -4923,7 +5401,8 @@
     document.getElementById("acc-username").value = isEdit ? existingAcc.username : "";
     document.getElementById("acc-role").value = isEdit ? (existingAcc.role || "") : "成员";
     document.getElementById("acc-email").value = isEdit ? existingAcc.email : "";
-    document.getElementById("acc-quota").value = isEdit ? String(existingAcc.maxDevices || 3) : "3";
+    const defaultQuota = getDefaultMaxDevices();
+    document.getElementById("acc-quota").value = isEdit ? String(existingAcc.maxDevices || defaultQuota) : String(defaultQuota);
 
     const initialAvatarId = isEdit ? normalizeAvatarId(existingAcc.avatarId) : "";
     renderAvatarPickerGrid(initialAvatarId, isEdit ? existingAcc.username : "");
@@ -4990,6 +5469,7 @@
 
   accountForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (accountDialogGuard.isBusy()) return;
     accountFormError.textContent = "";
     const fd = new FormData(accountForm);
     const editingId = String(fd.get("accountId") || "").trim();
@@ -4998,7 +5478,8 @@
     const role = String(fd.get("role") || "").trim();
     const avatarId = normalizeAvatarId(fd.get("avatarId"));
     const password = String(fd.get("password") || "");
-    const maxDevices = Math.max(1, Math.min(50, Number(fd.get("maxDevices") || 3)));
+    const defaultQuota = getDefaultMaxDevices();
+    const maxDevices = Math.max(1, Math.min(50, Number(fd.get("maxDevices") || defaultQuota)));
     const status = String(fd.get("status") || "active");
     const nodeIds = fd.getAll("nodeIds").map(String);
     const subscriptionIds = fd.getAll("subscriptionIds").map(String);
@@ -5012,10 +5493,7 @@
       return;
     }
 
-    const submitBtn = document.getElementById("account-submit-btn");
-    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
-
-    try {
+    await accountDialogGuard.run(editingId ? "保存中…" : "创建中…", async (closeIfCurrent) => {
       if (editingId) {
         const payload = { username, email, role, avatarId, status, maxDevices, nodeIds, subscriptionIds };
         if (password) payload.password = password;
@@ -5059,8 +5537,8 @@
             syncLocalSubBindingsFromAccounts();
           }
         }
-        accountDialog.close();
-        renderAll();
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
         notify(`已更新用户 ${username}`);
       } else {
         let generatedPassword = "";
@@ -5105,20 +5583,16 @@
           generatedPassword = res?.generatedPassword || "";
         }
 
-        accountDialog.close();
-        renderAll();
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
         const usedDefaultPw = (!password.trim() && (!generatedPassword || generatedPassword === "123456")) || password === "123456";
-        if (generatedPassword && generatedPassword !== "123456") {
+        if (generatedPassword && generatedPassword !== "123456" && state.currentUser) {
           openSecretDialog(username, generatedPassword, "用户");
         } else {
           notify(usedDefaultPw ? `已创建用户 ${username}（初始密码 123456）` : `已创建用户 ${username}`);
         }
       }
-    } catch (err) {
-      accountFormError.textContent = err.message || "保存用户失败";
-    } finally {
-      setButtonLoading(submitBtn, false);
-    }
+    });
   });
 
   async function deleteAccount(acc) {
@@ -5142,8 +5616,15 @@
   const adminDialog = document.getElementById("admin-dialog");
   const adminForm = document.getElementById("admin-form");
   const adminFormError = document.getElementById("admin-form-error");
+  const adminDialogGuard = createDialogSubmitGuard({
+    dialog: adminDialog,
+    submitBtnId: "admin-submit-btn",
+    errorEl: adminFormError,
+    fallbackError: "保存管理员失败"
+  });
 
   function openAdminDialog(existingAdmin) {
+    adminDialogGuard.beginOpen();
     const isEdit = Boolean(existingAdmin);
     adminForm.reset();
     adminFormError.textContent = "";
@@ -5188,6 +5669,7 @@
 
   adminForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (adminDialogGuard.isBusy()) return;
     adminFormError.textContent = "";
     const fd = new FormData(adminForm);
     const editingId = String(fd.get("adminId") || "").trim();
@@ -5207,10 +5689,7 @@
       return;
     }
 
-    const submitBtn = document.getElementById("admin-submit-btn");
-    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
-
-    try {
+    await adminDialogGuard.run(editingId ? "保存中…" : "创建中…", async (closeIfCurrent) => {
       if (editingId) {
         const payload = { username, email, role: role || "管理员" };
         if (status) payload.status = status;
@@ -5250,8 +5729,8 @@
             }
           }
         }
-        adminDialog.close();
-        renderAll();
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
         notify(`已更新管理员 ${username}`);
       } else {
         let generatedPassword = "";
@@ -5279,19 +5758,15 @@
           generatedPassword = res?.generatedPassword || "";
         }
 
-        adminDialog.close();
-        renderAll();
-        if (generatedPassword) {
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
+        if (generatedPassword && state.currentUser) {
           openSecretDialog(username, generatedPassword, "管理员");
         } else {
           notify(`已创建管理员 ${username}`);
         }
       }
-    } catch (err) {
-      adminFormError.textContent = err.message || "保存管理员失败";
-    } finally {
-      setButtonLoading(submitBtn, false);
-    }
+    });
   });
 
   // ================================================================
@@ -5396,7 +5871,7 @@
       </div>
 
       <div class="detail-section-head">
-        <span>已绑定 Mac 设备（${devs.length} / ${acc.maxDevices}）</span>
+        <span>已绑定设备（${devs.length} / ${acc.maxDevices}）</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
         ${devs.length ? devs.map((d) => {
@@ -5436,6 +5911,32 @@
   const exportWgBtn = document.getElementById("btn-export-wg-file");
   const relayDetailsEl = document.getElementById("node-relay-details");
   let editingNodeHadRelay = false;
+
+  const nodeHydratableInputs = [
+    nodeWgInput,
+    nodeExtraInput,
+    document.getElementById("node-endpoint-host"),
+    document.getElementById("node-endpoint-port"),
+    document.getElementById("node-monthly-quota-gb"),
+    document.getElementById("node-relay-host"),
+    document.getElementById("node-relay-user"),
+    document.getElementById("node-relay-port")
+  ];
+  nodeHydratableInputs.forEach((el) => {
+    el?.addEventListener("input", () => { el.dataset.dirty = "1"; });
+  });
+
+  const nodeDialogGuard = createDialogSubmitGuard({
+    dialog: nodeDialog,
+    submitBtnId: "node-submit-btn",
+    errorEl: nodeFormError,
+    fallbackError: "保存节点失败",
+    smoothClose: true,
+    onClose() {
+      nodeWgInput.classList.remove("is-loading");
+      nodeExtraInput.classList.remove("is-loading");
+    }
+  });
 
   function parseWireGuardConfText(text) {
     const out = { endpointHost: "", endpointPort: "", exitIP: "" };
@@ -5487,10 +5988,12 @@
   nodeWgFileInput.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const reqSeq = nodeDialogGuard.seq;
     try {
       const content = (await file.text()).replace(/^\uFEFF/, "").trim();
-      if (!content) return;
+      if (!content || reqSeq !== nodeDialogGuard.seq || !nodeDialog.open) return;
       nodeWgInput.value = content;
+      nodeWgInput.dataset.dirty = "1";
       syncExportWgButton();
 
       const parsed = parseWireGuardConfText(content);
@@ -5500,14 +6003,20 @@
       const nameEl = document.getElementById("node-name");
       const regionEl = document.getElementById("node-region");
 
-      if (parsed.endpointHost && !hostEl.value.trim()) hostEl.value = parsed.endpointHost;
-      if (parsed.endpointPort && !portEl.value.trim()) portEl.value = parsed.endpointPort;
+      if (parsed.endpointHost && !hostEl.value.trim()) {
+        hostEl.value = parsed.endpointHost;
+        hostEl.dataset.dirty = "1";
+      }
+      if (parsed.endpointPort && !portEl.value.trim()) {
+        portEl.value = parsed.endpointPort;
+        portEl.dataset.dirty = "1";
+      }
       if (parsed.exitIP && !exitEl.value.trim()) exitEl.value = parsed.exitIP;
       if (!nameEl.value.trim()) {
         nameEl.value = file.name.replace(/\.[^.]+$/, "");
       }
       const guessed = guessRegionFromText(file.name);
-      if (guessed && regionEl.querySelector(`option[value="${guessed}"]`)) {
+      if (guessed && regionEl.querySelector(`option[value="${cssEscape(guessed)}"]`)) {
         regionEl.value = guessed;
       }
       notify(`已导入 ${file.name}`);
@@ -5538,6 +6047,10 @@
   }
 
   async function openNodeDialog(existingNode, prefill = null) {
+    const reqSeq = nodeDialogGuard.beginOpen();
+    nodeWgInput.classList.remove("is-loading");
+    nodeExtraInput.classList.remove("is-loading");
+    nodeWgInput.placeholder = "[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ...";
     const isEdit = Boolean(existingNode);
     nodeForm.reset();
     nodeFormError.textContent = "";
@@ -5556,27 +6069,32 @@
     document.getElementById("node-label").value = isEdit ? (existingNode.serverLabel || "") : (prefill?.serverLabel || "");
     document.getElementById("node-status").value = isEdit ? (existingNode.status || "online") : "online";
     document.getElementById("node-exit-ip").value = isEdit ? (existingNode.exitIP || "") : (prefill?.exitIP || "");
-    document.getElementById("node-endpoint-host").value = isEdit ? (existingNode.endpointHost || "") : (prefill?.endpointHost || "");
-    document.getElementById("node-endpoint-port").value = isEdit && existingNode.endpointPort ? String(existingNode.endpointPort) : (prefill?.endpointPort ? String(prefill.endpointPort) : "");
+    const endpointHostEl = document.getElementById("node-endpoint-host");
+    const endpointPortEl = document.getElementById("node-endpoint-port");
+    endpointHostEl.value = isEdit ? (existingNode.endpointHost || "") : (prefill?.endpointHost || "");
+    endpointPortEl.value = isEdit && existingNode.endpointPort ? String(existingNode.endpointPort) : (prefill?.endpointPort ? String(prefill.endpointPort) : "");
     const initialQuotaBytes = isEdit
       ? Number(existingNode.monthlyQuotaBytes || existingNode.monthlyTraffic?.monthlyQuotaBytes || DEFAULT_NODE_MONTHLY_QUOTA_BYTES)
       : DEFAULT_NODE_MONTHLY_QUOTA_BYTES;
     const quotaInputEl = document.getElementById("node-monthly-quota-gb");
     quotaInputEl.value = formatQuotaGBInput(initialQuotaBytes);
-    quotaInputEl.dataset.dirty = "0";
     document.getElementById("node-latency").value =
       isEdit && existingNode.latencyMs !== null && existingNode.latencyMs !== undefined && Number(existingNode.latencyMs) >= 0
         ? String(existingNode.latencyMs)
         : "";
     document.getElementById("node-sort").value = isEdit ? String(existingNode.sortOrder ?? 10) : String((state.nodes.length + 1) * 10);
 
-    document.getElementById("node-relay-host").value = existingNode?.relay?.host || "";
-    document.getElementById("node-relay-user").value = existingNode?.relay?.user || "";
-    document.getElementById("node-relay-port").value = existingNode?.relay?.port ? String(existingNode.relay.port) : "";
+    const relayHostEl = document.getElementById("node-relay-host");
+    const relayUserEl = document.getElementById("node-relay-user");
+    const relayPortEl = document.getElementById("node-relay-port");
+    relayHostEl.value = existingNode?.relay?.host || "";
+    relayUserEl.value = existingNode?.relay?.user || "";
+    relayPortEl.value = existingNode?.relay?.port ? String(existingNode.relay.port) : "";
     relayDetailsEl.open = Boolean(existingNode?.relay?.host);
 
     nodeWgInput.value = existingNode?.wireGuardConfig || "";
     nodeExtraInput.value = existingNode?.extraProxiesYAML || "";
+    nodeHydratableInputs.forEach((el) => { if (el) el.dataset.dirty = "0"; });
     syncExportWgButton();
 
     document.getElementById("node-wg-label").textContent = "WireGuard 配置";
@@ -5590,19 +6108,28 @@
       nodeExtraInput.classList.add("is-loading");
       try {
         const res = await apiRequest(`/api/v1/admin/nodes/${encodeURIComponent(existingNode.id)}?includeConfig=1`);
+        if (reqSeq !== nodeDialogGuard.seq || !nodeDialog.open) return;
         if (document.getElementById("node-editing-id").value === existingNode.id && res?.node) {
-          nodeWgInput.value = res.node.wireGuardConfig || "";
-          nodeExtraInput.value = res.node.extraProxiesYAML || "";
-          if (res.node.endpointHost) document.getElementById("node-endpoint-host").value = res.node.endpointHost;
-          if (res.node.endpointPort) document.getElementById("node-endpoint-port").value = String(res.node.endpointPort);
+          if (nodeWgInput.dataset.dirty !== "1") {
+            nodeWgInput.value = res.node.wireGuardConfig || "";
+          }
+          if (nodeExtraInput.dataset.dirty !== "1") {
+            nodeExtraInput.value = res.node.extraProxiesYAML || "";
+          }
+          if (res.node.endpointHost && endpointHostEl.dataset.dirty !== "1") {
+            endpointHostEl.value = res.node.endpointHost;
+          }
+          if (res.node.endpointPort && endpointPortEl.dataset.dirty !== "1") {
+            endpointPortEl.value = String(res.node.endpointPort);
+          }
           if (res.node.monthlyQuotaBytes && quotaInputEl.dataset.dirty !== "1") {
             quotaInputEl.value = formatQuotaGBInput(res.node.monthlyQuotaBytes);
           }
           if (res.node.relay) {
             editingNodeHadRelay = true;
-            document.getElementById("node-relay-host").value = res.node.relay.host || "";
-            document.getElementById("node-relay-user").value = res.node.relay.user || "";
-            document.getElementById("node-relay-port").value = res.node.relay.port ? String(res.node.relay.port) : "";
+            if (relayHostEl.dataset.dirty !== "1") relayHostEl.value = res.node.relay.host || "";
+            if (relayUserEl.dataset.dirty !== "1") relayUserEl.value = res.node.relay.user || "";
+            if (relayPortEl.dataset.dirty !== "1") relayPortEl.value = res.node.relay.port ? String(res.node.relay.port) : "";
             relayDetailsEl.open = true;
           }
           syncExportWgButton();
@@ -5610,16 +6137,14 @@
       } catch (_) {
         // Keep form editable even if fetch fails
       } finally {
-        nodeWgInput.classList.remove("is-loading");
-        nodeExtraInput.classList.remove("is-loading");
-        nodeWgInput.placeholder = "[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ...";
+        if (reqSeq === nodeDialogGuard.seq) {
+          nodeWgInput.classList.remove("is-loading");
+          nodeExtraInput.classList.remove("is-loading");
+          nodeWgInput.placeholder = "[Interface]\nPrivateKey = ...\n[Peer]\nPublicKey = ...\nEndpoint = ...";
+        }
       }
     }
   }
-
-  document.getElementById("node-monthly-quota-gb").addEventListener("input", (e) => {
-    e.currentTarget.dataset.dirty = "1";
-  });
 
   document.getElementById("btn-add-node").addEventListener("click", () => openNodeDialog(null));
   document.getElementById("node-open-deploy-btn").addEventListener("click", () => {
@@ -5637,6 +6162,7 @@
 
   nodeForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (nodeDialogGuard.isBusy()) return;
     nodeFormError.textContent = "";
     const fd = new FormData(nodeForm);
     const editingId = String(fd.get("editingNodeId") || "").trim();
@@ -5680,10 +6206,8 @@
     }
 
     const relayObj = relayHost && relayUser ? { host: relayHost, user: relayUser, port: relayPort } : null;
-    const submitBtn = document.getElementById("node-submit-btn");
-    setButtonLoading(submitBtn, true, editingId ? "保存中…" : "创建中…");
 
-    try {
+    await nodeDialogGuard.run(editingId ? "保存中…" : "创建中…", async (closeIfCurrent) => {
       if (editingId) {
         const payload = {
           name,
@@ -5750,8 +6274,8 @@
           const localAffected = bumpLocalSyncForNode(editingId);
           affectedCount = typeof res?.affectedUsers === "number" ? res.affectedUsers : localAffected;
         }
-        closeDialogSmooth(nodeDialog);
-        renderAll();
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
         notify(
           affectedCount > 0
             ? `已保存「${name}」，${affectedCount} 位用户将自动同步`
@@ -5807,15 +6331,11 @@
           });
           if (res?.node) state.nodes.push(res.node);
         }
-        closeDialogSmooth(nodeDialog);
-        renderAll();
+        closeIfCurrent();
+        if (state.currentUser) renderAll();
         notify(`已新增服务器「${name}」`);
       }
-    } catch (err) {
-      nodeFormError.textContent = err.message || "保存节点失败";
-    } finally {
-      setButtonLoading(submitBtn, false);
-    }
+    });
   });
 
   // ================================================================
@@ -6044,9 +6564,10 @@
     });
   });
 
+  const debouncedSubYamlMeta = debounce(updateSubYamlMeta, 150);
   subRawYamlInput?.addEventListener("input", () => {
     subDialogRawYamlDirty = true;
-    updateSubYamlMeta();
+    debouncedSubYamlMeta();
   });
 
   subImportFileBtn?.addEventListener("click", () => {
@@ -6419,6 +6940,7 @@
   // Admin Sessions & Hot Cache Controls
   // ================================================================
   async function loadAdminOps(silent = true) {
+    const reqSeq = ++adminOpsReqSeq;
     if (state.mode === "demo") {
       state.adminSessions = [
         {
@@ -6443,7 +6965,7 @@
       };
       renderAdminSessions();
       renderCacheStats();
-      return;
+      return true;
     }
     const sessBtn = document.getElementById("btn-refresh-sessions");
     const cacheBtn = document.getElementById("btn-refresh-cache");
@@ -6460,14 +6982,17 @@
         apiRequest("/api/v1/admin/sessions", { silentAuth: silent }),
         apiRequest("/api/v1/admin/cache/stats", { silentAuth: silent })
       ]);
+      if (reqSeq !== adminOpsReqSeq) return;
       state.adminSessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : [];
       state.cacheStats = cacheRes || null;
       renderAdminSessions();
       renderCacheStats();
+      return true;
     } catch (err) {
+      if (reqSeq !== adminOpsReqSeq) return;
       if (!silent && err.status !== 401) notify(err.message || "加载会话与缓存失败");
     } finally {
-      if (!silent) {
+      if (reqSeq === adminOpsReqSeq) {
         setButtonLoading(sessBtn, false);
         setButtonLoading(cacheBtn, false);
       }
@@ -6615,7 +7140,14 @@
   const issueEnrollBtn = document.getElementById("btn-issue-enroll");
   let activeDeployStoredNodeId = null;
   let deployRefreshTimer = null;
-  let deployScriptReqSeq = 0;
+
+  deployDialog.addEventListener("close", () => {
+    clearTimeout(deployRefreshTimer);
+    deployScriptReqSeq += 1;
+    enrollIssueSeq += 1;
+    deployScriptOut.classList.remove("is-loading");
+    setButtonLoading(issueEnrollBtn, false);
+  });
 
   function buildDemoDeployPlaceholder({ nodeId, name, port, subnetPrefix, endpointHost }, withEnroll = false) {
     const safeId = String(nodeId || "yg-node").replace(/[^a-zA-Z0-9._-]+/g, "") || "yg-node";
@@ -6668,13 +7200,13 @@
         path = `/api/v1/admin/nodes/deploy-template?${qs}`;
       }
       const res = await apiRequest(path);
-      if (reqSeq !== deployScriptReqSeq) return;
+      if (reqSeq !== deployScriptReqSeq || !deployDialog.open) return;
       if (res?.script) {
         deployFilenameEl.textContent = res.filename || safeName;
         deployScriptOut.value = res.script;
       }
     } catch (err) {
-      if (reqSeq !== deployScriptReqSeq) return;
+      if (reqSeq !== deployScriptReqSeq || !deployDialog.open) return;
       deployScriptOut.value = `# 获取部署脚本失败：${err?.message || "请稍后重试"}\n`;
       if (err?.status !== 401) notify(err?.message || "获取部署脚本失败");
     } finally {
@@ -6692,12 +7224,18 @@
   }
 
   function openDeployDialog(node = null, isStoredNode = Boolean(node)) {
+    if (deployDialog.hasAttribute("data-closing")) {
+      deployDialog.removeAttribute("data-closing");
+      if (deployDialog.open) deployDialog.close();
+    }
     clearTimeout(deployRefreshTimer);
+    enrollIssueSeq += 1;
+    setButtonLoading(issueEnrollBtn, false);
     activeDeployStoredNodeId = isStoredNode && node?.id ? node.id : null;
     const nextIdx = state.nodes.length + 1;
     const defaultPrefix = `10.66.${66 + nextIdx}`;
     deployNameEl.value = node?.name || `节点 ${nextIdx}`;
-    deployRegionEl.value = node?.regionCode && deployRegionEl.querySelector(`option[value="${node.regionCode}"]`) ? node.regionCode : "SG";
+    deployRegionEl.value = node?.regionCode && deployRegionEl.querySelector(`option[value="${cssEscape(node.regionCode)}"]`) ? node.regionCode : "SG";
     deployLabelEl.value = node?.serverLabel || (node ? "" : "新加坡");
     deployNodeIdEl.value = node?.id || `server-${String(nextIdx).padStart(2, "0")}`;
     deployPortEl.value = String(node?.endpointPort || 51820);
@@ -6721,8 +7259,10 @@
   });
 
   issueEnrollBtn.addEventListener("click", async () => {
+    if (issueEnrollBtn.dataset.loading === "true") return;
     clearTimeout(deployRefreshTimer);
-    deployScriptReqSeq += 1;
+    const reqSeq = ++deployScriptReqSeq;
+    const enrollSeq = ++enrollIssueSeq;
     const body = {
       id: deployNodeIdEl.value.trim(),
       name: deployNameEl.value.trim() || "新服务器",
@@ -6753,6 +7293,7 @@
         method: "POST",
         body
       });
+      if (reqSeq !== deployScriptReqSeq || !deployDialog.open) return;
       if (res?.script) {
         deployNodeIdEl.value = res.nodeId || deployNodeIdEl.value;
         deployFilenameEl.textContent = res.filename || deployFilenameEl.textContent;
@@ -6761,10 +7302,15 @@
         notify("已签发 10 分钟一次性自动注册脚本");
       }
     } catch (err) {
+      if (reqSeq !== deployScriptReqSeq || !deployDialog.open) return;
       if (err.status !== 401) notify(err.message || "签发自动注册脚本失败");
     } finally {
-      deployScriptOut.classList.remove("is-loading");
-      setButtonLoading(issueEnrollBtn, false);
+      if (reqSeq === deployScriptReqSeq) {
+        deployScriptOut.classList.remove("is-loading");
+      }
+      if (enrollSeq === enrollIssueSeq) {
+        setButtonLoading(issueEnrollBtn, false);
+      }
     }
   });
 
@@ -6822,18 +7368,31 @@
   const confirmDialog = document.getElementById("confirm-dialog");
   const confirmCancelBtn = document.getElementById("confirm-cancel-btn");
   const confirmOkBtn = document.getElementById("confirm-ok-btn");
+  let confirmDialogToken = 0;
 
   function openConfirmDialog({ title, message, note, confirmText, onConfirm }) {
+    if (confirmDialog.hasAttribute("data-closing")) {
+      confirmDialog.removeAttribute("data-closing");
+      if (confirmDialog.open) confirmDialog.close();
+    }
+    const token = ++confirmDialogToken;
+    setButtonLoading(confirmOkBtn, false);
     document.getElementById("confirm-dialog-title").textContent = title || "确认操作";
     document.getElementById("confirm-dialog-message").textContent = message || "";
     document.getElementById("confirm-dialog-note").textContent = note || "";
     confirmOkBtn.textContent = confirmText || "确认";
     confirmOkBtn.disabled = false;
-    state.pendingConfirm = onConfirm;
+    state.pendingConfirm = { token, fn: onConfirm, busy: false };
     confirmDialog.showModal();
     // Safe focus explicitly lands on Cancel to avoid accidental Enter confirmation
     requestAnimationFrame(() => confirmCancelBtn.focus());
   }
+
+  confirmDialog.addEventListener("close", () => {
+    confirmDialogToken += 1;
+    state.pendingConfirm = null;
+    setButtonLoading(confirmOkBtn, false);
+  });
 
   confirmCancelBtn.addEventListener("click", () => {
     state.pendingConfirm = null;
@@ -6841,20 +7400,28 @@
   });
 
   confirmOkBtn.addEventListener("click", async () => {
-    const fn = state.pendingConfirm;
-    if (!fn) {
+    const pending = state.pendingConfirm;
+    if (!pending || typeof pending.fn !== "function") {
       closeDialogSmooth(confirmDialog);
       return;
     }
+    if (pending.busy) return;
+    pending.busy = true;
+    const { token, fn } = pending;
     setButtonLoading(confirmOkBtn, true, "处理中…");
     try {
       await fn();
-      state.pendingConfirm = null;
-      closeDialogSmooth(confirmDialog);
+      if (state.pendingConfirm === pending && confirmDialogToken === token) {
+        state.pendingConfirm = null;
+        closeDialogSmooth(confirmDialog);
+      }
     } catch (err) {
       if (err.status !== 401) notify(err.message || "操作失败");
     } finally {
-      setButtonLoading(confirmOkBtn, false);
+      pending.busy = false;
+      if (confirmDialogToken === token) {
+        setButtonLoading(confirmOkBtn, false);
+      }
     }
   });
 
@@ -6895,6 +7462,13 @@
         closeDialogSmooth(dlg);
       }
     });
+    dlg.addEventListener("close", () => {
+      const idx = openDialogStack.indexOf(dlg);
+      if (idx >= 0) openDialogStack.splice(idx, 1);
+      if (toastEl && dlg.contains(toastEl)) {
+        restoreToastHost(toastActive, toastActive);
+      }
+    });
   });
 
   if (!("closedBy" in HTMLDialogElement.prototype)) {
@@ -6930,8 +7504,11 @@
       const openMenu = params.get("openMenu");
       if (openMenu) {
         const menu = document.getElementById(openMenu);
-        const trig = document.querySelector(`[data-menu-trigger="${openMenu}"]`);
+        const trig = document.querySelector(`[data-menu-trigger="${cssEscape(openMenu)}"]`);
         if (menu) {
+          intendedOpenMenuId = openMenu;
+          intendedOpenMenuTab = state.activeTab;
+          fillLazyMenu(menu);
           menu.classList.add("open");
           trig?.setAttribute("aria-expanded", "true");
           positionMenuCard(menu, trig);
@@ -6965,15 +7542,15 @@
       // Restore session via silent 200 probe (zero console 401 noise when logged out).
       try {
         const authed = await loadBootstrap(true, { probe: true, silentAuth: true, silentProgress: true });
-        if (authed) {
+        if (authed === true) {
           switchTab(state.activeTab);
           showScreen("console");
-        } else {
+        } else if (authed === false) {
           showScreen("login");
         }
       } catch (err) {
         if (err && (err.status === 401 || err.status === 403)) {
-          clearSessionAndReturnToLogin("");
+          clearSessionAndReturnToLogin("", { broadcast: false });
         } else {
           showScreen("login");
           document.getElementById("login-error").textContent =
@@ -6987,8 +7564,7 @@
 
   window.addEventListener("storage", (e) => {
     if (e.key === SIGNOUT_BROADCAST_KEY && e.newValue && state.mode === "live") {
-      state.currentUser = null;
-      showScreen("login");
+      resetSessionUI({ broadcast: false });
     }
   });
 

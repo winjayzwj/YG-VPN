@@ -3,6 +3,7 @@ import { hashSessionToken, randomHex } from "../crypto.js";
 import {
   CACHE_NS_BOOTSTRAP,
   CACHE_NS_CLIENT_SYNC,
+  CACHE_NS_NODE_ENROLL,
   NODE_SELECT_COLS,
   currentPeriodMonth,
   isUniqueViolation,
@@ -11,6 +12,7 @@ import {
   writeAuditLog,
 } from "../db.js";
 import {
+  TxAbortError,
   getBooleanField,
   getIntField,
   getStringField,
@@ -32,7 +34,6 @@ import {
 } from "../validation.js";
 import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
 
-const CACHE_NS_NODE_ENROLL = "node_enroll";
 const NODE_ENROLL_TTL_SEC = 600;
 const NODE_ENROLL_PREFIX = "ygen_";
 
@@ -444,8 +445,16 @@ export async function handleNodeRegisterByToken(
 
   type EnrollOutcome =
     | { kind: "invalid_token" }
-    | { kind: "node_exists"; nodeId: string }
-    | { kind: "ok"; node: AdminNodeView };
+    | {
+        kind: "ok";
+        node: AdminNodeView;
+        audit: {
+          actorUserId: string | null;
+          actorName: string;
+          targetId: string;
+          detail: Record<string, unknown>;
+        };
+      };
 
   let outcome: EnrollOutcome;
   try {
@@ -479,7 +488,11 @@ export async function handleNodeRegisterByToken(
       );
       const existing = existingRes.rows[0];
       if (existing && !allowOverwrite) {
-        return { kind: "node_exists", nodeId };
+        throw new TxAbortError(
+          409,
+          "node_exists",
+          `节点 ID "${nodeId}" 已存在，如需覆盖请重新签发并开启 allowOverwrite`
+        );
       }
 
       const protocols = inferProtocols(
@@ -560,29 +573,28 @@ export async function handleNodeRegisterByToken(
         [nodeId]
       );
 
-      await writeAuditLog(tx, {
-        actorUserId: meta.createdByAdminId || null,
-        actorType: "admin",
-        actorName: meta.createdByAdminName || "node-enroll",
-        action: "admin.node_enrolled",
-        targetType: "node",
-        targetId: nodeId,
-        detail: {
-          name,
-          regionCode,
-          exitIP,
-          endpointHost,
-          endpointPort,
-          allowOverwrite,
-        },
-      });
-
       return {
         kind: "ok",
         node: nodeToAdminView(saved, 0, undefined, currentPeriodMonth(services.now())),
+        audit: {
+          actorUserId: meta.createdByAdminId || null,
+          actorName: meta.createdByAdminName || "node-enroll",
+          targetId: nodeId,
+          detail: {
+            name,
+            regionCode,
+            exitIP,
+            endpointHost,
+            endpointPort,
+            allowOverwrite,
+          },
+        },
       };
     });
   } catch (err) {
+    if (err instanceof TxAbortError) {
+      return jsonError(c, err.status, err.code, err.errorMessage);
+    }
     if (isUniqueViolation(err)) {
       return jsonError(c, 409, "node_exists", "节点 ID 已存在，禁止覆盖");
     }
@@ -592,14 +604,16 @@ export async function handleNodeRegisterByToken(
   if (outcome.kind === "invalid_token") {
     return jsonError(c, 401, "unauthorized", "注册令牌无效、已过期或已被使用");
   }
-  if (outcome.kind === "node_exists") {
-    return jsonError(
-      c,
-      409,
-      "node_exists",
-      `节点 ID "${outcome.nodeId}" 已存在，如需覆盖请重新签发并开启 allowOverwrite`
-    );
-  }
+
+  await writeAuditLog(db, {
+    actorUserId: outcome.audit.actorUserId,
+    actorType: "admin",
+    actorName: outcome.audit.actorName,
+    action: "admin.node_enrolled",
+    targetType: "node",
+    targetId: outcome.audit.targetId,
+    detail: outcome.audit.detail,
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,

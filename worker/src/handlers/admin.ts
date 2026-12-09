@@ -10,14 +10,18 @@ import {
   CACHE_KEY_BOOTSTRAP,
   CACHE_NS_BOOTSTRAP,
   CACHE_NS_CLIENT_SYNC,
+  CACHE_NS_NODE_ENROLL,
   CACHE_NS_NODE_PROBE,
   CACHE_TTL_BOOTSTRAP_SEC,
   CACHE_TTL_NODE_PROBE_SEC,
   DEFAULT_NODE_MONTHLY_QUOTA_BYTES,
   DEVICE_SELECT_COLS,
+  MAX_MAX_DEVICES,
   MAX_NODE_MONTHLY_QUOTA_BYTES,
+  MIN_MAX_DEVICES,
   MIN_NODE_MONTHLY_QUOTA_BYTES,
   NODE_SELECT_COLS,
+  type NodeListRow,
   SUBSCRIPTION_META_COLS,
   USER_SELECT_COLS,
   adminToCurrentUser,
@@ -28,6 +32,9 @@ import {
   deviceToView,
   getNodeMonthlyTraffic,
   getNodesMonthlyTrafficMap,
+  getSystemSettings,
+  insertUserNodes,
+  insertUserSubscriptions,
   isUniqueViolation,
   isValidAvatarId,
   listPeriodTrafficRows,
@@ -43,12 +50,14 @@ import {
   pgCachePurgeExpired,
   pgCacheSet,
   resolveNodeQuotaBytes,
+  saveDefaultMaxDevices,
   subscriptionToAdminView,
   verifyNodesExist,
   verifySubscriptionsExist,
   writeAuditLog,
 } from "../db.js";
 import {
+  TxAbortError,
   getBooleanField,
   getIntField,
   getStringArrayField,
@@ -57,6 +66,7 @@ import {
   jsonOk,
   readJsonObject,
   runDeferred,
+  runTx,
   scheduleBackground,
 } from "../http.js";
 import { probeNodeLatency } from "../node-probe.js";
@@ -66,6 +76,7 @@ import type {
   AdminRow,
   AdminSessionView,
   AdminSubscriptionView,
+  AdminSystemSettingsView,
   AdminView,
   AuditLogRow,
   CacheNamespaceStat,
@@ -113,6 +124,7 @@ interface CachedBootstrapPayload {
   nodes: AdminNodeView[];
   subscriptions: AdminSubscriptionView[];
   accounts: AdminAccountView[];
+  settings: AdminSystemSettingsView;
   stats: {
     totalAccounts: number;
     totalAdmins: number;
@@ -244,53 +256,53 @@ export async function handleAdminBootstrapInit(
   const passwordHash = await hashPassword(password);
   const db = services.getDb();
 
-  type BootstrapOutcome =
-    | { kind: "already_initialized" }
-    | { kind: "created"; admin: AdminRow };
-
-  let outcome: BootstrapOutcome;
-  try {
-    outcome = await db.withTransaction<BootstrapOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
+      await tx.query("LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE");
       const countRes = await tx.query<{ cnt: string | number }>(
         `SELECT COUNT(*)::INT AS cnt FROM admins`
       );
       if (Number(countRes.rows[0]?.cnt ?? 0) > 0) {
-        return { kind: "already_initialized" };
+        throw new TxAbortError(
+          409,
+          "already_initialized",
+          "系统已存在管理员账号，禁止重复执行首次初始化"
+        );
       }
 
-      const insRes = await tx.query<AdminRow>(
-        `INSERT INTO admins (username, email, role, status, password_hash)
-         VALUES ($1, $2, '管理员', 'active', $3)
-         RETURNING ${ADMIN_SELECT_COLS}`,
-        [username, email, passwordHash]
-      );
-      const created = insRes.rows[0]!;
-      await writeAuditLog(tx, {
-        actorUserId: created.id,
-        actorType: "admin",
-        actorName: created.username,
-        action: "admin.bootstrap_initialized",
-        targetType: "admin",
-        targetId: created.id,
-        detail: { username: created.username, email: created.email },
-      });
-      return { kind: "created", admin: created };
-    });
-  } catch (err) {
-    if (isUniqueViolation(err)) {
-      return jsonError(c, 409, "already_initialized", "系统已完成初始化");
-    }
-    return jsonError(c, 500, "internal_error", "初始化首位管理员失败");
+      try {
+        const insRes = await tx.query<AdminRow>(
+          `INSERT INTO admins (username, email, role, status, password_hash)
+           VALUES ($1, $2, '管理员', 'active', $3)
+           RETURNING ${ADMIN_SELECT_COLS}`,
+          [username, email, passwordHash]
+        );
+        return insRes.rows[0]!;
+      } catch (err) {
+        if (isUniqueViolation(err)) {
+          throw new TxAbortError(409, "already_initialized", "系统已完成初始化");
+        }
+        throw err;
+      }
+    },
+    "初始化首位管理员失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const createdAdmin = txRes.value;
 
-  if (outcome.kind === "already_initialized") {
-    return jsonError(
-      c,
-      409,
-      "already_initialized",
-      "系统已存在管理员账号，禁止重复执行首次初始化"
-    );
-  }
+  await writeAuditLog(db, {
+    actorUserId: createdAdmin.id,
+    actorType: "admin",
+    actorName: createdAdmin.username,
+    action: "admin.bootstrap_initialized",
+    targetType: "admin",
+    targetId: createdAdmin.id,
+    detail: { username: createdAdmin.username, email: createdAdmin.email },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -298,8 +310,8 @@ export async function handleAdminBootstrapInit(
     c,
     {
       ok: true,
-      admin: adminToView(outcome.admin),
-      user: adminToCurrentUser(outcome.admin),
+      admin: adminToView(createdAdmin),
+      user: adminToCurrentUser(createdAdmin),
     },
     201
   );
@@ -337,6 +349,8 @@ export async function handleAdminBootstrap(
       Array.isArray(cached.value.subscriptions) &&
       Array.isArray(cached.value.admins) &&
       Array.isArray(cached.value.accounts) &&
+      cached.value.settings &&
+      typeof cached.value.settings.defaultMaxDevices === "number" &&
       cached.value.stats?.periodMonth === periodMonth
     ) {
       c.header("X-YG-Cache", "HIT");
@@ -349,6 +363,7 @@ export async function handleAdminBootstrap(
           nodes: cached.value.nodes,
           subscriptions: cached.value.subscriptions,
           accounts: cached.value.accounts,
+          settings: cached.value.settings,
           stats: cached.value.stats,
         },
         200
@@ -366,10 +381,12 @@ export async function handleAdminBootstrap(
       trafficRows,
       subRes,
       subBindRes,
+      settings,
     ] = await Promise.all([
-        db.query<NodeRow & { assigned_count: number | string }>(
+        db.query<NodeListRow & { assigned_count: number | string }>(
           `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
-                  n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+                  n.protocols, (n.wireguard_config ~ '\\S') AS has_wg,
+                  (COALESCE(n.extra_proxies_yaml, '') ~ '\\S') AS has_extra, n.protocol_type,
                   n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
                   n.created_at, n.updated_at,
                   COALESCE(cnt.assigned_count, 0) AS assigned_count
@@ -406,6 +423,7 @@ export async function handleAdminBootstrap(
         db.query<{ user_id: string; subscription_id: string }>(
           `SELECT user_id, subscription_id FROM user_subscriptions ORDER BY assigned_at ASC`
         ),
+        getSystemSettings(db),
       ]);
 
     const nodeTrafficTotals = new Map<string, { rx: number; tx: number }>();
@@ -577,6 +595,7 @@ export async function handleAdminBootstrap(
       nodes,
       subscriptions,
       accounts,
+      settings,
       stats: {
         totalAccounts: accounts.length,
         totalAdmins: admins.length,
@@ -695,14 +714,10 @@ export async function handleAdminCreateAdmin(
   const db = services.getDb();
   const currentAdmin = auth.admin;
 
-  type CreateAdminOutcome =
-    | { kind: "conflict"; message: string }
-    | { kind: "ok"; admin: AdminView };
-
-  let outcome: CreateAdminOutcome;
-  try {
-    outcome = await db.withTransaction<CreateAdminOutcome>(async (tx) => {
-      let created: AdminRow;
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       try {
         const insRes = await tx.query<AdminRow>(
           `INSERT INTO admins (username, email, role, status, password_hash)
@@ -710,44 +725,41 @@ export async function handleAdminCreateAdmin(
            RETURNING ${ADMIN_SELECT_COLS}`,
           [username, email, role, pwHash]
         );
-        created = insRes.rows[0]!;
+        return adminToView(insRes.rows[0]!);
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return { kind: "conflict", message: "管理员用户名或邮箱已存在" };
+          throw new TxAbortError(409, "conflict", "管理员用户名或邮箱已存在");
         }
         throw err;
       }
-
-      await writeAuditLog(tx, {
-        actorUserId: currentAdmin.id,
-        actorType: "admin",
-        actorName: currentAdmin.username,
-        action: "admin.admin_created",
-        targetType: "admin",
-        targetId: created.id,
-        detail: {
-          username: created.username,
-          email: created.email,
-          role: created.role,
-        },
-      });
-
-      return { kind: "ok", admin: adminToView(created) };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "创建管理员失败");
+    },
+    "创建管理员失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const createdAdmin = txRes.value;
 
-  if (outcome.kind === "conflict") {
-    return jsonError(c, 409, "conflict", outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: currentAdmin.id,
+    actorType: "admin",
+    actorName: currentAdmin.username,
+    action: "admin.admin_created",
+    targetType: "admin",
+    targetId: createdAdmin.id,
+    detail: {
+      username: createdAdmin.username,
+      email: createdAdmin.email,
+      role: createdAdmin.role,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
   return jsonOk(
     c,
     {
-      admin: outcome.admin,
+      admin: createdAdmin,
       generatedPassword,
     },
     201
@@ -790,13 +802,10 @@ export async function handleAdminUpdateAdmin(
     }
   }
 
-  type UpdateAdminOutcome =
-    | { kind: "error"; status: 400 | 404 | 409; code: string; message: string }
-    | { kind: "ok"; admin: AdminView };
-
-  let outcome: UpdateAdminOutcome;
-  try {
-    outcome = await db.withTransaction<UpdateAdminOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const reqStatusRaw = getStringField(req, "status");
       const wantsDisable = reqStatusRaw !== undefined && reqStatusRaw.trim() === "disabled";
       let activeAdminIds: string[] | null = null;
@@ -813,12 +822,7 @@ export async function handleAdminUpdateAdmin(
       );
       const cur = curRes.rows[0];
       if (!cur) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "管理员不存在",
-        };
+        throw new TxAbortError(404, "not_found", "管理员不存在");
       }
 
       let username = cur.username;
@@ -834,12 +838,11 @@ export async function handleAdminUpdateAdmin(
       if (reqUsername !== undefined) {
         const v = reqUsername.trim();
         if (!isValidUsername(v)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符"
+          );
         }
         if (v !== username) {
           username = v;
@@ -851,12 +854,7 @@ export async function handleAdminUpdateAdmin(
       if (reqEmail !== undefined) {
         const v = reqEmail.trim();
         if (!isValidEmail(v)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "请提供有效的邮箱地址",
-          };
+          throw new TxAbortError(400, "bad_request", "请提供有效的邮箱地址");
         }
         if (v !== email) {
           email = v;
@@ -876,30 +874,19 @@ export async function handleAdminUpdateAdmin(
       if (reqStatusRaw !== undefined) {
         const v = reqStatusRaw.trim();
         if (v !== "active" && v !== "disabled") {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "管理员状态仅支持 active 或 disabled",
-          };
+          throw new TxAbortError(400, "bad_request", "管理员状态仅支持 active 或 disabled");
         }
         if (targetId === currentAdmin.id && v === "disabled") {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "不能禁用当前登录的管理员账号",
-          };
+          throw new TxAbortError(400, "bad_request", "不能禁用当前登录的管理员账号");
         }
         if (cur.status === "active" && v === "disabled") {
           const otherActive = (activeAdminIds ?? []).filter((id) => id !== targetId);
           if (otherActive.length === 0) {
-            return {
-              kind: "error",
-              status: 400,
-              code: "bad_request",
-              message: "至少需要保留一个启用状态的管理员，不能禁用最后一个活跃管理员",
-            };
+            throw new TxAbortError(
+              400,
+              "bad_request",
+              "至少需要保留一个启用状态的管理员，不能禁用最后一个活跃管理员"
+            );
           }
         }
         if (v !== status) {
@@ -941,12 +928,7 @@ export async function handleAdminUpdateAdmin(
         updated = updRes.rows[0]!;
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: "用户名或邮箱已被其他管理员占用",
-          };
+          throw new TxAbortError(409, "conflict", "用户名或邮箱已被其他管理员占用");
         }
         throw err;
       }
@@ -958,29 +940,28 @@ export async function handleAdminUpdateAdmin(
         );
       }
 
-      await writeAuditLog(tx, {
-        actorUserId: currentAdmin.id,
-        actorType: "admin",
-        actorName: currentAdmin.username,
-        action: "admin.admin_updated",
-        targetType: "admin",
-        targetId,
-        detail: {
-          username: updated.username,
-          changedFields,
-          status: updated.status,
-        },
-      });
-
-      return { kind: "ok", admin: adminToView(updated) };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新管理员失败");
+      return { admin: adminToView(updated), changedFields };
+    },
+    "更新管理员失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: currentAdmin.id,
+    actorType: "admin",
+    actorName: currentAdmin.username,
+    action: "admin.admin_updated",
+    targetType: "admin",
+    targetId,
+    detail: {
+      username: outcome.admin.username,
+      changedFields: outcome.changedFields,
+      status: outcome.admin.status,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1008,13 +989,10 @@ export async function handleAdminDeleteAdmin(
   const db = services.getDb();
   const currentAdmin = auth.admin;
 
-  type DeleteAdminOutcome =
-    | { kind: "error"; status: 400 | 404; code: string; message: string }
-    | { kind: "ok" };
-
-  let outcome: DeleteAdminOutcome;
-  try {
-    outcome = await db.withTransaction<DeleteAdminOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const activeRes = await tx.query<{ id: string }>(
         `SELECT id FROM admins WHERE status = 'active' ORDER BY id ASC FOR UPDATE`
       );
@@ -1027,23 +1005,17 @@ export async function handleAdminDeleteAdmin(
       ]);
       const found = curRes.rows[0];
       if (!found) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "管理员不存在",
-        };
+        throw new TxAbortError(404, "not_found", "管理员不存在");
       }
 
       if (found.status === "active") {
         const otherActive = activeRes.rows.filter((r) => r.id !== targetId);
         if (otherActive.length === 0) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "至少需要保留一个启用状态的管理员，不能删除最后一个活跃管理员",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "至少需要保留一个启用状态的管理员，不能删除最后一个活跃管理员"
+          );
         }
       }
 
@@ -1056,25 +1028,24 @@ export async function handleAdminDeleteAdmin(
         targetId,
       ]);
 
-      await writeAuditLog(tx, {
-        actorUserId: currentAdmin.id,
-        actorType: "admin",
-        actorName: currentAdmin.username,
-        action: "admin.admin_deleted",
-        targetType: "admin",
-        targetId,
-        detail: { username: found.username },
-      });
-
-      return { kind: "ok" };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "删除管理员失败");
+      return { username: found.username };
+    },
+    "删除管理员失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: currentAdmin.id,
+    actorType: "admin",
+    actorName: currentAdmin.username,
+    action: "admin.admin_deleted",
+    targetType: "admin",
+    targetId,
+    detail: { username: outcome.username },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1111,13 +1082,24 @@ export async function handleAdminCreateAccount(
     return jsonError(c, 400, "bad_request", "请提供有效的邮箱地址");
   }
 
-  let maxDevices = 3;
+  let maxDevices: number;
   if (req["maxDevices"] !== undefined && req["maxDevices"] !== null) {
     const md = getIntField(req, "maxDevices");
-    if (md === undefined || md < 1 || md > 50) {
-      return jsonError(c, 400, "bad_request", "设备上限须在 1 至 50 之间");
+    if (md === undefined || md < MIN_MAX_DEVICES || md > MAX_MAX_DEVICES) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        `设备上限须在 ${MIN_MAX_DEVICES} 至 ${MAX_MAX_DEVICES} 之间`
+      );
     }
     maxDevices = md;
+  } else {
+    try {
+      maxDevices = (await getSystemSettings(services.getDb())).defaultMaxDevices;
+    } catch {
+      return jsonError(c, 500, "internal_error", "读取默认设备上限配置失败");
+    }
   }
 
   // `users` table stores pure VPN client users only; admin accounts live in `admins`.
@@ -1193,34 +1175,21 @@ export async function handleAdminCreateAccount(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type CreateAccOutcome =
-    | { kind: "error"; status: 400 | 409 | 500; code: string; message: string }
-    | { kind: "ok"; account: AdminAccountView };
-
-  let outcome: CreateAccOutcome;
-  try {
-    outcome = await db.withTransaction<CreateAccOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       if (nodeIds.length > 0) {
         const missingErr = await verifyNodesExist(tx, nodeIds);
         if (missingErr) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: missingErr,
-          };
+          throw new TxAbortError(400, "bad_request", missingErr);
         }
       }
 
       if (explicitSubIds !== undefined && explicitSubIds.length > 0) {
         const missingSubErr = await verifySubscriptionsExist(tx, explicitSubIds);
         if (missingSubErr) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: missingSubErr,
-          };
+          throw new TxAbortError(400, "bad_request", missingSubErr);
         }
       }
 
@@ -1244,23 +1213,12 @@ export async function handleAdminCreateAccount(
         created = insRes.rows[0]!;
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: "用户名或邮箱已存在",
-          };
+          throw new TxAbortError(409, "conflict", "用户名或邮箱已存在");
         }
         throw err;
       }
 
-      for (const nid of nodeIds) {
-        await tx.query(
-          `INSERT INTO user_nodes (user_id, node_id, is_default, granted_by)
-           VALUES ($1, $2, $3, $4)`,
-          [created.id, nid, nid === defaultNodeId, admin.id]
-        );
-      }
+      await insertUserNodes(tx, created.id, nodeIds, defaultNodeId, admin.id);
 
       let assignedSubIds: string[];
       if (explicitSubIds !== undefined) {
@@ -1272,42 +1230,38 @@ export async function handleAdminCreateAccount(
         assignedSubIds = defaultSubsRes.rows.map((r) => r.id);
       }
 
-      for (const sid of assignedSubIds) {
-        await tx.query(
-          `INSERT INTO user_subscriptions (user_id, subscription_id)
-           VALUES ($1, $2)
-           ON CONFLICT (user_id, subscription_id) DO NOTHING`,
-          [created.id, sid]
-        );
-      }
-
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_created",
-        targetType: "user",
-        targetId: created.id,
-        detail: {
-          username: created.username,
-          email: created.email,
-          avatarId: created.avatar_id ?? "",
-          maxDevices: Number(created.max_devices),
-          nodeIds,
-          subscriptionIds: assignedSubIds,
-        },
-      });
+      await insertUserSubscriptions(
+        tx,
+        assignedSubIds.map(() => created.id),
+        assignedSubIds
+      );
 
       const account = await buildAdminAccountView(tx, created, services.now());
-      return { kind: "ok", account };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "创建账号失败");
+      return { account, assignedSubIds };
+    },
+    "创建账号失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_created",
+    targetType: "user",
+    targetId: outcome.account.id,
+    detail: {
+      username: outcome.account.username,
+      email: outcome.account.email,
+      avatarId: outcome.account.avatarId,
+      maxDevices: outcome.account.maxDevices,
+      nodeIds,
+      subscriptionIds: outcome.assignedSubIds,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [CACHE_NS_BOOTSTRAP]);
 
@@ -1357,34 +1311,17 @@ export async function handleAdminUpdateAccount(
     }
   }
 
-  type UpdateAccOutcome =
-    | {
-        kind: "error";
-        status: 400 | 404 | 409 | 500;
-        code: string;
-        message: string;
-      }
-    | {
-        kind: "ok";
-        account: AdminAccountView;
-        revokedPubKeys: string[];
-      };
-
-  let outcome: UpdateAccOutcome;
-  try {
-    outcome = await db.withTransaction<UpdateAccOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const curRes = await tx.query<UserRow>(
         `SELECT ${USER_SELECT_COLS} FROM users WHERE id = $1 FOR UPDATE`,
         [accountId]
       );
       const cur = curRes.rows[0];
       if (!cur) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "账号不存在",
-        };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
       let username = cur.username;
@@ -1405,12 +1342,11 @@ export async function handleAdminUpdateAccount(
       if (reqUsername !== undefined) {
         const v = reqUsername.trim();
         if (!isValidUsername(v)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "用户名须为 2–64 位字母、数字、点、下划线、@ 或连字符"
+          );
         }
         if (v !== username) {
           username = v;
@@ -1422,12 +1358,7 @@ export async function handleAdminUpdateAccount(
       if (reqEmail !== undefined) {
         const v = reqEmail.trim();
         if (!isValidEmail(v)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "请提供有效的邮箱地址",
-          };
+          throw new TxAbortError(400, "bad_request", "请提供有效的邮箱地址");
         }
         if (v !== email) {
           email = v;
@@ -1449,21 +1380,19 @@ export async function handleAdminUpdateAccount(
         req["avatarId"] !== undefined
       ) {
         if (typeof req["avatarId"] !== "string") {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "无效的头像编号，仅支持内置头像 A01–A30 或留空",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+          );
         }
         const v = req["avatarId"].trim();
         if (!isValidAvatarId(v)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "无效的头像编号，仅支持内置头像 A01–A30 或留空",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "无效的头像编号，仅支持内置头像 A01–A30 或留空"
+          );
         }
         if (v !== avatarId) {
           avatarId = v;
@@ -1475,12 +1404,11 @@ export async function handleAdminUpdateAccount(
       if (reqStatus !== undefined) {
         const v = reqStatus.trim();
         if (v !== "active" && v !== "disabled") {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "账号状态仅支持 active 或 disabled",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "账号状态仅支持 active 或 disabled"
+          );
         }
         if (v !== status) {
           status = v;
@@ -1495,13 +1423,12 @@ export async function handleAdminUpdateAccount(
 
       if (req["maxDevices"] !== undefined && req["maxDevices"] !== null) {
         const md = getIntField(req, "maxDevices");
-        if (md === undefined || md < 1 || md > 50) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "设备上限须在 1 至 50 之间",
-          };
+        if (md === undefined || md < MIN_MAX_DEVICES || md > MAX_MAX_DEVICES) {
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            `设备上限须在 ${MIN_MAX_DEVICES} 至 ${MAX_MAX_DEVICES} 之间`
+          );
         }
         if (md !== maxDevices) {
           maxDevices = md;
@@ -1520,12 +1447,7 @@ export async function handleAdminUpdateAccount(
       } else if (req["expiresAt"] !== undefined && req["expiresAt"] !== null) {
         const expRes = parseOptionalTime(getStringField(req, "expiresAt"));
         if (!expRes.ok) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: expRes.error,
-          };
+          throw new TxAbortError(400, "bad_request", expRes.error);
         }
         expiresAt = expRes.value ? expRes.value.toISOString() : null;
         bumpSync = true;
@@ -1540,6 +1462,7 @@ export async function handleAdminUpdateAccount(
         changedFields.push("password");
       }
 
+      // Complete all read-only validations before mutating any relation tables.
       const reqNodeIds = getStringArrayField(req, "nodeIds");
       const hasDefaultNodeField =
         Object.prototype.hasOwnProperty.call(req, "defaultNodeId") &&
@@ -1549,17 +1472,17 @@ export async function handleAdminUpdateAccount(
         ? (getStringField(req, "defaultNodeId") ?? "").trim()
         : undefined;
 
+      let nodePlan:
+        | { kind: "replace"; nodeIds: string[]; targetDefault: string }
+        | { kind: "default_only"; targetDefault: string }
+        | null = null;
+
       if (reqNodeIds !== undefined) {
         const newNodeIds = dedupeStrings(reqNodeIds);
         if (newNodeIds.length > 0) {
           const missingErr = await verifyNodesExist(tx, newNodeIds);
           if (missingErr) {
-            return {
-              kind: "error",
-              status: 400,
-              code: "bad_request",
-              message: missingErr,
-            };
+            throw new TxAbortError(400, "bad_request", missingErr);
           }
         }
 
@@ -1571,53 +1494,27 @@ export async function handleAdminUpdateAccount(
         if (reqDefaultNodeId !== undefined) {
           targetDefault = reqDefaultNodeId;
           if (targetDefault && !newNodeIds.includes(targetDefault)) {
-            return {
-              kind: "error",
-              status: 400,
-              code: "bad_request",
-              message: "默认节点必须包含在已分配节点列表中",
-            };
+            throw new TxAbortError(
+              400,
+              "bad_request",
+              "默认节点必须包含在已分配节点列表中"
+            );
           }
         } else if (prevDefault && newNodeIds.includes(prevDefault)) {
           targetDefault = prevDefault;
         } else if (newNodeIds.length > 0) {
           targetDefault = newNodeIds[0]!;
         }
-
-        await tx.query(`DELETE FROM user_nodes WHERE user_id = $1`, [accountId]);
-        for (const nid of newNodeIds) {
-          await tx.query(
-            `INSERT INTO user_nodes (user_id, node_id, is_default, granted_by)
-             VALUES ($1, $2, $3, $4)`,
-            [accountId, nid, nid === targetDefault, admin.id]
-          );
-        }
-        bumpSync = true;
-        changedFields.push("nodeIds");
+        nodePlan = { kind: "replace", nodeIds: newNodeIds, targetDefault };
       } else if (reqDefaultNodeId !== undefined) {
         const { nodeIds: curNodeIds } = await listUserNodeBindings(tx, accountId);
         if (reqDefaultNodeId && !curNodeIds.includes(reqDefaultNodeId)) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "该节点尚未分配给此账号",
-          };
+          throw new TxAbortError(400, "bad_request", "该节点尚未分配给此账号");
         }
-        await tx.query(
-          `UPDATE user_nodes SET is_default = FALSE WHERE user_id = $1`,
-          [accountId]
-        );
-        if (reqDefaultNodeId) {
-          await tx.query(
-            `UPDATE user_nodes SET is_default = TRUE WHERE user_id = $1 AND node_id = $2`,
-            [accountId, reqDefaultNodeId]
-          );
-        }
-        bumpSync = true;
-        changedFields.push("defaultNodeId");
+        nodePlan = { kind: "default_only", targetDefault: reqDefaultNodeId };
       }
 
+      let subPlan: string[] | null = null;
       const reqSubscriptionIds = getStringArrayField(req, "subscriptionIds");
       if (reqSubscriptionIds !== undefined) {
         const newSubIds = dedupeStrings(reqSubscriptionIds);
@@ -1637,28 +1534,50 @@ export async function handleAdminUpdateAccount(
           if (newSubIds.length > 0) {
             const missingSubErr = await verifySubscriptionsExist(tx, newSubIds);
             if (missingSubErr) {
-              return {
-                kind: "error",
-                status: 400,
-                code: "bad_request",
-                message: missingSubErr,
-              };
+              throw new TxAbortError(400, "bad_request", missingSubErr);
             }
           }
-          await tx.query(`DELETE FROM user_subscriptions WHERE user_id = $1`, [
-            accountId,
-          ]);
-          for (const sid of newSubIds) {
-            await tx.query(
-              `INSERT INTO user_subscriptions (user_id, subscription_id)
-               VALUES ($1, $2)
-               ON CONFLICT (user_id, subscription_id) DO NOTHING`,
-              [accountId, sid]
-            );
-          }
-          bumpSync = true;
-          changedFields.push("subscriptionIds");
+          subPlan = newSubIds;
         }
+      }
+
+      if (nodePlan?.kind === "replace") {
+        await tx.query(`DELETE FROM user_nodes WHERE user_id = $1`, [accountId]);
+        await insertUserNodes(
+          tx,
+          accountId,
+          nodePlan.nodeIds,
+          nodePlan.targetDefault,
+          admin.id
+        );
+        bumpSync = true;
+        changedFields.push("nodeIds");
+      } else if (nodePlan?.kind === "default_only") {
+        await tx.query(
+          `UPDATE user_nodes SET is_default = FALSE WHERE user_id = $1`,
+          [accountId]
+        );
+        if (nodePlan.targetDefault) {
+          await tx.query(
+            `UPDATE user_nodes SET is_default = TRUE WHERE user_id = $1 AND node_id = $2`,
+            [accountId, nodePlan.targetDefault]
+          );
+        }
+        bumpSync = true;
+        changedFields.push("defaultNodeId");
+      }
+
+      if (subPlan !== null) {
+        await tx.query(`DELETE FROM user_subscriptions WHERE user_id = $1`, [
+          accountId,
+        ]);
+        await insertUserSubscriptions(
+          tx,
+          subPlan.map(() => accountId),
+          subPlan
+        );
+        bumpSync = true;
+        changedFields.push("subscriptionIds");
       }
 
       const syncVersion = Number(cur.sync_version) + (bumpSync ? 1 : 0);
@@ -1691,18 +1610,13 @@ export async function handleAdminUpdateAccount(
         updated = updRes.rows[0]!;
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: "用户名或邮箱已被其他账号占用",
-          };
+          throw new TxAbortError(409, "conflict", "用户名或邮箱已被其他账号占用");
         }
         throw err;
       }
 
       const revokedPubKeys: string[] = [];
-      if (status === "disabled") {
+      if (status === "disabled" || preHashedPassword !== null) {
         const revRes = await tx.query<{ wg_public_key: string }>(
           `UPDATE devices
            SET revoked_at = NOW(), refresh_token_hash = ''
@@ -1717,30 +1631,29 @@ export async function handleAdminUpdateAccount(
         }
       }
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_updated",
-        targetType: "user",
-        targetId: accountId,
-        detail: {
-          username: updated.username,
-          changedFields,
-          status: updated.status,
-        },
-      });
-
       const account = await buildAdminAccountView(tx, updated, services.now());
-      return { kind: "ok", account, revokedPubKeys };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新账号失败");
+      return { account, revokedPubKeys, changedFields };
+    },
+    "更新账号失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_updated",
+    targetType: "user",
+    targetId: accountId,
+    detail: {
+      username: outcome.account.username,
+      changedFields: outcome.changedFields,
+      status: outcome.account.status,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1775,13 +1688,10 @@ export async function handleAdminDeleteAccount(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type DeleteOutcome =
-    | { kind: "not_found" }
-    | { kind: "ok"; revokedPubKeys: string[] };
-
-  let outcome: DeleteOutcome;
-  try {
-    outcome = await db.withTransaction<DeleteOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const devKeysRes = await tx.query<{ wg_public_key: string }>(
         `SELECT wg_public_key FROM devices WHERE user_id = $1 AND revoked_at IS NULL AND wg_public_key <> ''`,
         [accountId]
@@ -1792,33 +1702,32 @@ export async function handleAdminDeleteAccount(
       );
       const deleted = delRes.rows[0];
       if (!deleted) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_deleted",
-        targetType: "user",
-        targetId: accountId,
-        detail: { username: deleted.username },
-      });
-
       return {
-        kind: "ok",
+        username: deleted.username,
         revokedPubKeys: devKeysRes.rows
           .map((r) => r.wg_public_key)
           .filter(Boolean),
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "删除账号失败");
+    },
+    "删除账号失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "账号不存在");
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_deleted",
+    targetType: "user",
+    targetId: accountId,
+    detail: { username: outcome.username },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1864,42 +1773,23 @@ export async function handleAdminGrantAccountNode(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type GrantOutcome =
-    | { kind: "error"; status: 404; code: string; message: string }
-    | {
-        kind: "ok";
-        userId: string;
-        nodeIds: string[];
-        defaultNodeId: string | null;
-        syncVersion: number;
-      };
-
-  let outcome: GrantOutcome;
-  try {
-    outcome = await db.withTransaction<GrantOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const userCheck = await tx.query<{ id: string }>(
         `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
         [accountId]
       );
       if (userCheck.rows.length === 0) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "账号不存在",
-        };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
       const nodeCheck = await tx.query<{ id: string }>(
         `SELECT id FROM nodes WHERE id = $1`,
         [nodeId]
       );
       if (nodeCheck.rows.length === 0) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "节点不存在",
-        };
+        throw new TxAbortError(404, "not_found", "节点不存在");
       }
 
       if (isDefault === true) {
@@ -1938,35 +1828,33 @@ export async function handleAdminGrantAccountNode(
         accountId
       );
 
-      const detail: Record<string, unknown> = { nodeId };
-      if (isDefault !== undefined) {
-        detail["isDefault"] = isDefault;
-      }
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_node_granted",
-        targetType: "user",
-        targetId: accountId,
-        detail,
-      });
-
       return {
-        kind: "ok",
         userId: accountId,
         nodeIds,
         defaultNodeId,
         syncVersion,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "授予节点权限失败");
+    },
+    "授予节点权限失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
+  const grantDetail: Record<string, unknown> = { nodeId };
+  if (isDefault !== undefined) {
+    grantDetail["isDefault"] = isDefault;
   }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_node_granted",
+    targetType: "user",
+    targetId: accountId,
+    detail: grantDetail,
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -2008,25 +1896,16 @@ export async function handleAdminRevokeAccountNode(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type RevokeOutcome =
-    | { kind: "not_found" }
-    | {
-        kind: "ok";
-        userId: string;
-        nodeIds: string[];
-        defaultNodeId: string | null;
-        syncVersion: number;
-      };
-
-  let outcome: RevokeOutcome;
-  try {
-    outcome = await db.withTransaction<RevokeOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const userCheck = await tx.query<{ id: string }>(
         `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
         [accountId]
       );
       if (userCheck.rows.length === 0) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
       await tx.query(
@@ -2045,31 +1924,29 @@ export async function handleAdminRevokeAccountNode(
         accountId
       );
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_node_revoked",
-        targetType: "user",
-        targetId: accountId,
-        detail: { nodeId },
-      });
-
       return {
-        kind: "ok",
         userId: accountId,
         nodeIds,
         defaultNodeId,
         syncVersion,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "撤销节点权限失败");
+    },
+    "撤销节点权限失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "账号不存在");
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_node_revoked",
+    targetType: "user",
+    targetId: accountId,
+    detail: { nodeId },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -2157,9 +2034,10 @@ export async function handleAdminListNodes(
   const periodMonth = currentPeriodMonth(services.now());
   try {
     const [res, nodeTrafficMap] = await Promise.all([
-      db.query<NodeRow & { assigned_count: number | string }>(
+      db.query<NodeListRow & { assigned_count: number | string }>(
         `SELECT n.id, n.name, n.region_code, n.server_label, n.exit_ip, n.status, n.latency_ms,
-                n.protocols, n.wireguard_config, n.extra_proxies_yaml, n.protocol_type,
+                n.protocols, (n.wireguard_config ~ '\\S') AS has_wg,
+                (COALESCE(n.extra_proxies_yaml, '') ~ '\\S') AS has_extra, n.protocol_type,
                 n.endpoint_host, n.endpoint_port, n.relay_json, n.sort_order, n.monthly_quota_bytes,
                 n.created_at, n.updated_at,
                 COALESCE(cnt.assigned_count, 0) AS assigned_count
@@ -2422,14 +2300,10 @@ export async function handleAdminCreateNode(
 
   const relayJsonStr = relayInput ? JSON.stringify(relayInput) : null;
 
-  type CreateNodeOutcome =
-    | { kind: "conflict"; message: string }
-    | { kind: "ok"; node: NodeRow };
-
-  let outcome: CreateNodeOutcome;
-  try {
-    outcome = await db.withTransaction<CreateNodeOutcome>(async (tx) => {
-      let created: NodeRow;
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       try {
         const insRes = await tx.query<NodeRow>(
           `INSERT INTO nodes (
@@ -2458,42 +2332,39 @@ export async function handleAdminCreateNode(
             monthlyQuotaBytes,
           ]
         );
-        created = insRes.rows[0]!;
+        return insRes.rows[0]!;
       } catch (err) {
         if (isUniqueViolation(err)) {
-          return { kind: "conflict", message: `节点 ID "${nodeId}" 已存在` };
+          throw new TxAbortError(409, "conflict", `节点 ID "${nodeId}" 已存在`);
         }
         throw err;
       }
-
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.node_created",
-        targetType: "node",
-        targetId: created.id,
-        detail: {
-          name: created.name,
-          regionCode: created.region_code,
-          status: created.status,
-          protocols: created.protocols ?? [],
-          monthlyQuotaBytes: resolveNodeQuotaBytes(created.monthly_quota_bytes),
-        },
-      });
-
-      return { kind: "ok", node: created };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "保存节点失败");
+    },
+    "保存节点失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const createdNode = txRes.value;
 
-  if (outcome.kind === "conflict") {
-    return jsonError(c, 409, "conflict", outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.node_created",
+    targetType: "node",
+    targetId: createdNode.id,
+    detail: {
+      name: createdNode.name,
+      regionCode: createdNode.region_code,
+      status: createdNode.status,
+      protocols: createdNode.protocols ?? [],
+      monthlyQuotaBytes: resolveNodeQuotaBytes(createdNode.monthly_quota_bytes),
+    },
+  });
 
   const createdNodeView = nodeToAdminView(
-    outcome.node,
+    createdNode,
     0,
     undefined,
     currentPeriodMonth(services.now())
@@ -2546,25 +2417,17 @@ export async function handleAdminUpdateNode(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type UpdateNodeOutcome =
-    | { kind: "error"; status: 400 | 404; code: string; message: string }
-    | { kind: "ok"; node: AdminNodeView; affectedUsers: number };
-
-  let outcome: UpdateNodeOutcome;
-  try {
-    outcome = await db.withTransaction<UpdateNodeOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const curRes = await tx.query<NodeRow>(
         `SELECT ${NODE_SELECT_COLS} FROM nodes WHERE id = $1 FOR UPDATE`,
         [nodeId]
       );
       const cur = curRes.rows[0];
       if (!cur) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "节点不存在",
-        };
+        throw new TxAbortError(404, "not_found", "节点不存在");
       }
 
       let name = cur.name;
@@ -2592,12 +2455,7 @@ export async function handleAdminUpdateNode(
       if (reqName !== undefined) {
         const v = reqName.trim();
         if (!v) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "节点名称不能为空",
-          };
+          throw new TxAbortError(400, "bad_request", "节点名称不能为空");
         }
         if (v !== name) {
           name = v;
@@ -2640,12 +2498,11 @@ export async function handleAdminUpdateNode(
       if (reqStatus !== undefined) {
         const v = reqStatus.trim();
         if (v !== "online" && v !== "maintenance" && v !== "offline") {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "节点状态仅支持 online、maintenance 或 offline",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "节点状态仅支持 online、maintenance 或 offline"
+          );
         }
         if (v !== status) {
           status = v;
@@ -2686,12 +2543,11 @@ export async function handleAdminUpdateNode(
       ) {
         const parsedQuota = parseMonthlyQuotaInput(req["monthlyQuotaBytes"]);
         if (parsedQuota === null) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "月流量上限须为 1 GB 至 100 TB 之间的正整数（字节）",
-          };
+          throw new TxAbortError(
+            400,
+            "bad_request",
+            "月流量上限须为 1 GB 至 100 TB 之间的正整数（字节）"
+          );
         }
         if (parsedQuota !== monthlyQuotaBytes) {
           monthlyQuotaBytes = parsedQuota;
@@ -2731,26 +2587,10 @@ export async function handleAdminUpdateNode(
           nextPort = null;
         } else {
           const ep = getIntField(req, "endpointPort");
-          if (ep === undefined) {
-            return {
-              kind: "error",
-              status: 400,
-              code: "bad_request",
-              message: "节点端口有效范围为 1–65535",
-            };
+          if (ep === undefined || (ep !== 0 && (ep < 1 || ep > 65535))) {
+            throw new TxAbortError(400, "bad_request", "节点端口有效范围为 1–65535");
           }
-          if (ep === 0) {
-            nextPort = null;
-          } else if (ep < 1 || ep > 65535) {
-            return {
-              kind: "error",
-              status: 400,
-              code: "bad_request",
-              message: "节点端口有效范围为 1–65535",
-            };
-          } else {
-            nextPort = ep;
-          }
+          nextPort = ep === 0 ? null : ep;
         }
         if (nextPort !== endpointPort) {
           endpointPort = nextPort;
@@ -2772,12 +2612,7 @@ export async function handleAdminUpdateNode(
         const cleaned = stripBom(reqWG);
         const wgErr = validateWireGuardConfig(cleaned);
         if (wgErr) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: wgErr,
-          };
+          throw new TxAbortError(400, "bad_request", wgErr);
         }
         if (cleaned !== wgConfig) {
           wgConfig = cleaned;
@@ -2799,12 +2634,7 @@ export async function handleAdminUpdateNode(
       } else if (reqExtra !== undefined && stripBom(reqExtra).trim() !== "") {
         const check = validateExtraProxiesYAML(reqExtra);
         if (!check.ok) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: check.error,
-          };
+          throw new TxAbortError(400, "bad_request", check.error);
         }
         const cleaned = stripBom(reqExtra);
         if (cleaned !== extraYAML) {
@@ -2825,21 +2655,11 @@ export async function handleAdminUpdateNode(
       } else if (req["relay"] !== undefined && req["relay"] !== null) {
         const relayInput = parseRelayInput(req["relay"]);
         if (relayInput === "invalid" || relayInput === null) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: "SSH 中继配置格式无效",
-          };
+          throw new TxAbortError(400, "bad_request", "SSH 中继配置格式无效");
         }
         const relayErr = validateRelayConfig(relayInput);
         if (relayErr) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: relayErr,
-          };
+          throw new TxAbortError(400, "bad_request", relayErr);
         }
         if (JSON.stringify(relayInput) !== JSON.stringify(relayObj)) {
           relayObj = relayInput;
@@ -2851,12 +2671,11 @@ export async function handleAdminUpdateNode(
       const hasWG = wgConfig.trim() !== "";
       const hasExtra = extraYAML !== null && extraYAML.trim() !== "";
       if (!hasWG && !hasExtra) {
-        return {
-          kind: "error",
-          status: 400,
-          code: "bad_request",
-          message: "WireGuard 配置与附加代理 YAML 至少需保留其一",
-        };
+        throw new TxAbortError(
+          400,
+          "bad_request",
+          "WireGuard 配置与附加代理 YAML 至少需保留其一"
+        );
       }
 
       const reqProtocols = getStringArrayField(req, "protocols");
@@ -2930,34 +2749,33 @@ export async function handleAdminUpdateNode(
       ]);
       const assigned = Number(cntRes.rows[0]?.cnt ?? 0);
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.node_updated",
-        targetType: "node",
-        targetId: nodeId,
-        detail: {
-          name: updated.name,
-          changedFields,
-          status: updated.status,
-          affectedUsers,
-        },
-      });
-
       return {
-        kind: "ok",
         node: nodeToAdminView(updated, assigned, nodeMonthlyTraffic, periodMonth),
         affectedUsers,
+        changedFields,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新节点失败");
+    },
+    "更新节点失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.node_updated",
+    targetType: "node",
+    targetId: nodeId,
+    detail: {
+      name: outcome.node.name,
+      changedFields: outcome.changedFields,
+      status: outcome.node.status,
+      affectedUsers: outcome.affectedUsers,
+    },
+  });
 
   const probePayload: NodeProbeCachePayload = {
     nodeId: outcome.node.id,
@@ -3006,18 +2824,17 @@ export async function handleAdminDeleteNode(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type DelNodeOutcome = { kind: "not_found" } | { kind: "ok" };
-
-  let outcome: DelNodeOutcome;
-  try {
-    outcome = await db.withTransaction<DelNodeOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const selRes = await tx.query<{ name: string }>(
         `SELECT name FROM nodes WHERE id = $1 FOR UPDATE`,
         [nodeId]
       );
       const found = selRes.rows[0];
       if (!found) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "节点不存在");
       }
 
       await tx.query(
@@ -3029,25 +2846,24 @@ export async function handleAdminDeleteNode(
 
       await tx.query(`DELETE FROM nodes WHERE id = $1`, [nodeId]);
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.node_deleted",
-        targetType: "node",
-        targetId: nodeId,
-        detail: { name: found.name },
-      });
-
-      return { kind: "ok" };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "删除节点失败");
+      return { name: found.name };
+    },
+    "删除节点失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "节点不存在");
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.node_deleted",
+    targetType: "node",
+    targetId: nodeId,
+    detail: { name: outcome.name },
+  });
 
   await Promise.all([
     pgCacheDeleteKey(db, nodeProbeCacheKey(nodeId)),
@@ -3403,7 +3219,11 @@ export async function handleAdminPurgeCache(
       );
       deleted = res.rowCount;
     } else {
-      const res = await db.query(`DELETE FROM app_cache`);
+      // Preserve active one-time node enrollment tokens when purging general cache.
+      const res = await db.query(
+        `DELETE FROM app_cache WHERE namespace <> $1`,
+        [CACHE_NS_NODE_ENROLL]
+      );
       deleted = res.rowCount;
     }
 
@@ -3431,5 +3251,130 @@ export async function handleAdminPurgeCache(
     );
   } catch {
     return jsonError(c, 500, "internal_error", "清理缓存失败");
+  }
+}
+
+// GET /api/v1/admin/settings
+export async function handleAdminGetSettings(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+  try {
+    const settings = await getSystemSettings(services.getDb());
+    return jsonOk(c, { settings }, 200);
+  } catch {
+    return jsonError(c, 500, "internal_error", "读取系统配置失败");
+  }
+}
+
+// PATCH /api/v1/admin/settings
+export async function handleAdminUpdateSettings(
+  c: Context<{ Bindings: WorkerEnv }>,
+  services: RuntimeServices
+): Promise<Response> {
+  const auth = await authenticateAdmin(c, services);
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const parsed = await readJsonObject(c, false);
+  if (!parsed.ok) {
+    return jsonError(c, 400, "bad_request", parsed.error);
+  }
+  const req = parsed.data;
+
+  const defaultMaxDevices = getIntField(req, "defaultMaxDevices");
+  if (
+    defaultMaxDevices === undefined ||
+    defaultMaxDevices < MIN_MAX_DEVICES ||
+    defaultMaxDevices > MAX_MAX_DEVICES
+  ) {
+    return jsonError(
+      c,
+      400,
+      "bad_request",
+      `默认最大设备数须在 ${MIN_MAX_DEVICES} 至 ${MAX_MAX_DEVICES} 之间`
+    );
+  }
+
+  const applyToExistingRaw = req["applyToExistingUsers"];
+  let applyToExistingUsers = false;
+  if (applyToExistingRaw !== undefined && applyToExistingRaw !== null) {
+    const b = getBooleanField(req, "applyToExistingUsers");
+    if (b === undefined) {
+      return jsonError(
+        c,
+        400,
+        "bad_request",
+        "applyToExistingUsers 须为布尔值"
+      );
+    }
+    applyToExistingUsers = b;
+  }
+
+  const db = services.getDb();
+  try {
+    const outcome = await db.withTransaction(async (tx) => {
+      const previous = await getSystemSettings(tx);
+      const settings = await saveDefaultMaxDevices(
+        tx,
+        defaultMaxDevices,
+        auth.admin.username
+      );
+      let affectedUsers = 0;
+      if (applyToExistingUsers) {
+        const updRes = await tx.query(
+          `UPDATE users
+           SET max_devices = $1,
+               sync_version = sync_version + 1,
+               updated_at = NOW()
+           WHERE max_devices <> $1`,
+          [defaultMaxDevices]
+        );
+        affectedUsers = updRes.rowCount;
+      }
+
+      return {
+        settings,
+        affectedUsers,
+        previousDefaultMaxDevices: previous.defaultMaxDevices,
+      };
+    });
+
+    await writeAuditLog(db, {
+      actorUserId: auth.admin.id,
+      actorType: "admin",
+      actorName: auth.admin.username,
+      action: "admin.settings_updated",
+      targetType: "settings",
+      targetId: "default_max_devices",
+      detail: {
+        previousDefaultMaxDevices: outcome.previousDefaultMaxDevices,
+        defaultMaxDevices,
+        applyToExistingUsers,
+        affectedUsers: outcome.affectedUsers,
+      },
+    });
+
+    const invalidations = outcome.affectedUsers > 0
+      ? [CACHE_NS_BOOTSTRAP, CACHE_NS_CLIENT_SYNC]
+      : [CACHE_NS_BOOTSTRAP];
+    await pgCacheInvalidateNamespaces(db, invalidations);
+
+    return jsonOk(
+      c,
+      {
+        settings: outcome.settings,
+        applyToExistingUsers,
+        affectedUsers: outcome.affectedUsers,
+      },
+      200
+    );
+  } catch {
+    return jsonError(c, 500, "internal_error", "更新系统配置失败");
   }
 }

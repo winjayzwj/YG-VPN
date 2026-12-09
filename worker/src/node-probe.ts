@@ -6,7 +6,6 @@ import {
 import type {
   NodeProbeResult,
   NodeRow,
-  RelayConfig,
   SubscriptionProxyNodeView,
   SubscriptionProxyProbeResult,
 } from "./types.js";
@@ -14,7 +13,10 @@ import {
   extractWGEndpoint,
   formatRFC3339,
   normalizeProtocolName,
+  parseRelayJson,
+  splitTopLevelFlowItems,
   stripBom,
+  stripYamlInlineComment,
 } from "./validation.js";
 
 export interface NodeProbeTarget {
@@ -39,6 +41,7 @@ export type TcpProbeFn = (
 const DEFAULT_TARGET_TIMEOUT_MS = 3500;
 const TOTAL_PROBE_BUDGET_MS = 6500;
 const MIN_REMAINING_BUDGET_MS = 800;
+const NODE_PROBE_RACE_CONCURRENCY = 3;
 const MAX_PROBE_TARGETS = 3;
 const FALLBACK_TCP_PORTS: readonly { port: number; protocol: string }[] = [
   { port: 443, protocol: "TCP:443" },
@@ -135,33 +138,6 @@ function parseExtraProxyItems(extraYAML: string): ParsedExtraProxyItem[] {
   return items;
 }
 
-function parseRelayObject(raw: unknown): RelayConfig | null {
-  if (!raw) return null;
-  let obj: unknown = raw;
-  if (typeof raw === "string") {
-    try {
-      obj = JSON.parse(raw);
-    } catch {
-      return null;
-    }
-  }
-  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
-    return null;
-  }
-  const rec = obj as Record<string, unknown>;
-  const host = typeof rec["host"] === "string" ? stripHostBrackets(rec["host"]) : "";
-  const user = typeof rec["user"] === "string" ? rec["user"].trim() : "";
-  if (!host) return null;
-  const portRaw = rec["port"];
-  const port =
-    typeof portRaw === "number" && Number.isInteger(portRaw)
-      ? portRaw
-      : typeof portRaw === "string" && /^\d+$/.test(portRaw.trim())
-        ? Number(portRaw.trim())
-        : 22;
-  return { host, user, port };
-}
-
 function preferIPv4AndDomainOrder(hosts: readonly string[]): string[] {
   const v4OrDomain: string[] = [];
   const v6: string[] = [];
@@ -243,15 +219,17 @@ export function extractNodeProbeTargets(node: NodeRow): NodeProbeTarget[] {
   }
 
   // 4. SSH relay endpoint (TCP 22 or custom SSH port)
-  const relay = parseRelayObject(node.relay_json);
-  if (relay && isAllowedProbePort(relay.port ?? 22)) {
+  const relay = parseRelayJson(node.relay_json);
+  const relayHost = relay ? stripHostBrackets(relay.host) : "";
+  const relayPort = relay?.port ?? 22;
+  if (relayHost && isAllowedProbePort(relayPort)) {
     primaryTcp.push({
-      hostname: relay.host,
-      port: relay.port ?? 22,
+      hostname: relayHost,
+      port: relayPort,
       protocol: "SSH",
       source: "relay",
     });
-    fallbackHosts.push(relay.host);
+    fallbackHosts.push(relayHost);
   }
 
   // Collect fallback host candidates in priority order
@@ -436,34 +414,65 @@ export async function probeNodeLatency(
   const deadline = Date.now() + totalBudgetMs;
   let lastError = "连接超时";
   let attemptedTarget: NodeProbeTarget = targets[0]!;
+  let next = 0;
 
-  for (const target of targets) {
-    const remaining = deadline - Date.now();
-    if (remaining < MIN_REMAINING_BUDGET_MS && target !== targets[0]) {
-      break;
-    }
-    attemptedTarget = target;
-    const effectiveTimeout = Math.max(
-      MIN_REMAINING_BUDGET_MS,
-      Math.min(targetTimeoutMs, remaining > 0 ? remaining : targetTimeoutMs)
-    );
-    const res = await probeTcp(target.hostname, target.port, effectiveTimeout);
-    if (res.ok && res.latencyMs !== null && Number.isFinite(res.latencyMs)) {
-      const clampedMs = Math.max(1, Math.min(60000, Math.round(res.latencyMs)));
-      return {
-        nodeId: node.id,
-        ok: true,
-        latencyMs: clampedMs,
-        target: formatHostPort(target.hostname, target.port),
-        protocol: target.protocol,
-        method: "tcp",
-        error: null,
-        probedAt: formatRFC3339(nowFn()),
+  // Bounded race: keep up to NODE_PROBE_RACE_CONCURRENCY probes in flight, first success wins.
+  const winner = await new Promise<{ target: NodeProbeTarget; latencyMs: number } | null>(
+    (resolve) => {
+      let inFlight = 0;
+      let done = false;
+      const launch = (): void => {
+        while (!done && inFlight < NODE_PROBE_RACE_CONCURRENCY && next < targets.length) {
+          const remaining = deadline - Date.now();
+          if (remaining < MIN_REMAINING_BUDGET_MS && next > 0) {
+            break;
+          }
+          const target = targets[next++]!;
+          attemptedTarget = target;
+          inFlight += 1;
+          const effectiveTimeout = Math.max(
+            MIN_REMAINING_BUDGET_MS,
+            Math.min(targetTimeoutMs, remaining > 0 ? remaining : targetTimeoutMs)
+          );
+          probeTcp(target.hostname, target.port, effectiveTimeout)
+            .catch((): TcpProbeResult => ({ ok: false, latencyMs: null, error: "连接失败" }))
+            .then((res) => {
+              inFlight -= 1;
+              if (done) {
+                return;
+              }
+              if (res.ok && res.latencyMs !== null && Number.isFinite(res.latencyMs)) {
+                done = true;
+                resolve({ target, latencyMs: res.latencyMs });
+                return;
+              }
+              if (res.error) {
+                lastError = res.error;
+              }
+              launch();
+              if (inFlight === 0) {
+                done = true;
+                resolve(null);
+              }
+            });
+        }
       };
+      launch();
     }
-    if (res.error) {
-      lastError = res.error;
-    }
+  );
+
+  if (winner) {
+    const clampedMs = Math.max(1, Math.min(60000, Math.round(winner.latencyMs)));
+    return {
+      nodeId: node.id,
+      ok: true,
+      latencyMs: clampedMs,
+      target: formatHostPort(winner.target.hostname, winner.target.port),
+      protocol: winner.target.protocol,
+      method: "tcp",
+      error: null,
+      probedAt: formatRFC3339(nowFn()),
+    };
   }
 
   return {
@@ -493,41 +502,6 @@ interface RawProxyDraft {
   server: string;
   port: number | null;
   network: string;
-}
-
-function stripYamlInlineComment(raw: string): string {
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inDouble) {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (inSingle && raw[i + 1] === "'") {
-        i += 1;
-        continue;
-      }
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (!inSingle && !inDouble && ch === "#") {
-      if (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t") {
-        return raw.slice(0, i);
-      }
-    }
-  }
-  return raw;
 }
 
 function unquoteYamlScalar(raw: string): string {
@@ -580,49 +554,6 @@ function parsePortScalar(raw: string): number | null {
   if (!/^\d{1,5}$/.test(clean)) return null;
   const n = Number(clean);
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
-}
-
-function splitTopLevelFlowItems(inner: string): string[] {
-  const items: string[] = [];
-  let start = 0;
-  let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inDouble) {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (inSingle && inner[i + 1] === "'") {
-        i += 1;
-        continue;
-      }
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (inSingle || inDouble) continue;
-    if (ch === "{" || ch === "[") {
-      depth += 1;
-    } else if (ch === "}" || ch === "]") {
-      depth = Math.max(0, depth - 1);
-    } else if (ch === "," && depth === 0) {
-      items.push(inner.slice(start, i));
-      start = i + 1;
-    }
-  }
-  items.push(inner.slice(start));
-  return items;
 }
 
 function findFlowColonIndex(pair: string): number {

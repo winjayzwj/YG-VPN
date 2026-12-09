@@ -1,11 +1,13 @@
 import type { Context } from "hono";
-import { randomHex } from "../crypto.js";
+import { randomHex, sha256Hex } from "../crypto.js";
+export { sha256Hex };
 import {
   CACHE_NS_BOOTSTRAP,
   CACHE_NS_CLIENT_SYNC,
   SUBSCRIPTION_FULL_COLS,
   SUBSCRIPTION_META_COLS,
   bumpUsersSyncVersion,
+  insertUserSubscriptions,
   listSubscriptionAssignedUserIds,
   listUserSubscriptionIds,
   pgCacheInvalidateNamespaces,
@@ -16,6 +18,7 @@ import {
 } from "../db.js";
 import {
   MAX_SUBSCRIPTION_JSON_BODY_BYTES,
+  TxAbortError,
   getBooleanField,
   getStringArrayField,
   getStringField,
@@ -23,6 +26,7 @@ import {
   jsonOk,
   readJsonObject,
   readResponseTextLimited,
+  runTx,
 } from "../http.js";
 import {
   validatePublicHttpUrl,
@@ -45,133 +49,25 @@ import {
   dedupeStrings,
   formatRFC3339,
   isValidUUID,
+  splitTopLevelFlowItems,
   stripBom,
+  stripYamlInlineComment,
+  validateSlugId,
 } from "../validation.js";
 import { authenticateAdmin, type RuntimeServices } from "./auth-client.js";
 
 export const MAX_SUBSCRIPTION_YAML_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const SUBSCRIPTION_FETCH_TIMEOUT_MS = 15_000;
 const MAX_REDIRECT_HOPS = 5;
-const SUBSCRIPTION_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 export function validateSubscriptionId(id: string): string | null {
-  if (
-    !SUBSCRIPTION_ID_RE.test(id) ||
-    id === "." ||
-    id === ".." ||
-    id.includes("..")
-  ) {
-    return "订阅 ID 须为 1–64 位字母、数字、点、下划线或连字符，且不能包含 ..";
-  }
-  return null;
-}
-
-export async function sha256Hex(text: string): Promise<string> {
-  const bytes = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0")
-  ).join("");
+  return validateSlugId(id, "订阅 ID");
 }
 
 type SubscriptionMetaRow = Omit<SubscriptionRow, "raw_yaml">;
 
-function stripInlineYamlComment(raw: string): string {
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && inDouble) {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (inSingle && raw[i + 1] === "'") {
-        i += 1;
-        continue;
-      }
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (!inSingle && !inDouble && ch === "#") {
-      if (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t") {
-        return raw.slice(0, i);
-      }
-    }
-  }
-  return raw;
-}
-
 function countFlowArrayItems(rawInner: string): number {
-  const inner = rawInner.trim();
-  if (inner === "") {
-    return 0;
-  }
-  let count = 0;
-  let hasTokenInCurrentItem = false;
-  let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
-    if (escaped) {
-      escaped = false;
-      hasTokenInCurrentItem = true;
-      continue;
-    }
-    if (ch === "\\" && inDouble) {
-      escaped = true;
-      hasTokenInCurrentItem = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      if (inSingle && inner[i + 1] === "'") {
-        i += 1;
-        hasTokenInCurrentItem = true;
-        continue;
-      }
-      inSingle = !inSingle;
-      hasTokenInCurrentItem = true;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      hasTokenInCurrentItem = true;
-      continue;
-    }
-    if (inSingle || inDouble) {
-      hasTokenInCurrentItem = true;
-      continue;
-    }
-    if (ch === "{" || ch === "[") {
-      depth += 1;
-      hasTokenInCurrentItem = true;
-    } else if (ch === "}" || ch === "]") {
-      depth = Math.max(0, depth - 1);
-      hasTokenInCurrentItem = true;
-    } else if (ch === "," && depth === 0) {
-      if (hasTokenInCurrentItem) {
-        count += 1;
-        hasTokenInCurrentItem = false;
-      }
-    } else if (!/\s/.test(ch)) {
-      hasTokenInCurrentItem = true;
-    }
-  }
-  if (hasTokenInCurrentItem) {
-    count += 1;
-  }
-  return count;
+  return splitTopLevelFlowItems(rawInner).filter((s) => s.trim() !== "").length;
 }
 
 export type ClashYamlParseResult =
@@ -252,7 +148,7 @@ export function parseClashSubscriptionYaml(raw: string): ClashYamlParseResult {
           .trim()
           .replace(/^["']|["']$/g, "")
           .toLowerCase();
-        const rest = stripInlineYamlComment(rawLine.slice(colonIdx + 1)).trim();
+        const rest = stripYamlInlineComment(rawLine.slice(colonIdx + 1)).trim();
 
         itemIndent = null;
         if (key === "proxies") {
@@ -882,22 +778,14 @@ export async function handleAdminCreateSubscription(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type CreateOutcome =
-    | { kind: "error"; status: 400 | 409; code: string; message: string }
-    | { kind: "ok"; subscription: AdminSubscriptionView };
-
-  let outcome: CreateOutcome;
-  try {
-    outcome = await db.withTransaction<CreateOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       if (assignedUserIds.length > 0) {
         const missingErr = await verifyUsersExist(tx, assignedUserIds);
         if (missingErr) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: missingErr,
-          };
+          throw new TxAbortError(400, "bad_request", missingErr);
         }
       }
 
@@ -908,12 +796,11 @@ export async function handleAdminCreateSubscription(
         );
         const dup = dupRes.rows[0];
         if (dup) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: `该远程订阅地址已存在（${dup.name}），请直接编辑或刷新原订阅`,
-          };
+          throw new TxAbortError(
+            409,
+            "conflict",
+            `该远程订阅地址已存在（${dup.name}），请直接编辑或刷新原订阅`
+          );
         }
       } else if (sourceType !== "url") {
         const dupRes = await tx.query<{ id: string; name: string }>(
@@ -922,12 +809,11 @@ export async function handleAdminCreateSubscription(
         );
         const dup = dupRes.rows[0];
         if (dup) {
-          return {
-            kind: "error",
-            status: 409,
-            code: "conflict",
-            message: `已存在同名且内容相同的订阅（${dup.name}），请直接编辑原订阅`,
-          };
+          throw new TxAbortError(
+            409,
+            "conflict",
+            `已存在同名且内容相同的订阅（${dup.name}），请直接编辑原订阅`
+          );
         }
       }
 
@@ -961,49 +847,42 @@ export async function handleAdminCreateSubscription(
       );
       const created = insRes.rows[0]!;
 
-      for (const uid of assignedUserIds) {
-        await tx.query(
-          `INSERT INTO user_subscriptions (user_id, subscription_id)
-           VALUES ($1, $2)
-           ON CONFLICT (user_id, subscription_id) DO NOTHING`,
-          [uid, created.id]
-        );
-      }
+      await insertUserSubscriptions(
+        tx,
+        assignedUserIds,
+        assignedUserIds.map(() => created.id)
+      );
 
       if (assignedUserIds.length > 0) {
         await bumpUsersSyncVersion(tx, assignedUserIds);
       }
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.subscription_created",
-        targetType: "subscription",
-        targetId: created.id,
-        detail: {
-          name: created.name,
-          sourceType: created.source_type,
-          proxyCount,
-          groupCount,
-          ruleCount,
-          isDefault,
-          assignedCount: assignedUserIds.length,
-        },
-      });
-
-      return {
-        kind: "ok",
-        subscription: subscriptionToAdminView(created, assignedUserIds),
-      };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "创建订阅失败");
+      return { subscription: subscriptionToAdminView(created, assignedUserIds) };
+    },
+    "创建订阅失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.subscription_created",
+    targetType: "subscription",
+    targetId: outcome.subscription.id,
+    detail: {
+      name: outcome.subscription.name,
+      sourceType: outcome.subscription.sourceType,
+      proxyCount,
+      groupCount,
+      ruleCount,
+      isDefault,
+      assignedCount: assignedUserIds.length,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1195,29 +1074,17 @@ export async function handleAdminUpdateSubscription(
     }
   }
 
-  type UpdateOutcome =
-    | { kind: "error"; status: 400 | 404 | 409; code: string; message: string }
-    | {
-        kind: "ok";
-        subscription: AdminSubscriptionView;
-        affectedUsers: number;
-      };
-
-  let outcome: UpdateOutcome;
-  try {
-    outcome = await db.withTransaction<UpdateOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const lockRes = await tx.query<SubscriptionMetaRow>(
         `SELECT ${SUBSCRIPTION_META_COLS} FROM subscriptions WHERE id = $1 FOR UPDATE`,
         [subId]
       );
       const latest = lockRes.rows[0];
       if (!latest) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "订阅不存在",
-        };
+        throw new TxAbortError(404, "not_found", "订阅不存在");
       }
 
       const changedFields: string[] = [];
@@ -1271,12 +1138,7 @@ export async function handleAdminUpdateSubscription(
           reqSourceUrl !== undefined ? reqSourceUrl : (latest.source_url ?? "");
         const urlCheck = validateSubscriptionUrl(targetUrl);
         if (!urlCheck.ok) {
-          return {
-            kind: "error",
-            status: 400,
-            code: "bad_request",
-            message: urlCheck.error,
-          };
+          throw new TxAbortError(400, "bad_request", urlCheck.error);
         }
         const urlChanged = targetUrl !== (latest.source_url ?? "");
         if (urlChanged) {
@@ -1291,12 +1153,11 @@ export async function handleAdminUpdateSubscription(
           );
           const dup = dupRes.rows[0];
           if (dup) {
-            return {
-              kind: "error",
-              status: 409,
-              code: "conflict",
-              message: `该远程订阅地址已被其他订阅使用（${dup.name}）`,
-            };
+            throw new TxAbortError(
+              409,
+              "conflict",
+              `该远程订阅地址已被其他订阅使用（${dup.name}）`
+            );
           }
         }
 
@@ -1306,12 +1167,11 @@ export async function handleAdminUpdateSubscription(
           clientVisibleChanged = true;
         } else if (fetchedUpdate) {
           if (fetchedUpdate.fetchedUrl !== targetUrl) {
-            return {
-              kind: "error",
-              status: 409,
-              code: "conflict",
-              message: "订阅远程地址在保存期间被并发修改，请重试",
-            };
+            throw new TxAbortError(
+              409,
+              "conflict",
+              "订阅远程地址在保存期间被并发修改，请重试"
+            );
           }
           yamlUpdate = fetchedUpdate;
           finalUploadBytes = fetchedUpdate.uploadBytes;
@@ -1366,26 +1226,18 @@ export async function handleAdminUpdateSubscription(
           if (nextAssignedUserIds.length > 0) {
             const missingErr = await verifyUsersExist(tx, nextAssignedUserIds);
             if (missingErr) {
-              return {
-                kind: "error",
-                status: 400,
-                code: "bad_request",
-                message: missingErr,
-              };
+              throw new TxAbortError(400, "bad_request", missingErr);
             }
           }
           await tx.query(
             `DELETE FROM user_subscriptions WHERE subscription_id = $1`,
             [subId]
           );
-          for (const uid of nextAssignedUserIds) {
-            await tx.query(
-              `INSERT INTO user_subscriptions (user_id, subscription_id)
-               VALUES ($1, $2)
-               ON CONFLICT (user_id, subscription_id) DO NOTHING`,
-              [uid, subId]
-            );
-          }
+          await insertUserSubscriptions(
+            tx,
+            nextAssignedUserIds,
+            nextAssignedUserIds.map(() => subId)
+          );
           finalUserIds = nextAssignedUserIds;
           changedFields.push("assignedUserIds");
           for (const uid of prevSet) {
@@ -1479,34 +1331,33 @@ export async function handleAdminUpdateSubscription(
           ? await bumpUsersSyncVersion(tx, affectedUserIds)
           : 0;
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.subscription_updated",
-        targetType: "subscription",
-        targetId: subId,
-        detail: {
-          name: updated.name,
-          status: updated.status,
-          changedFields,
-          affectedUsers,
-        },
-      });
-
       return {
-        kind: "ok",
         subscription: subscriptionToAdminView(updated, finalUserIds),
         affectedUsers,
+        changedFields,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "更新订阅失败");
+    },
+    "更新订阅失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.subscription_updated",
+    targetType: "subscription",
+    targetId: subId,
+    detail: {
+      name: outcome.subscription.name,
+      status: outcome.subscription.status,
+      changedFields: outcome.changedFields,
+      affectedUsers: outcome.affectedUsers,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1579,31 +1430,24 @@ export async function handleAdminRefreshSubscription(
     );
   }
 
-  type RefreshOutcome =
-    | { kind: "not_found" }
-    | { kind: "conflict"; message: string }
-    | {
-        kind: "ok";
-        subscription: AdminSubscriptionView;
-        affectedUsers: number;
-      };
-
-  let outcome: RefreshOutcome;
-  try {
-    outcome = await db.withTransaction<RefreshOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const lockRes = await tx.query<SubscriptionMetaRow>(
         `SELECT ${SUBSCRIPTION_META_COLS} FROM subscriptions WHERE id = $1 FOR UPDATE`,
         [subId]
       );
       const locked = lockRes.rows[0];
       if (!locked) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "订阅不存在");
       }
       if (locked.source_type !== "url" || locked.source_url !== targetUrl) {
-        return {
-          kind: "conflict",
-          message: "拉取期间订阅来源或远程地址已被并发修改，请重新拉取",
-        };
+        throw new TxAbortError(
+          409,
+          "conflict",
+          "拉取期间订阅来源或远程地址已被并发修改，请重新拉取"
+        );
       }
 
       const updRes = await tx.query<SubscriptionMetaRow>(
@@ -1636,7 +1480,7 @@ export async function handleAdminRefreshSubscription(
       );
       const updated = updRes.rows[0];
       if (!updated) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "订阅不存在");
       }
 
       const assignedUserIds = await listSubscriptionAssignedUserIds(tx, subId);
@@ -1645,38 +1489,33 @@ export async function handleAdminRefreshSubscription(
           ? await bumpUsersSyncVersion(tx, assignedUserIds)
           : 0;
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.subscription_refreshed",
-        targetType: "subscription",
-        targetId: subId,
-        detail: {
-          name: updated.name,
-          proxyCount: fetched.proxyCount,
-          groupCount: fetched.groupCount,
-          ruleCount: fetched.ruleCount,
-          affectedUsers,
-        },
-      });
-
       return {
-        kind: "ok",
         subscription: subscriptionToAdminView(updated, assignedUserIds),
         affectedUsers,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "保存拉取结果失败");
+    },
+    "保存拉取结果失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "订阅不存在");
-  }
-  if (outcome.kind === "conflict") {
-    return jsonError(c, 409, "conflict", outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.subscription_refreshed",
+    targetType: "subscription",
+    targetId: subId,
+    detail: {
+      name: outcome.subscription.name,
+      proxyCount: fetched.proxyCount,
+      groupCount: fetched.groupCount,
+      ruleCount: fetched.ruleCount,
+      affectedUsers: outcome.affectedUsers,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1712,20 +1551,17 @@ export async function handleAdminDeleteSubscription(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type DeleteOutcome =
-    | { kind: "not_found" }
-    | { kind: "ok"; affectedUsers: number };
-
-  let outcome: DeleteOutcome;
-  try {
-    outcome = await db.withTransaction<DeleteOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const foundRes = await tx.query<{ name: string }>(
         `SELECT name FROM subscriptions WHERE id = $1 FOR UPDATE`,
         [subId]
       );
       const found = foundRes.rows[0];
       if (!found) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "订阅不存在");
       }
 
       const assignedUserIds = await listSubscriptionAssignedUserIds(tx, subId);
@@ -1736,28 +1572,27 @@ export async function handleAdminDeleteSubscription(
 
       await tx.query(`DELETE FROM subscriptions WHERE id = $1`, [subId]);
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.subscription_deleted",
-        targetType: "subscription",
-        targetId: subId,
-        detail: {
-          name: found.name,
-          affectedUsers,
-        },
-      });
-
-      return { kind: "ok", affectedUsers };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "删除订阅失败");
+      return { affectedUsers, name: found.name };
+    },
+    "删除订阅失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "订阅不存在");
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.subscription_deleted",
+    targetType: "subscription",
+    targetId: subId,
+    detail: {
+      name: outcome.name,
+      affectedUsers: outcome.affectedUsers,
+    },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1790,29 +1625,16 @@ export async function handleAdminGrantAccountSubscription(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type GrantOutcome =
-    | { kind: "error"; status: 404; code: string; message: string }
-    | {
-        kind: "ok";
-        userId: string;
-        subscriptionIds: string[];
-        syncVersion: number;
-      };
-
-  let outcome: GrantOutcome;
-  try {
-    outcome = await db.withTransaction<GrantOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const userCheck = await tx.query<{ id: string }>(
         `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
         [accountId]
       );
       if (userCheck.rows.length === 0) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "账号不存在",
-        };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
       const subCheck = await tx.query<{ id: string; name: string }>(
@@ -1821,12 +1643,7 @@ export async function handleAdminGrantAccountSubscription(
       );
       const sub = subCheck.rows[0];
       if (!sub) {
-        return {
-          kind: "error",
-          status: 404,
-          code: "not_found",
-          message: "订阅不存在",
-        };
+        throw new TxAbortError(404, "not_found", "订阅不存在");
       }
 
       await tx.query(
@@ -1844,30 +1661,29 @@ export async function handleAdminGrantAccountSubscription(
       const syncVersion = Number(verRes.rows[0]?.sync_version ?? 1);
       const subscriptionIds = await listUserSubscriptionIds(tx, accountId);
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_subscription_granted",
-        targetType: "user",
-        targetId: accountId,
-        detail: { subscriptionId: subId, subscriptionName: sub.name },
-      });
-
       return {
-        kind: "ok",
         userId: accountId,
         subscriptionIds,
         syncVersion,
+        subscriptionName: sub.name,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "分配订阅失败");
+    },
+    "分配订阅失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "error") {
-    return jsonError(c, outcome.status, outcome.code, outcome.message);
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_subscription_granted",
+    targetType: "user",
+    targetId: accountId,
+    detail: { subscriptionId: subId, subscriptionName: outcome.subscriptionName },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,
@@ -1908,24 +1724,16 @@ export async function handleAdminRevokeAccountSubscription(
   const db = services.getDb();
   const admin = auth.admin;
 
-  type RevokeOutcome =
-    | { kind: "not_found" }
-    | {
-        kind: "ok";
-        userId: string;
-        subscriptionIds: string[];
-        syncVersion: number;
-      };
-
-  let outcome: RevokeOutcome;
-  try {
-    outcome = await db.withTransaction<RevokeOutcome>(async (tx) => {
+  const txRes = await runTx(
+    c,
+    db,
+    async (tx) => {
       const userCheck = await tx.query<{ id: string }>(
         `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
         [accountId]
       );
       if (userCheck.rows.length === 0) {
-        return { kind: "not_found" };
+        throw new TxAbortError(404, "not_found", "账号不存在");
       }
 
       const subCheck = await tx.query<{ id: string; name: string }>(
@@ -1947,32 +1755,31 @@ export async function handleAdminRevokeAccountSubscription(
       const syncVersion = Number(verRes.rows[0]?.sync_version ?? 1);
       const subscriptionIds = await listUserSubscriptionIds(tx, accountId);
 
-      await writeAuditLog(tx, {
-        actorUserId: admin.id,
-        actorType: "admin",
-        actorName: admin.username,
-        action: "admin.account_subscription_revoked",
-        targetType: "user",
-        targetId: accountId,
-        detail: subName
-          ? { subscriptionId: subId, subscriptionName: subName }
-          : { subscriptionId: subId },
-      });
-
       return {
-        kind: "ok",
         userId: accountId,
         subscriptionIds,
         syncVersion,
+        subscriptionName: subName,
       };
-    });
-  } catch {
-    return jsonError(c, 500, "internal_error", "撤销订阅失败");
+    },
+    "撤销订阅失败"
+  );
+  if (!txRes.ok) {
+    return txRes.response;
   }
+  const outcome = txRes.value;
 
-  if (outcome.kind === "not_found") {
-    return jsonError(c, 404, "not_found", "账号不存在");
-  }
+  await writeAuditLog(db, {
+    actorUserId: admin.id,
+    actorType: "admin",
+    actorName: admin.username,
+    action: "admin.account_subscription_revoked",
+    targetType: "user",
+    targetId: accountId,
+    detail: outcome.subscriptionName
+      ? { subscriptionId: subId, subscriptionName: outcome.subscriptionName }
+      : { subscriptionId: subId },
+  });
 
   await pgCacheInvalidateNamespaces(db, [
     CACHE_NS_BOOTSTRAP,

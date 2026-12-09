@@ -34,10 +34,18 @@ interface UserSubscriptionRow {
   assigned_at: string;
 }
 
+interface AppSettingRow {
+  key: string;
+  value_json: string;
+  updated_by: string;
+  updated_at: string;
+}
+
 interface MockState {
   admins: AdminRow[];
   adminSessions: AdminSessionRow[];
   appCache: AppCacheRow[];
+  appSettings: AppSettingRow[];
   users: UserRow[];
   nodes: NodeRow[];
   userNodes: UserNodeRow[];
@@ -71,6 +79,7 @@ export class InMemoryControlPlaneDb implements DbPool {
     admins: [],
     adminSessions: [],
     appCache: [],
+    appSettings: [],
     users: [],
     nodes: [],
     userNodes: [],
@@ -139,6 +148,85 @@ export class InMemoryControlPlaneDb implements DbPool {
       return { rows: [{ "?column?": 1 }], rowCount: 1 };
     }
 
+    // Transaction-scoped advisory lock & table lock no-ops in single-threaded in-memory DB
+    if (
+      s.startsWith("LOCK TABLE ") ||
+      s.startsWith("SELECT pg_advisory_xact_lock(")
+    ) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    // Joined client auth lookup: users u LEFT JOIN devices d (device columns prefixed d_)
+    if (
+      s.startsWith("SELECT u.id, u.username") &&
+      s.includes("FROM users u LEFT JOIN devices d ON d.id = $2 AND d.user_id = u.id WHERE u.id = $1")
+    ) {
+      const [userId, deviceId] = params as [string, string];
+      const user = this.state.users.find((u) => u.id === userId);
+      if (!user) return { rows: [], rowCount: 0 };
+      const dev = this.state.devices.find(
+        (d) => d.id === deviceId && d.user_id === userId
+      );
+      const row: Record<string, unknown> = { ...user, d_id: null };
+      if (dev) {
+        for (const [k, v] of Object.entries(dev)) {
+          row[`d_${k}`] = v;
+        }
+      }
+      return { rows: [row], rowCount: 1 };
+    }
+
+    // Batched unnest inserts (insertUserNodes / insertUserSubscriptions)
+    if (
+      s.startsWith("INSERT INTO user_nodes (user_id, node_id, is_default, granted_by) SELECT $1::uuid, n, n = $3::text, $4::uuid FROM unnest($2::text[]) AS n")
+    ) {
+      const [userId, nodeIds, defaultNodeId, grantedBy] = params as [
+        string,
+        string[],
+        string,
+        string | null,
+      ];
+      let inserted = 0;
+      for (const nodeId of nodeIds) {
+        if (this.state.userNodes.some((un) => un.user_id === userId && un.node_id === nodeId)) {
+          continue;
+        }
+        this.state.userNodes.push({
+          user_id: userId,
+          node_id: nodeId,
+          is_default: nodeId === defaultNodeId,
+          granted_at: now,
+          granted_by: grantedBy,
+        });
+        inserted += 1;
+      }
+      return { rows: [], rowCount: inserted };
+    }
+
+    if (
+      s.startsWith("INSERT INTO user_subscriptions (user_id, subscription_id) SELECT u, s FROM unnest($1::uuid[], $2::text[]) AS t(u, s)")
+    ) {
+      const [userIds, subIds] = params as [string[], string[]];
+      let inserted = 0;
+      userIds.forEach((userId, i) => {
+        const subId = subIds[i]!;
+        if (
+          this.state.userSubscriptions.some(
+            (us) => us.user_id === userId && us.subscription_id === subId
+          )
+        ) {
+          return;
+        }
+        this.state.userSubscriptions.push({
+          user_id: userId,
+          subscription_id: subId,
+          assigned_at: now,
+        });
+        inserted += 1;
+      });
+      return { rows: [], rowCount: inserted };
+    }
+
     // ---- IDEMPOTENT EXTENDED SCHEMA CHECK & DDL ----
     if (
       s.startsWith(
@@ -153,6 +241,8 @@ export class InMemoryControlPlaneDb implements DbPool {
             has_subscriptions: ready,
             has_user_subscriptions: ready,
             has_app_releases: ready,
+            has_app_settings: ready,
+            has_subscriptions_source_url_idx: ready,
             has_users_avatar_id: ready,
             has_nodes_monthly_quota_bytes: ready,
           },
@@ -187,11 +277,15 @@ export class InMemoryControlPlaneDb implements DbPool {
       s.startsWith("CREATE TABLE IF NOT EXISTS traffic_usage_monthly") ||
       s.startsWith("CREATE TABLE IF NOT EXISTS subscriptions") ||
       s.startsWith("CREATE TABLE IF NOT EXISTS user_subscriptions") ||
-      s.startsWith("CREATE TABLE IF NOT EXISTS app_releases")
+      s.startsWith("CREATE TABLE IF NOT EXISTS app_releases") ||
+      s.startsWith("CREATE TABLE IF NOT EXISTS app_settings")
     ) {
       if (this.failNextCreateTableWithUnique) {
         this.failNextCreateTableWithUnique = false;
         throw uniqueError("pg_type_typname_nsp_index");
+      }
+      if (s.startsWith("CREATE TABLE IF NOT EXISTS app_settings")) {
+        this.extendedSchemaReady = true;
       }
       return { rows: [], rowCount: 0 };
     }
@@ -199,12 +293,38 @@ export class InMemoryControlPlaneDb implements DbPool {
     if (
       s.startsWith("CREATE INDEX IF NOT EXISTS idx_traffic_monthly_") ||
       s.startsWith("CREATE INDEX IF NOT EXISTS idx_user_subscriptions_") ||
-      s.startsWith("CREATE INDEX IF NOT EXISTS idx_app_releases_")
+      s.startsWith("CREATE INDEX IF NOT EXISTS idx_app_releases_") ||
+      s.startsWith("CREATE INDEX IF NOT EXISTS idx_subscriptions_")
     ) {
-      if (s.startsWith("CREATE INDEX IF NOT EXISTS idx_app_releases_")) {
-        this.extendedSchemaReady = true;
-      }
       return { rows: [], rowCount: 0 };
+    }
+
+    // ---- APP_SETTINGS TABLE ----
+    if (s === "SELECT key, value_json, updated_by, updated_at FROM app_settings WHERE key = $1") {
+      const key = String(params[0]);
+      const found = this.state.appSettings.filter((r) => r.key === key);
+      return { rows: found, rowCount: found.length };
+    }
+
+    if (s.startsWith("INSERT INTO app_settings (key, value_json, updated_by, updated_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (key) DO UPDATE")) {
+      const key = String(params[0]);
+      const valueJson = String(params[1]);
+      const updatedBy = String(params[2]);
+      let existing = this.state.appSettings.find((r) => r.key === key);
+      if (existing) {
+        existing.value_json = valueJson;
+        existing.updated_by = updatedBy;
+        existing.updated_at = now;
+      } else {
+        existing = {
+          key,
+          value_json: valueJson,
+          updated_by: updatedBy,
+          updated_at: now,
+        };
+        this.state.appSettings.push(existing);
+      }
+      return { rows: [existing], rowCount: 1 };
     }
 
     // ---- ADMINS TABLE ----
@@ -309,6 +429,40 @@ export class InMemoryControlPlaneDb implements DbPool {
       };
       this.state.admins.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+
+    if (
+      s.startsWith("UPDATE admins SET failed_login_attempts = CASE") &&
+      s.includes("RETURNING failed_login_attempts, locked_until")
+    ) {
+      const [id, maxAttempts, lockoutUntilIso, nowIso] = params as [
+        string,
+        number,
+        string,
+        string,
+      ];
+      const adm = this.state.admins.find((a) => a.id === id);
+      if (!adm) return { rows: [], rowCount: 0 };
+      const nowT = Date.parse(nowIso);
+      const prevLockedMs = adm.locked_until
+        ? Date.parse(String(adm.locked_until))
+        : Number.NaN;
+      const nextAttempts =
+        Number.isFinite(prevLockedMs) && prevLockedMs <= nowT
+          ? 1
+          : Number(adm.failed_login_attempts) + 1;
+      adm.failed_login_attempts = nextAttempts;
+      adm.locked_until = nextAttempts >= maxAttempts ? lockoutUntilIso : null;
+      adm.updated_at = now;
+      return {
+        rows: [
+          {
+            failed_login_attempts: adm.failed_login_attempts,
+            locked_until: adm.locked_until,
+          },
+        ],
+        rowCount: 1,
+      };
     }
 
     if (
@@ -669,6 +823,15 @@ export class InMemoryControlPlaneDb implements DbPool {
         return { rows: [], rowCount: before - this.state.appCache.length };
       }
 
+      if (s === "DELETE FROM app_cache WHERE namespace <> $1") {
+        const excludedNs = String(params[0]);
+        const before = this.state.appCache.length;
+        this.state.appCache = this.state.appCache.filter(
+          (item) => item.namespace === excludedNs
+        );
+        return { rows: [], rowCount: before - this.state.appCache.length };
+      }
+
       if (s === "DELETE FROM app_cache") {
         const before = this.state.appCache.length;
         this.state.appCache = [];
@@ -870,6 +1033,41 @@ export class InMemoryControlPlaneDb implements DbPool {
       return { rows: [], rowCount: 1 };
     }
 
+    // Atomic UPDATE users failed_login_attempts / locked_until
+    if (
+      s.startsWith("UPDATE users SET failed_login_attempts = CASE") &&
+      s.includes("RETURNING failed_login_attempts, locked_until")
+    ) {
+      const [id, maxAttempts, lockoutUntilIso, nowIso] = params as [
+        string,
+        number,
+        string,
+        string,
+      ];
+      const user = this.state.users.find((u) => u.id === id);
+      if (!user) return { rows: [], rowCount: 0 };
+      const nowT = Date.parse(nowIso);
+      const prevLockedMs = user.locked_until
+        ? Date.parse(String(user.locked_until))
+        : Number.NaN;
+      const nextAttempts =
+        Number.isFinite(prevLockedMs) && prevLockedMs <= nowT
+          ? 1
+          : Number(user.failed_login_attempts) + 1;
+      user.failed_login_attempts = nextAttempts;
+      user.locked_until = nextAttempts >= maxAttempts ? lockoutUntilIso : null;
+      user.updated_at = now;
+      return {
+        rows: [
+          {
+            failed_login_attempts: user.failed_login_attempts,
+            locked_until: user.locked_until,
+          },
+        ],
+        rowCount: 1,
+      };
+    }
+
     // UPDATE users failed_login_attempts / locked_until
     if (
       s ===
@@ -955,6 +1153,24 @@ export class InMemoryControlPlaneDb implements DbPool {
       }
       user.updated_at = now;
       return { rows: [user], rowCount: 1 };
+    }
+
+    // Bulk update max_devices for all existing users
+    if (
+      s ===
+      "UPDATE users SET max_devices = $1, sync_version = sync_version + 1, updated_at = NOW() WHERE max_devices <> $1"
+    ) {
+      const nextMax = Number(params[0]);
+      let affected = 0;
+      for (const u of this.state.users) {
+        if (Number(u.max_devices) !== nextMax) {
+          u.max_devices = nextMax;
+          u.sync_version += 1;
+          u.updated_at = now;
+          affected += 1;
+        }
+      }
+      return { rows: [], rowCount: affected };
     }
 
     // Bump sync_version for single user
@@ -1102,12 +1318,18 @@ export class InMemoryControlPlaneDb implements DbPool {
         .sort(
           (a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name)
         )
-        .map((n) => ({
-          ...n,
-          assigned_count: this.state.userNodes.filter(
-            (un) => un.node_id === n.id
-          ).length,
-        }));
+        .map((n) => {
+          // Mirror SQL: ship has_wg/has_extra flags, not the config text.
+          const { wireguard_config, extra_proxies_yaml, ...rest } = n;
+          return {
+            ...rest,
+            has_wg: /\S/.test(wireguard_config ?? ""),
+            has_extra: /\S/.test(extra_proxies_yaml ?? ""),
+            assigned_count: this.state.userNodes.filter(
+              (un) => un.node_id === n.id
+            ).length,
+          };
+        });
       return { rows, rowCount: rows.length };
     }
 

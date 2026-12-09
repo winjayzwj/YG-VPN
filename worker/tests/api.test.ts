@@ -4374,6 +4374,159 @@ rules:
     );
     expect(outOfRangeRes.status).toBe(400);
   });
+
+  it("configures global default maxDevices (default 3), supports per-user override and optional bulk apply to existing users", async () => {
+    const h = makeHarness();
+    await h.req("POST", "/api/v1/admin/bootstrap-init", {
+      headers: { "X-Bootstrap-Token": h.env.ADMIN_BOOTSTRAP_TOKEN! },
+      body: {
+        username: "admin",
+        email: "admin@ygvpn.example",
+        password: "AdminPassword!1",
+      },
+    });
+    const adminLogin = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "admin",
+        password: "AdminPassword!1",
+        clientType: "web-admin",
+      },
+    });
+    const cookie = (adminLogin.headers.get("Set-Cookie") ?? "").split(";")[0]!;
+
+    // 1. Default setting is 3 and included in bootstrap & /api/v1/admin/settings
+    const initSettings = await h.req("GET", "/api/v1/admin/settings", {
+      headers: { Cookie: cookie },
+    });
+    expect(initSettings.status).toBe(200);
+    expect(initSettings.json["settings"]).toMatchObject({
+      defaultMaxDevices: 3,
+      minMaxDevices: 1,
+      maxMaxDevices: 50,
+    });
+
+    const boot1 = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(boot1.status).toBe(200);
+    expect(boot1.json["settings"]).toMatchObject({ defaultMaxDevices: 3 });
+
+    // 2. Method guard & range validation
+    expect(
+      (await h.req("POST", "/api/v1/admin/settings", {
+        headers: { Cookie: cookie },
+        body: { defaultMaxDevices: 5 },
+      })).status
+    ).toBe(405);
+    for (const bad of [0, -1, 51, 2.5, "5"]) {
+      expect(
+        (await h.req("PATCH", "/api/v1/admin/settings", {
+          headers: { Cookie: cookie },
+          body: { defaultMaxDevices: bad },
+        })).status
+      ).toBe(400);
+    }
+
+    // Create initial user without maxDevices -> inherits default 3
+    const u1Res = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "quota-u1",
+        email: "quota-u1@ygvpn.example",
+        password: "UserPass!1",
+      },
+    });
+    expect(u1Res.status).toBe(201);
+    expect((u1Res.json["account"] as Record<string, unknown>)["maxDevices"]).toBe(3);
+
+    // 3. Update global default to 5 WITHOUT applying to existing users
+    const upd1 = await h.req("PATCH", "/api/v1/admin/settings", {
+      headers: { Cookie: cookie },
+      body: { defaultMaxDevices: 5, applyToExistingUsers: false },
+    });
+    expect(upd1.status).toBe(200);
+    expect(upd1.json["settings"]).toMatchObject({
+      defaultMaxDevices: 5,
+      updatedBy: "admin",
+    });
+    expect(upd1.json["affectedUsers"]).toBe(0);
+
+    // New user without maxDevices inherits updated default 5; explicit override still works
+    const u2Res = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "quota-u2",
+        email: "quota-u2@ygvpn.example",
+        password: "UserPass!2",
+      },
+    });
+    expect(u2Res.status).toBe(201);
+    expect((u2Res.json["account"] as Record<string, unknown>)["maxDevices"]).toBe(5);
+
+    const u3Res = await h.req("POST", "/api/v1/admin/accounts", {
+      headers: { Cookie: cookie },
+      body: {
+        username: "quota-u3",
+        email: "quota-u3@ygvpn.example",
+        password: "UserPass!3",
+        maxDevices: 2,
+      },
+    });
+    expect(u3Res.status).toBe(201);
+    expect((u3Res.json["account"] as Record<string, unknown>)["maxDevices"]).toBe(2);
+
+    // Log in u1 on 1 device to verify client sync reflects bulk update later
+    const u1Login = await h.req("POST", "/api/v1/auth/login", {
+      body: {
+        identifier: "quota-u1",
+        password: "UserPass!1",
+        clientType: "macos",
+        deviceFingerprint: "fp-quota-u1-1",
+      },
+    });
+    expect(u1Login.status).toBe(200);
+    const u1Token = String(u1Login.json["accessToken"]);
+    const syncBefore = await h.req("GET", "/api/v1/client/sync", { token: u1Token });
+    expect(syncBefore.status).toBe(200);
+    expect((syncBefore.json["user"] as Record<string, unknown>)["maxDevices"]).toBe(3);
+
+    // 4. Update global default to 4 WITH applyToExistingUsers = true
+    const upd2 = await h.req("PATCH", "/api/v1/admin/settings", {
+      headers: { Cookie: cookie },
+      body: { defaultMaxDevices: 4, applyToExistingUsers: true },
+    });
+    expect(upd2.status).toBe(200);
+    expect(upd2.json["settings"]).toMatchObject({ defaultMaxDevices: 4 });
+    expect(upd2.json["affectedUsers"]).toBe(3);
+
+    // Bootstrap reflects new setting & all accounts updated to 4
+    const boot2 = await h.req("GET", "/api/v1/admin/bootstrap", {
+      headers: { Cookie: cookie },
+    });
+    expect(boot2.status).toBe(200);
+    expect(boot2.json["settings"]).toMatchObject({ defaultMaxDevices: 4 });
+    const accountsAfter = boot2.json["accounts"] as Array<Record<string, unknown>>;
+    expect(accountsAfter.map((a) => a["maxDevices"])).toEqual([4, 4, 4]);
+
+    // Client sync cache invalidated and returns updated maxDevices = 4
+    const syncAfter = await h.req("GET", "/api/v1/client/sync", { token: u1Token });
+    expect(syncAfter.status).toBe(200);
+    expect((syncAfter.json["user"] as Record<string, unknown>)["maxDevices"]).toBe(4);
+
+    // Audit log recorded admin.settings_updated with accurate details
+    const auditRes = await h.req("GET", "/api/v1/admin/audit?limit=10", {
+      headers: { Cookie: cookie },
+    });
+    const logs = auditRes.json["logs"] as Array<Record<string, unknown>>;
+    const latestSettingLog = logs.find((l) => l["action"] === "admin.settings_updated");
+    expect(latestSettingLog).toBeTruthy();
+    expect(latestSettingLog?.["detail"]).toMatchObject({
+      previousDefaultMaxDevices: 5,
+      defaultMaxDevices: 4,
+      applyToExistingUsers: true,
+      affectedUsers: 3,
+    });
+  });
 });
 
 function agentCallsCount(

@@ -344,8 +344,12 @@ export function randomHex(nBytes: number): string {
   return randomBytes(nBytes).toString("hex");
 }
 
+export function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
 export function hashRefreshToken(token: string): string {
-  return createHash("sha256").update(token, "utf8").digest("hex");
+  return sha256Hex(token);
 }
 
 export function hashSessionToken(token: string): string {

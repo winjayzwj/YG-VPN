@@ -13,6 +13,7 @@ export interface R2ReleaseObject {
   };
   customMetadata?: Record<string, string>;
   body?: ReadableStream<Uint8Array> | null;
+  range?: { offset?: number; length?: number; suffix?: number };
 }
 
 export interface R2ReleasePutOptions {
@@ -26,7 +27,7 @@ export interface R2ReleasePutOptions {
 
 export interface R2ReleaseBucket {
   head(key: string): Promise<R2ReleaseObject | null>;
-  get(key: string): Promise<R2ReleaseObject | null>;
+  get(key: string, options?: { range?: Headers }): Promise<R2ReleaseObject | null>;
   put(
     key: string,
     value:
@@ -320,6 +321,14 @@ export interface AdminNodeView {
   monthlyTraffic: NodeTrafficSummary;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AdminSystemSettingsView {
+  defaultMaxDevices: number;
+  minMaxDevices: number;
+  maxMaxDevices: number;
+  updatedBy: string;
+  updatedAt: string | null;
 }
 
 export interface AdminAccountView {
