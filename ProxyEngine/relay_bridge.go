@@ -13,7 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
+
+const udpPinRedialMinInterval = 500 * time.Millisecond
 
 type relayBridgeConfig struct {
 	Mode string `json:"mode"`
@@ -102,7 +105,7 @@ func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) err
 		if sshCfg.Host == "" && cfg.Relay != nil {
 			sshCfg = *cfg.Relay
 		}
-		endpoint, bridgeDone, stopBridge, err = setupRelayWithOptions(ctx, sshCfg, relayOptions{pinSameProcess: false})
+		endpoint, bridgeDone, stopBridge, err = setupRelayWithOptions(ctx, sshCfg, relayOptions{})
 		if err != nil {
 			return err
 		}
@@ -185,16 +188,28 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 		remoteAddr = &net.UDPAddr{IP: v4, Port: remoteAddr.Port}
 	}
 
+	dialRemote := func() (io.ReadWriteCloser, error) {
+		return net.DialUDP(network, localBind, remoteAddr)
+	}
+	return setupUDPPinBridgeWithDialer(ctx, dialRemote, udpPinRedialMinInterval)
+}
+
+func setupUDPPinBridgeWithDialer(
+	ctx context.Context,
+	dialRemote func() (io.ReadWriteCloser, error),
+	minRedialInterval time.Duration,
+) (endpoint string, done <-chan struct{}, stop func(), err error) {
 	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		return "", nil, nil, err
 	}
-	remoteConn, err := net.DialUDP(network, localBind, remoteAddr)
+	initialRemote, err := dialRemote()
 	if err != nil {
 		localConn.Close()
 		return "", nil, nil, err
 	}
 
+	upstream := newUDPPinUpstream(initialRemote, dialRemote, minRedialInterval)
 	session, cancel := context.WithCancel(ctx)
 	finished := make(chan struct{})
 	var peer atomic.Pointer[netip.AddrPort]
@@ -205,7 +220,7 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 		defer wg.Done()
 		<-session.Done()
 		localConn.Close()
-		remoteConn.Close()
+		upstream.close()
 	}()
 
 	// Local loopback (mihomo WG) -> fixed-source-port remote UDP socket.
@@ -242,9 +257,47 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 					continue
 				}
 			}
-			if _, err := remoteConn.Write(buf[:n]); err != nil {
-				if session.Err() != nil || errors.Is(err, net.ErrClosed) {
+
+			conn, ok := upstream.current()
+			if !ok {
+				return
+			}
+			if conn == nil {
+				conn, ok = upstream.redial(nil)
+				if !ok {
 					return
+				}
+				if conn == nil {
+					continue
+				}
+			}
+			if _, err := conn.Write(buf[:n]); err != nil {
+				if session.Err() != nil {
+					return
+				}
+				if isNetworkChangeUDPError(err) || errors.Is(err, net.ErrClosed) {
+					next, ok := upstream.redial(conn)
+					if !ok {
+						return
+					}
+					if next != nil {
+						if _, retryErr := next.Write(buf[:n]); retryErr != nil {
+							if session.Err() != nil {
+								return
+							}
+							if isNetworkChangeUDPError(retryErr) {
+								if _, ok := upstream.redial(next); !ok {
+									return
+								}
+								continue
+							}
+							if errors.Is(retryErr, net.ErrClosed) || isTransientUDPError(retryErr) {
+								continue
+							}
+							return
+						}
+					}
+					continue
 				}
 				if isTransientUDPError(err) {
 					continue
@@ -260,10 +313,27 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 		defer cancel()
 		buf := make([]byte, relayMaxDatagram)
 		for {
-			n, err := remoteConn.Read(buf)
+			conn, ok := upstream.waitForConn(session)
+			if !ok {
+				return
+			}
+			n, err := conn.Read(buf)
 			if err != nil {
-				if session.Err() != nil || errors.Is(err, net.ErrClosed) {
+				if session.Err() != nil {
 					return
+				}
+				if isNetworkChangeUDPError(err) {
+					if _, ok := upstream.redial(conn); !ok {
+						return
+					}
+					continue
+				}
+				if errors.Is(err, net.ErrClosed) {
+					cur, ok := upstream.current()
+					if !ok || cur == conn {
+						return
+					}
+					continue
 				}
 				if isTransientUDPError(err) {
 					continue
@@ -303,10 +373,146 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 	return localConn.LocalAddr().String(), finished, stop, nil
 }
 
+type udpPinUpstream struct {
+	redialMu    sync.Mutex
+	mu          sync.Mutex
+	conn        io.ReadWriteCloser
+	dial        func() (io.ReadWriteCloser, error)
+	minInterval time.Duration
+	lastAttempt time.Time
+	closed      bool
+	changed     chan struct{}
+}
+
+func newUDPPinUpstream(
+	initial io.ReadWriteCloser,
+	dial func() (io.ReadWriteCloser, error),
+	minInterval time.Duration,
+) *udpPinUpstream {
+	return &udpPinUpstream{
+		conn:        initial,
+		dial:        dial,
+		minInterval: minInterval,
+		changed:     make(chan struct{}),
+	}
+}
+
+func (u *udpPinUpstream) notifyLocked() {
+	close(u.changed)
+	u.changed = make(chan struct{})
+}
+
+func (u *udpPinUpstream) close() {
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return
+	}
+	u.closed = true
+	conn := u.conn
+	u.conn = nil
+	u.notifyLocked()
+	u.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
+}
+
+func (u *udpPinUpstream) current() (io.ReadWriteCloser, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.conn, !u.closed
+}
+
+func (u *udpPinUpstream) waitForConn(ctx context.Context) (io.ReadWriteCloser, bool) {
+	for {
+		u.mu.Lock()
+		if u.closed {
+			u.mu.Unlock()
+			return nil, false
+		}
+		if u.conn != nil {
+			conn := u.conn
+			u.mu.Unlock()
+			return conn, true
+		}
+		ch := u.changed
+		u.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-ch:
+		}
+	}
+}
+
+func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
+	u.redialMu.Lock()
+	defer u.redialMu.Unlock()
+
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		return nil, false
+	}
+	if u.conn != nil && u.conn != failed {
+		conn := u.conn
+		u.mu.Unlock()
+		return conn, true
+	}
+
+	var old io.ReadWriteCloser
+	if u.conn != nil && u.conn == failed {
+		old = u.conn
+		u.conn = nil
+		u.notifyLocked()
+	}
+
+	now := time.Now()
+	throttled := !u.lastAttempt.IsZero() && now.Sub(u.lastAttempt) < u.minInterval
+	if !throttled {
+		u.lastAttempt = now
+	}
+	u.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+	if throttled {
+		return nil, true
+	}
+
+	next, err := u.dial()
+	if err != nil {
+		u.mu.Lock()
+		open := !u.closed
+		u.mu.Unlock()
+		return nil, open
+	}
+
+	u.mu.Lock()
+	if u.closed {
+		u.mu.Unlock()
+		_ = next.Close()
+		return nil, false
+	}
+	u.conn = next
+	u.notifyLocked()
+	u.mu.Unlock()
+	return next, true
+}
+
+func isNetworkChangeUDPError(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
 func isTransientUDPError(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EHOSTUNREACH) ||
-		errors.Is(err, syscall.ENETUNREACH) ||
 		errors.Is(err, syscall.ENOBUFS) ||
-		errors.Is(err, syscall.EAGAIN)
+		errors.Is(err, syscall.EAGAIN) ||
+		isNetworkChangeUDPError(err)
 }

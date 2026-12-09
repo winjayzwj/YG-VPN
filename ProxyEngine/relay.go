@@ -16,8 +16,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 type relayConfig struct {
@@ -29,7 +27,7 @@ type relayConfig struct {
 }
 
 const (
-	relayMaxDatagram      = 65507             // IPv4 UDP payload limit
+	relayMaxDatagram      = 65507                   // IPv4 UDP payload limit
 	relayReady            = "YG-WG-RELAY/1 READY\n" // stderr only
 	defaultRelaySSHPort   = 22
 	defaultRelayStartWait = 30 * time.Second
@@ -40,13 +38,7 @@ var (
 	relaySSHBinary   = "/usr/bin/ssh"
 )
 
-type relayPeer struct {
-	addr netip.AddrPort
-	fd   int
-}
-
 type relayOptions struct {
-	pinSameProcess bool
 	startupTimeout time.Duration
 }
 
@@ -68,8 +60,15 @@ func validateRelayConfig(cfg relayConfig) (host string, port int, err error) {
 	}
 	for _, path := range []string{cfg.IdentityFile, cfg.KnownHostsFile} {
 		// ssh_config expands environment variables and percent tokens even in quotes.
-		if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n\"\\%$") || hasControlChars(path) {
+		if !filepath.IsAbs(path) || strings.HasSuffix(path, "/") ||
+			strings.HasPrefix(path, " ") || strings.HasSuffix(path, " ") ||
+			strings.ContainsAny(path, "\x00\r\n\"'\\%$") || hasControlChars(path) {
 			return "", 0, errors.New("invalid SSH relay file path")
+		}
+		for _, seg := range strings.Split(path, "/") {
+			if seg == ".." {
+				return "", 0, errors.New("invalid SSH relay file path")
+			}
 		}
 	}
 	return host, port, nil
@@ -134,11 +133,6 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-func setupRelay(ctx context.Context, cfg relayConfig) (endpoint string, stop func(), err error) {
-	endpoint, _, stop, err = setupRelayWithOptions(ctx, cfg, relayOptions{pinSameProcess: true})
-	return endpoint, stop, err
-}
-
 func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptions) (endpoint string, done <-chan struct{}, stop func(), err error) {
 	host, port, err := validateRelayConfig(cfg)
 	if err != nil {
@@ -173,13 +167,13 @@ func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptio
 	}
 
 	ready, finished := make(chan struct{}), make(chan struct{})
-	var peer atomic.Pointer[relayPeer]
+	var peer atomic.Pointer[netip.AddrPort]
 	var workers sync.WaitGroup
 	workers.Add(4)
 	go func() {
 		defer workers.Done()
 		defer cancel()
-		relayUpload(udp, pipes[0], &peer, opts.pinSameProcess)
+		relayUpload(udp, pipes[0], &peer)
 	}()
 	go func() {
 		defer workers.Done()
@@ -207,9 +201,6 @@ func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptio
 		_ = cmd.Wait()
 		cancel()
 		workers.Wait()
-		if pinned := peer.Load(); pinned != nil && pinned.fd >= 0 {
-			unix.Close(pinned.fd)
-		}
 		close(finished)
 	}()
 	stop = func() { cancel(); <-finished }
@@ -260,47 +251,11 @@ func relayStartSSH(cmd *exec.Cmd) (parent [3]*os.File, err error) {
 	return parent, nil
 }
 
-// Pin the process-owned WireGuard socket for this session. Holding the duplicate
-// prevents another process reclaiming the port even if WireGuard closes first.
-func relayPinSocket(port uint16) int {
-	dir, err := os.Open("/dev/fd")
-	if err != nil {
-		return -1
-	}
-	defer dir.Close()
-	names, err := dir.Readdirnames(-1)
-	if err != nil {
-		return -1
-	}
-	for _, name := range names {
-		fd, err := strconv.Atoi(name)
-		if err != nil {
-			continue
-		}
-		dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
-		if err != nil {
-			continue
-		}
-		addr, _ := unix.Getsockname(dup)
-		v4, ok := addr.(*unix.SockaddrInet4)
-		if ok && v4.Port == int(port) && (v4.Addr == [4]byte{} || v4.Addr == [4]byte{127, 0, 0, 1}) {
-			kind, e1 := unix.GetsockoptInt(dup, unix.SOL_SOCKET, unix.SO_TYPE)
-			reusePort, e2 := unix.GetsockoptInt(dup, unix.SOL_SOCKET, unix.SO_REUSEPORT)
-			reuseAddr, e3 := unix.GetsockoptInt(dup, unix.SOL_SOCKET, unix.SO_REUSEADDR)
-			if e1 == nil && kind == unix.SOCK_DGRAM && e2 == nil && reusePort == 0 && e3 == nil && reuseAddr == 0 {
-				return dup
-			}
-		}
-		unix.Close(dup)
-	}
-	return -1
-}
-
 func isWireGuardInitiation(pkt []byte) bool {
 	return len(pkt) == 148 && binary.LittleEndian.Uint32(pkt[:4]) == 1
 }
 
-func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[relayPeer], pinSameProcess bool) {
+func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[netip.AddrPort]) {
 	buf := make([]byte, 2+relayMaxDatagram+1)
 	local := udp.LocalAddr().(*net.UDPAddr).AddrPort()
 	var pinned netip.AddrPort
@@ -318,21 +273,15 @@ func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[relayPeer
 			if !isInit {
 				continue
 			}
-			fd := -1
-			if pinSameProcess {
-				fd = relayPinSocket(from.Port())
-				if fd < 0 {
-					continue
-				}
-			}
 			pinned = from
-			peer.Store(&relayPeer{addr: from, fd: fd})
+			cp := from
+			peer.Store(&cp)
 		} else if from != pinned {
-			// When relaying for an external WireGuard process (relay-bridge), allow
-			// switching to a fresh initiator socket on loopback after a reload.
-			if !pinSameProcess && isInit {
+			// Allow switching to a fresh initiator socket on loopback after a reload.
+			if isInit {
 				pinned = from
-				peer.Store(&relayPeer{addr: from, fd: -1})
+				cp := from
+				peer.Store(&cp)
 			} else {
 				continue
 			}
@@ -344,7 +293,7 @@ func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[relayPeer
 	}
 }
 
-func relayDownload(src io.Reader, udp *net.UDPConn, peer *atomic.Pointer[relayPeer]) {
+func relayDownload(src io.Reader, udp *net.UDPConn, peer *atomic.Pointer[netip.AddrPort]) {
 	var header [2]byte
 	buf := make([]byte, relayMaxDatagram)
 	for {
@@ -359,7 +308,7 @@ func relayDownload(src io.Reader, udp *net.UDPConn, peer *atomic.Pointer[relayPe
 			return
 		}
 		if pinned := peer.Load(); pinned != nil {
-			if _, err := udp.WriteToUDPAddrPort(buf[:n], pinned.addr); err != nil {
+			if _, err := udp.WriteToUDPAddrPort(buf[:n], *pinned); err != nil {
 				return
 			}
 		}

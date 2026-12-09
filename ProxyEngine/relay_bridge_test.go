@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -13,6 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -468,5 +472,371 @@ func TestRelayBridgeInvalidConfigs(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil (stdout=%q)", tc.name, out.String())
 			}
 		})
+	}
+}
+
+func TestIsNetworkChangeUDPError(t *testing.T) {
+	wrapOp := func(errno syscall.Errno) error {
+		return &net.OpError{
+			Op:  "write",
+			Net: "udp",
+			Err: &os.SyscallError{Syscall: "write", Err: errno},
+		}
+	}
+
+	wantTrue := []struct {
+		name string
+		err  error
+	}{
+		{"ENETUNREACH", wrapOp(syscall.ENETUNREACH)},
+		{"EHOSTUNREACH", wrapOp(syscall.EHOSTUNREACH)},
+		{"ENETDOWN", wrapOp(syscall.ENETDOWN)},
+		{"EADDRNOTAVAIL", wrapOp(syscall.EADDRNOTAVAIL)},
+		{"bare ENETUNREACH", syscall.ENETUNREACH},
+	}
+	for _, tc := range wantTrue {
+		if !isNetworkChangeUDPError(tc.err) {
+			t.Fatalf("isNetworkChangeUDPError(%s) = false, want true", tc.name)
+		}
+		if !isTransientUDPError(tc.err) {
+			t.Fatalf("isTransientUDPError(%s) = false, want true", tc.name)
+		}
+	}
+
+	wantFalse := []struct {
+		name string
+		err  error
+	}{
+		{"nil", nil},
+		{"ECONNREFUSED", wrapOp(syscall.ECONNREFUSED)},
+		{"ENOBUFS", wrapOp(syscall.ENOBUFS)},
+		{"EAGAIN", wrapOp(syscall.EAGAIN)},
+		{"EINVAL", wrapOp(syscall.EINVAL)},
+		{"generic", errors.New("boom")},
+	}
+	for _, tc := range wantFalse {
+		if isNetworkChangeUDPError(tc.err) {
+			t.Fatalf("isNetworkChangeUDPError(%s) = true, want false", tc.name)
+		}
+	}
+}
+
+type faultyUDPConn struct {
+	inner    *net.UDPConn
+	closed   atomic.Bool
+	writeErr atomic.Pointer[error]
+	readErr  atomic.Pointer[error]
+}
+
+func (f *faultyUDPConn) Write(b []byte) (int, error) {
+	if ep := f.writeErr.Swap(nil); ep != nil {
+		return 0, *ep
+	}
+	return f.inner.Write(b)
+}
+
+func (f *faultyUDPConn) Read(b []byte) (int, error) {
+	if ep := f.readErr.Swap(nil); ep != nil {
+		return 0, *ep
+	}
+	n, err := f.inner.Read(b)
+	if ep := f.readErr.Swap(nil); ep != nil {
+		return 0, *ep
+	}
+	return n, err
+}
+
+func (f *faultyUDPConn) Close() error {
+	f.closed.Store(true)
+	return f.inner.Close()
+}
+
+func (f *faultyUDPConn) injectWriteErr(err error) {
+	f.writeErr.Store(&err)
+}
+
+func (f *faultyUDPConn) injectReadErr(err error) {
+	f.readErr.Store(&err)
+	_ = f.inner.SetReadDeadline(time.Now())
+}
+
+func TestUDPPinBridgeRedialsOnNetworkChange(t *testing.T) {
+	remoteEcho, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen remote echo: %v", err)
+	}
+	defer remoteEcho.Close()
+	remoteAddr := remoteEcho.LocalAddr().(*net.UDPAddr)
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, err := remoteEcho.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			reply := append([]byte("ECHO:"), buf[:n]...)
+			_, _ = remoteEcho.WriteToUDP(reply, from)
+		}
+	}()
+
+	listenPort := allocFreeUDPPort(t, "udp4", "127.0.0.1")
+	localBind := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: listenPort}
+
+	var (
+		mu       sync.Mutex
+		conns    []*faultyUDPConn
+		dialFail error
+	)
+	var dialAttempts atomic.Int32
+	dialedCh := make(chan int, 16)
+	dialFailedCh := make(chan int, 16)
+
+	dialRemote := func() (io.ReadWriteCloser, error) {
+		attempt := int(dialAttempts.Add(1))
+		mu.Lock()
+		failErr := dialFail
+		mu.Unlock()
+		if failErr != nil {
+			dialFailedCh <- attempt
+			return nil, failErr
+		}
+		raw, err := net.DialUDP("udp4", localBind, remoteAddr)
+		if err != nil {
+			return nil, err
+		}
+		fc := &faultyUDPConn{inner: raw}
+		mu.Lock()
+		conns = append(conns, fc)
+		mu.Unlock()
+		dialedCh <- attempt
+		return fc, nil
+	}
+
+	const minInterval = 120 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	endpoint, _, stop, err := setupUDPPinBridgeWithDialer(ctx, dialRemote, minInterval)
+	if err != nil {
+		t.Fatalf("setupUDPPinBridgeWithDialer: %v", err)
+	}
+	defer stop()
+
+	// Drain initial dial notification.
+	<-dialedCh
+
+	bridgeAP := netip.MustParseAddrPort(endpoint)
+	client, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, net.UDPAddrFromAddrPort(bridgeAP))
+	if err != nil {
+		t.Fatalf("dial client: %v", err)
+	}
+	defer client.Close()
+
+	roundTrip := func(msg string) {
+		t.Helper()
+		if _, err := client.Write([]byte(msg)); err != nil {
+			t.Fatalf("client write %q: %v", msg, err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 4096)
+		n, err := client.Read(buf)
+		if err != nil {
+			t.Fatalf("client read %q: %v", msg, err)
+		}
+		if got, want := string(buf[:n]), "ECHO:"+msg; got != want {
+			t.Fatalf("reply = %q, want %q", got, want)
+		}
+	}
+
+	latestConn := func() *faultyUDPConn {
+		mu.Lock()
+		defer mu.Unlock()
+		return conns[len(conns)-1]
+	}
+
+	// 1. Baseline round-trip works before any fault.
+	roundTrip("before-change")
+	conn1 := latestConn()
+
+	// 2. Write-path ENETUNREACH closes conn1, re-dials on the same pinned port, and delivers the packet.
+	conn1.injectWriteErr(&net.OpError{
+		Op:  "write",
+		Net: "udp",
+		Err: &os.SyscallError{Syscall: "write", Err: syscall.ENETUNREACH},
+	})
+	roundTrip("after-write-enetunreach")
+	select {
+	case <-dialedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for write-path redial")
+	}
+	if !conn1.closed.Load() {
+		t.Fatal("expected conn1 to be closed after write ENETUNREACH")
+	}
+	conn2 := latestConn()
+	if conn2 == conn1 {
+		t.Fatal("expected a fresh upstream socket after write ENETUNREACH")
+	}
+
+	// 3. Read-path ENETDOWN closes conn2 and re-dials after rate-limit window.
+	time.Sleep(minInterval + 20*time.Millisecond)
+	conn2.injectReadErr(&net.OpError{
+		Op:  "read",
+		Net: "udp",
+		Err: &os.SyscallError{Syscall: "read", Err: syscall.ENETDOWN},
+	})
+	select {
+	case <-dialedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for read-path redial")
+	}
+	if !conn2.closed.Load() {
+		t.Fatal("expected conn2 to be closed after read ENETDOWN")
+	}
+	conn3 := latestConn()
+	if conn3 == conn2 {
+		t.Fatal("expected a fresh upstream socket after read ENETDOWN")
+	}
+	roundTrip("after-read-enetdown")
+
+	// 4. Offline rate-limit guard: burst writes during outage do not hot-loop redial,
+	//    and traffic recovers once network comes back after minInterval.
+	time.Sleep(minInterval + 20*time.Millisecond)
+	mu.Lock()
+	dialFail = &net.OpError{
+		Op:  "dial",
+		Net: "udp",
+		Err: &os.SyscallError{Syscall: "connect", Err: syscall.EADDRNOTAVAIL},
+	}
+	mu.Unlock()
+
+	attemptsBeforeOutage := dialAttempts.Load()
+	conn3.injectWriteErr(&net.OpError{
+		Op:  "write",
+		Net: "udp",
+		Err: &os.SyscallError{Syscall: "write", Err: syscall.EHOSTUNREACH},
+	})
+	for i := 0; i < 5; i++ {
+		if _, err := client.Write([]byte("offline-burst")); err != nil {
+			t.Fatalf("offline write %d: %v", i, err)
+		}
+	}
+	select {
+	case <-dialFailedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for outage redial attempt")
+	}
+	// Allow remaining burst datagrams to drain within the cooldown window and verify they do not trigger extra dials.
+	time.Sleep(15 * time.Millisecond)
+	if !conn3.closed.Load() {
+		t.Fatal("expected conn3 to close on EHOSTUNREACH during outage")
+	}
+	if got := dialAttempts.Load() - attemptsBeforeOutage; got != 1 {
+		t.Fatalf("redial attempts during rate-limit burst = %d, want 1", got)
+	}
+
+	// Restore network, wait out rate-limit window, and verify lazy redial + recovery.
+	mu.Lock()
+	dialFail = nil
+	mu.Unlock()
+	time.Sleep(minInterval + 20*time.Millisecond)
+	roundTrip("after-offline-recovery")
+	select {
+	case <-dialedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-outage lazy redial")
+	}
+
+	// 5. Stopping the bridge releases the pinned listenPort cleanly.
+	stop()
+	rebind, err := net.ListenUDP("udp4", localBind)
+	if err != nil {
+		t.Fatalf("pinned listenPort %d not released after stop: %v", listenPort, err)
+	}
+	rebind.Close()
+}
+
+type stubRWC struct {
+	closed atomic.Bool
+}
+
+func (s *stubRWC) Read([]byte) (int, error)    { return 0, io.EOF }
+func (s *stubRWC) Write(b []byte) (int, error) { return len(b), nil }
+func (s *stubRWC) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestUDPPinUpstreamRedialCooldownConsistency(t *testing.T) {
+	const minInterval = 60 * time.Millisecond
+	conn1 := &stubRWC{}
+	conn2 := &stubRWC{}
+	conn3 := &stubRWC{}
+	pool := []*stubRWC{conn2, conn3}
+	var dialCalls atomic.Int32
+
+	u := newUDPPinUpstream(conn1, func() (io.ReadWriteCloser, error) {
+		idx := int(dialCalls.Add(1)) - 1
+		if idx < len(pool) {
+			return pool[idx], nil
+		}
+		return nil, errors.New("unexpected extra dial")
+	}, minInterval)
+	defer u.close()
+
+	// 1. First redial succeeds and enters cooldown.
+	got, ok := u.redial(conn1)
+	if !ok || got != conn2 {
+		t.Fatalf("first redial = (%v, %v), want (conn2, true)", got, ok)
+	}
+	if !conn1.closed.Load() {
+		t.Fatal("expected conn1 to be closed on first redial")
+	}
+
+	// 2. Second failure during cooldown closes conn2, clears current conn, and skips dial.
+	got, ok = u.redial(conn2)
+	if !ok || got != nil {
+		t.Fatalf("cooldown redial = (%v, %v), want (nil, true)", got, ok)
+	}
+	if !conn2.closed.Load() {
+		t.Fatal("expected conn2 to be closed when evicted during cooldown")
+	}
+	if cur, open := u.current(); !open || cur != nil {
+		t.Fatalf("current during cooldown = (%v, %v), want (nil, true)", cur, open)
+	}
+	if calls := dialCalls.Load(); calls != 1 {
+		t.Fatalf("dialCalls during cooldown = %d, want 1", calls)
+	}
+
+	// 3. waitForConn blocks while conn is nil and wakes with conn3 after cooldown expires.
+	waitCh := make(chan io.ReadWriteCloser, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		c, _ := u.waitForConn(ctx)
+		waitCh <- c
+	}()
+	select {
+	case c := <-waitCh:
+		t.Fatalf("waitForConn returned early during cooldown: %v", c)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	time.Sleep(minInterval)
+	got, ok = u.redial(nil)
+	if !ok || got != conn3 {
+		t.Fatalf("post-cooldown redial = (%v, %v), want (conn3, true)", got, ok)
+	}
+	select {
+	case c := <-waitCh:
+		if c != conn3 {
+			t.Fatalf("waitForConn returned %v, want conn3", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for waitForConn wakeup")
+	}
+	if calls := dialCalls.Load(); calls != 2 {
+		t.Fatalf("dialCalls after recovery = %d, want 2", calls)
 	}
 }

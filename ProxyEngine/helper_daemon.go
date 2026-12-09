@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,15 +25,17 @@ import (
 
 const (
 	helperDefaultSocketPath        = "/var/run/com.winjay.personalvpn.helper.sock"
-	helperDefaultProxySnapshotPath = "/var/run/com.winjay.personalvpn.helper-proxy.json"
-	helperProtocolVersion          = "1"
-	helperInstalledAppExec  = "/Applications/YG VPN.app/Contents/MacOS/YG VPN"
-	helperAppExecSuffix     = "/YG VPN.app/Contents/MacOS/YG VPN"
-	helperMihomoSuffix      = "/YG VPN.app/Contents/MacOS/yg-mihomo"
-	helperMaxRequestBytes   = 64 << 10
-	helperMaxUnixPathBytes  = 103
-	helperConnReadTimeout   = 5 * time.Second
-	helperConnWriteTimeout  = 5 * time.Second
+	helperDefaultProxySnapshotPath = "/var/db/com.winjay.personalvpn.helper-proxy.json"
+	helperLegacyProxySnapshotPath  = "/var/run/com.winjay.personalvpn.helper-proxy.json"
+	helperProtocolVersion          = "2"
+	helperCallerBundleID           = "com.winjay.personalvpn"
+	helperInstalledAppExec         = "/Applications/YG VPN.app/Contents/MacOS/YG VPN"
+	helperAppExecSuffix            = "/YG VPN.app/Contents/MacOS/YG VPN"
+	helperMihomoSuffix             = "/YG VPN.app/Contents/MacOS/yg-mihomo"
+	helperMaxRequestBytes          = 64 << 10
+	helperMaxUnixPathBytes         = 103
+	helperConnReadTimeout          = 5 * time.Second
+	helperConnWriteTimeout         = 5 * time.Second
 )
 
 type peerCredentials struct {
@@ -69,8 +72,10 @@ type helperOptions struct {
 	PeerCreds           func(*net.UnixConn) (peerCredentials, error)
 	LookupHomeDir       func(uid uint32) (string, error)
 	ValidateCaller      func(creds peerCredentials, callerHome string) error
+	VerifyCodeSign      func(targetPath, expectedIdentifier string) error
 	ProcessAlive        func(pid int) bool
 	ProcessExecPath     func(pid int) (string, error)
+	WaitProcessExit     func(ctx context.Context, pid int) (exited bool, supported bool)
 	WatchdogInterval    time.Duration
 	StopTimeout         time.Duration
 	ControlReadyTimeout time.Duration
@@ -116,24 +121,31 @@ type managedServiceProxy struct {
 	Original         macServiceProxyState `json:"original"`
 	WrittenHTTPPort  int                  `json:"writtenHttpPort"`
 	WrittenSOCKSPort int                  `json:"writtenSocksPort"`
+	Partial          bool                 `json:"partial,omitempty"`
 }
 
 type persistedProxySnapshot struct {
-	Version  int                            `json:"version"`
-	Services map[string]managedServiceProxy `json:"services"`
+	Version       int                            `json:"version"`
+	OwnerPid      int                            `json:"ownerPid,omitempty"`
+	OwnerExecPath string                         `json:"ownerExecPath,omitempty"`
+	Services      map[string]managedServiceProxy `json:"services"`
 }
 
 type helperServer struct {
 	opts      helperOptions
 	daemonCtx context.Context
 
-	opMu             sync.Mutex
-	stateMu          sync.RWMutex
-	nextGen          uint64
-	current          *managedMihomo
-	proxySnapshots   map[string]managedServiceProxy
-	proxyGen         uint64
-	proxyWatchCancel context.CancelFunc
+	procMu                sync.Mutex
+	proxyMu               sync.Mutex
+	stateMu               sync.RWMutex
+	nextGen               uint64
+	current               *managedMihomo
+	proxySnapshots        map[string]managedServiceProxy
+	proxyOwnerPid         int
+	proxyOwnerExecPath    string
+	proxyLoadedFromLegacy bool
+	proxyGen              uint64
+	proxyWatchCancel      context.CancelFunc
 }
 
 type validatedStartPaths struct {
@@ -181,9 +193,10 @@ func defaultHelperOptions() helperOptions {
 		ProxySnapshotPath:   helperDefaultProxySnapshotPath,
 		PeerCreds:           peerCredentialsFromConn,
 		LookupHomeDir:       lookupUserHomeDir,
-		ValidateCaller:      validateCallerApp,
+		VerifyCodeSign:      verifyCodeSign,
 		ProcessAlive:        processAlive,
 		ProcessExecPath:     procPIDPath,
+		WaitProcessExit:     waitProcessExit,
 		WatchdogInterval:    1 * time.Second,
 		StopTimeout:         5 * time.Second,
 		ControlReadyTimeout: 5 * time.Second,
@@ -237,11 +250,15 @@ func newHelperServer(ctx context.Context, opts helperOptions) *helperServer {
 	if opts.LookupHomeDir == nil {
 		opts.LookupHomeDir = def.LookupHomeDir
 	}
-	if opts.ValidateCaller == nil {
-		opts.ValidateCaller = def.ValidateCaller
+	if opts.VerifyCodeSign == nil {
+		opts.VerifyCodeSign = def.VerifyCodeSign
 	}
+	opts.VerifyCodeSign = newCodeSignCache(opts.VerifyCodeSign)
 	if opts.ProcessAlive == nil {
 		opts.ProcessAlive = def.ProcessAlive
+		if opts.WaitProcessExit == nil {
+			opts.WaitProcessExit = def.WaitProcessExit
+		}
 	}
 	if opts.WatchdogInterval <= 0 {
 		opts.WatchdogInterval = def.WatchdogInterval
@@ -258,10 +275,14 @@ func newHelperServer(ctx context.Context, opts helperOptions) *helperServer {
 	if opts.LoopbackPortAlive == nil {
 		opts.LoopbackPortAlive = def.LoopbackPortAlive
 	}
+	loaded, fromLegacy := loadProxySnapshots(opts.ProxySnapshotPath)
 	return &helperServer{
-		opts:           opts,
-		daemonCtx:      ctx,
-		proxySnapshots: loadProxySnapshots(opts.ProxySnapshotPath),
+		opts:                  opts,
+		daemonCtx:             ctx,
+		proxySnapshots:        loaded.Services,
+		proxyOwnerPid:         loaded.OwnerPid,
+		proxyOwnerExecPath:    loaded.OwnerExecPath,
+		proxyLoadedFromLegacy: fromLegacy,
 	}
 }
 
@@ -269,15 +290,19 @@ func (s *helperServer) serve(ctx context.Context) error {
 	if len(s.opts.SocketPath) == 0 || len(s.opts.SocketPath) > helperMaxUnixPathBytes {
 		return errors.New("invalid helper socket path")
 	}
+	s.reconcilePersistedProxySnapshots()
 	if err := removeStaleSocket(s.opts.SocketPath); err != nil {
+		s.stopProxyWatchdog()
 		return err
 	}
 	ln, err := net.Listen("unix", s.opts.SocketPath)
 	if err != nil {
+		s.stopProxyWatchdog()
 		return err
 	}
 	if err := os.Chmod(s.opts.SocketPath, 0o666); err != nil {
 		ln.Close()
+		s.stopProxyWatchdog()
 		_ = removeStaleSocket(s.opts.SocketPath)
 		return err
 	}
@@ -329,8 +354,14 @@ func (s *helperServer) handleConn(conn *net.UnixConn) {
 		s.writeResponse(conn, helperResponse{OK: false, Error: "cannot resolve caller home directory"})
 		return
 	}
-	if err := s.opts.ValidateCaller(creds, callerHome); err != nil {
-		s.writeResponse(conn, helperResponse{OK: false, Error: "unauthorized caller: " + err.Error()})
+	var validateErr error
+	if s.opts.ValidateCaller != nil {
+		validateErr = s.opts.ValidateCaller(creds, callerHome)
+	} else {
+		validateErr = validateCallerAppWithVerifier(creds, callerHome, s.opts.VerifyCodeSign)
+	}
+	if validateErr != nil {
+		s.writeResponse(conn, helperResponse{OK: false, Error: "unauthorized caller: " + validateErr.Error()})
 		return
 	}
 
@@ -451,10 +482,10 @@ func (s *helperServer) dispatch(req helperRequest, creds peerCredentials, caller
 }
 
 func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, callerHome string) helperResponse {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
 
-	paths, err := validateStartPaths(req, creds, callerHome)
+	paths, err := validateStartPathsWithVerifier(req, creds, callerHome, s.opts.VerifyCodeSign)
 	if err != nil {
 		return s.errorResponse(err.Error())
 	}
@@ -572,29 +603,81 @@ func (s *helperServer) waitAndSecureControlSocket(proc *managedMihomo, creds pee
 	}
 }
 
-func (s *helperServer) watchOwner(ctx context.Context, proc *managedMihomo) {
+type processExitCheckKey struct{}
+
+func withProcessExitCheck(ctx context.Context, check func() bool) context.Context {
+	return context.WithValue(ctx, processExitCheckKey{}, check)
+}
+
+func processExitCheckFromContext(ctx context.Context) func() bool {
+	if ctx == nil {
+		return nil
+	}
+	check, _ := ctx.Value(processExitCheckKey{}).(func() bool)
+	return check
+}
+
+func (s *helperServer) waitForOwnerExit(ctx context.Context, pid int, execPath string) bool {
+	if !s.pidStillMatches(pid, execPath) {
+		return true
+	}
+	if s.opts.WaitProcessExit != nil {
+		checkCtx := withProcessExitCheck(ctx, func() bool {
+			return s.pidStillMatches(pid, execPath)
+		})
+		exited, supported := s.opts.WaitProcessExit(checkCtx, pid)
+		if supported {
+			if exited {
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			if !s.pidStillMatches(pid, execPath) {
+				return true
+			}
+		}
+	}
 	ticker := time.NewTicker(s.opts.WatchdogInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-proc.done:
-			return
+			return false
 		case <-ticker.C:
-			if !s.ownerStillMatches(proc) {
-				s.stopByGeneration(proc.gen)
-				return
+			if !s.pidStillMatches(pid, execPath) {
+				return true
 			}
 		}
 	}
 }
 
-func (s *helperServer) ownerStillMatches(proc *managedMihomo) bool {
-	return s.pidStillMatches(proc.ownerPid, proc.ownerExecPath)
+func (s *helperServer) watchOwner(ctx context.Context, proc *managedMihomo) {
+	watchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-proc.done:
+			cancel()
+		case <-watchCtx.Done():
+		}
+	}()
+	if s.waitForOwnerExit(watchCtx, proc.ownerPid, proc.ownerExecPath) {
+		select {
+		case <-proc.done:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
+		s.stopByGeneration(proc.gen)
+	}
 }
 
 func (s *helperServer) pidStillMatches(pid int, expectedExecPath string) bool {
+	if pid <= 0 {
+		return false
+	}
 	if !s.opts.ProcessAlive(pid) {
 		return false
 	}
@@ -611,24 +694,62 @@ func (s *helperServer) pidStillMatches(pid int, expectedExecPath string) bool {
 }
 
 func (s *helperServer) watchProxyOwner(ctx context.Context, gen uint64, ownerPid int, ownerExecPath string) {
-	ticker := time.NewTicker(s.opts.WatchdogInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if !s.pidStillMatches(ownerPid, ownerExecPath) {
-				s.clearSystemProxyByGen(gen)
-				return
-			}
-		}
+	if s.waitForOwnerExit(ctx, ownerPid, ownerExecPath) {
+		s.clearSystemProxyByGen(gen)
 	}
 }
 
+func (s *helperServer) startProxyWatchdogLocked(ownerPid int, ownerExecPath string) {
+	s.proxyGen++
+	gen := s.proxyGen
+	if s.proxyWatchCancel != nil {
+		s.proxyWatchCancel()
+		s.proxyWatchCancel = nil
+	}
+	if ownerPid > 0 {
+		parentCtx := s.daemonCtx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		watchCtx, cancel := context.WithCancel(parentCtx)
+		s.proxyWatchCancel = cancel
+		go s.watchProxyOwner(watchCtx, gen, ownerPid, ownerExecPath)
+	}
+}
+
+func (s *helperServer) stopProxyWatchdog() {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if s.proxyWatchCancel != nil {
+		s.proxyWatchCancel()
+		s.proxyWatchCancel = nil
+	}
+}
+
+func (s *helperServer) reconcilePersistedProxySnapshots() {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+
+	if len(s.proxySnapshots) == 0 {
+		if strings.TrimSpace(s.opts.ProxySnapshotPath) == helperDefaultProxySnapshotPath {
+			removeRegularFileIfSafe(helperLegacyProxySnapshotPath)
+		}
+		return
+	}
+	if s.proxyOwnerPid <= 0 || !s.pidStillMatches(s.proxyOwnerPid, s.proxyOwnerExecPath) {
+		_ = s.clearSystemProxyLocked()
+		return
+	}
+	if s.proxyLoadedFromLegacy {
+		s.saveProxySnapshotsLocked(s.proxySnapshots, s.proxyOwnerPid, s.proxyOwnerExecPath)
+		s.proxyLoadedFromLegacy = false
+	}
+	s.startProxyWatchdogLocked(s.proxyOwnerPid, s.proxyOwnerExecPath)
+}
+
 func (s *helperServer) clearSystemProxyByGen(gen uint64) {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
 	if s.proxyGen != gen || len(s.proxySnapshots) == 0 {
 		return
 	}
@@ -636,15 +757,23 @@ func (s *helperServer) clearSystemProxyByGen(gen uint64) {
 }
 
 func (s *helperServer) stopByGeneration(gen uint64) {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.procMu.Lock()
 	s.stateMu.RLock()
 	cur := s.current
 	s.stateMu.RUnlock()
 	if cur == nil || cur.gen != gen {
+		s.procMu.Unlock()
 		return
 	}
+	ownerPid := cur.ownerPid
 	s.stopCurrentLocked()
+	s.procMu.Unlock()
+
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if s.proxyOwnerPid != 0 && ownerPid != 0 && s.proxyOwnerPid != ownerPid && s.pidStillMatches(s.proxyOwnerPid, s.proxyOwnerExecPath) {
+		return
+	}
 	_ = s.clearSystemProxyLocked()
 }
 
@@ -652,8 +781,8 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredent
 	if httpPort < 1 || httpPort > 65535 || socksPort < 1 || socksPort > 65535 {
 		return errors.New("system proxy ports must be in 1..65535")
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
 	services := s.activeMacNetworkServices()
 	if len(services) == 0 {
 		return errors.New("no active network service found")
@@ -663,44 +792,113 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredent
 	for svc, prev := range s.proxySnapshots {
 		nextSnapshots[svc] = prev
 	}
-	applied := 0
-	var lastErr error
-	for _, svc := range services {
-		live := s.readServiceProxyState(svc)
+	type plannedService struct {
+		name    string
+		orig    macServiceProxyState
+		prev    managedServiceProxy
+		hadPrev bool
+		cmds    [][]string
+	}
+	hp, sp := strconv.Itoa(httpPort), strconv.Itoa(socksPort)
+	lives, liveErrs := s.readServicesProxy(services,
+		"-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy",
+		"-getautoproxyurl", "-getproxyautodiscovery", "-getproxybypassdomains")
+	planned := make([]plannedService, 0, len(services))
+	pending := false
+	for i, svc := range services {
+		live := lives[i]
+		prev, hadPrev := s.proxySnapshots[svc]
 		var orig macServiceProxyState
-		if prev, ok := s.proxySnapshots[svc]; ok && serviceOwnedByYG(live, prev.WrittenHTTPPort, prev.WrittenSOCKSPort) {
-			// Preserve the true pre-takeover owner (e.g., Clash 7890) across YG port updates.
+		if hadPrev && (serviceOwnedByYG(live, prev.WrittenHTTPPort, prev.WrittenSOCKSPort) || (prev.Partial && !serviceTakenOverByThirdParty(live, prev))) {
+			// Preserve the true pre-takeover owner (e.g., Clash 7890 / PAC) across YG port updates or partial-write retries.
 			orig = prev.Original
 		} else {
 			orig = s.sanitizeServiceProxyState(live)
 		}
-		cmds := [][]string{
-			{"-setautoproxystate", svc, "off"},
-			{"-setproxyautodiscovery", svc, "off"},
-			{"-setwebproxy", svc, "127.0.0.1", strconv.Itoa(httpPort)},
-			{"-setsecurewebproxy", svc, "127.0.0.1", strconv.Itoa(httpPort)},
-			{"-setsocksfirewallproxy", svc, "127.0.0.1", strconv.Itoa(socksPort)},
-			{"-setwebproxystate", svc, "on"},
-			{"-setsecurewebproxystate", svc, "on"},
-			{"-setsocksfirewallproxystate", svc, "on"},
-			append([]string{"-setproxybypassdomains", svc}, bypass...),
-		}
-		svcOK := true
-		for _, args := range cmds {
-			if _, err := s.opts.RunNetworkSetup(args...); err != nil {
-				lastErr = err
-				svcOK = false
-				break
+		// Diff-skip: only write items whose live value differs; a failed read disables skipping.
+		known := liveErrs[i] == nil
+		var cmds [][]string
+		add := func(already bool, args ...string) {
+			if !known || !already {
+				cmds = append(cmds, args)
 			}
 		}
-		if svcOK {
+		add(!live.AutoProxyEnabled, "-setautoproxystate", svc, "off")
+		add(!live.AutoDiscoveryOn, "-setproxyautodiscovery", svc, "off")
+		add(live.Web.Server == "127.0.0.1" && live.Web.Port == httpPort, "-setwebproxy", svc, "127.0.0.1", hp)
+		add(live.SecureWeb.Server == "127.0.0.1" && live.SecureWeb.Port == httpPort, "-setsecurewebproxy", svc, "127.0.0.1", hp)
+		add(live.SOCKS.Server == "127.0.0.1" && live.SOCKS.Port == socksPort, "-setsocksfirewallproxy", svc, "127.0.0.1", sp)
+		add(live.Web.Enabled, "-setwebproxystate", svc, "on")
+		add(live.SecureWeb.Enabled, "-setsecurewebproxystate", svc, "on")
+		add(live.SOCKS.Enabled, "-setsocksfirewallproxystate", svc, "on")
+		add(slices.Equal(live.BypassDomains, bypass), append([]string{"-setproxybypassdomains", svc}, bypass...)...)
+		pending = pending || len(cmds) > 0
+		planned = append(planned, plannedService{name: svc, orig: orig, prev: prev, hadPrev: hadPrev, cmds: cmds})
+		nextSnapshots[svc] = managedServiceProxy{
+			Original:         orig,
+			WrittenHTTPPort:  httpPort,
+			WrittenSOCKSPort: socksPort,
+			Partial:          true,
+		}
+	}
+	// Persist pre-write snapshots before mutating any service so a crash or mid-sequence
+	// failure never loses the user's original proxy/PAC configuration.
+	if pending {
+		s.saveProxySnapshotsLocked(nextSnapshots, creds.PID, creds.ExecPath)
+	}
+
+	applied := 0
+	var lastErr error
+	for _, item := range planned {
+		svc := item.name
+		done, failed := 0, false
+		for _, args := range item.cmds {
+			if _, err := s.opts.RunNetworkSetup(args...); err != nil {
+				lastErr = err
+				failed = true
+				break
+			}
+			done++
+		}
+		if !failed {
 			nextSnapshots[svc] = managedServiceProxy{
-				Original:         orig,
+				Original:         item.orig,
 				WrittenHTTPPort:  httpPort,
 				WrittenSOCKSPort: socksPort,
 			}
 			applied++
+			continue
 		}
+		if done == 0 {
+			if item.hadPrev {
+				nextSnapshots[svc] = item.prev
+			} else {
+				delete(nextSnapshots, svc)
+			}
+			continue
+		}
+		// At least one write already mutated this service: roll it back to orig,
+		// or keep the Partial snapshot if rollback also fails.
+		if s.rollbackServiceProxy(svc, item.orig) == nil {
+			delete(nextSnapshots, svc)
+		}
+	}
+	s.proxySnapshots = nextSnapshots
+	if len(nextSnapshots) > 0 {
+		s.proxyOwnerPid = creds.PID
+		s.proxyOwnerExecPath = creds.ExecPath
+		s.proxyLoadedFromLegacy = false
+		s.saveProxySnapshotsLocked(nextSnapshots, creds.PID, creds.ExecPath)
+		s.startProxyWatchdogLocked(creds.PID, creds.ExecPath)
+	} else {
+		if s.proxyWatchCancel != nil {
+			s.proxyWatchCancel()
+			s.proxyWatchCancel = nil
+		}
+		s.proxyOwnerPid = 0
+		s.proxyOwnerExecPath = ""
+		s.proxyLoadedFromLegacy = false
+		s.removeProxySnapshotFileLocked()
 	}
 	if applied == 0 {
 		if lastErr != nil {
@@ -708,25 +906,12 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredent
 		}
 		return errors.New("failed to enable system proxy")
 	}
-	s.proxySnapshots = nextSnapshots
-	s.saveProxySnapshotsLocked(nextSnapshots)
-	s.proxyGen++
-	gen := s.proxyGen
-	if s.proxyWatchCancel != nil {
-		s.proxyWatchCancel()
-		s.proxyWatchCancel = nil
-	}
-	if creds.PID > 0 {
-		watchCtx, cancel := context.WithCancel(s.daemonCtx)
-		s.proxyWatchCancel = cancel
-		go s.watchProxyOwner(watchCtx, gen, creds.PID, creds.ExecPath)
-	}
 	return nil
 }
 
 func (s *helperServer) clearSystemProxy() error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
 	return s.clearSystemProxyLocked()
 }
 
@@ -745,60 +930,115 @@ func (s *helperServer) clearSystemProxyLocked() error {
 	}
 	sort.Strings(services)
 
+	remaining := make(map[string]managedServiceProxy)
+	restoredAny := false
 	var lastErr error
-	for _, svc := range services {
+	// Writes below only target items whose live value proves YG ownership, so they are never redundant.
+	lives, readErrs := s.readServicesProxy(services, "-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy")
+	for i, svc := range services {
 		snap := s.proxySnapshots[svc]
-		live := s.readServiceProxyState(svc)
+		live, readErr := lives[i], readErrs[i]
+		svcErr := readErr
 		ownedAny := false
+		restoredSvc := false
+		takenOver := serviceTakenOverByThirdParty(live, snap)
 
-		if endpointMatchesYG(live.Web, snap.WrittenHTTPPort) {
-			ownedAny = true
-			if err := s.restoreProxyEndpoint(svc, "-setwebproxy", "-setwebproxystate", snap.Original.Web); err != nil {
-				lastErr = err
+		for _, ep := range []struct {
+			live, orig         macProxyEndpoint
+			ygPort             int
+			setFlag, stateFlag string
+		}{
+			{live.Web, snap.Original.Web, snap.WrittenHTTPPort, "-setwebproxy", "-setwebproxystate"},
+			{live.SecureWeb, snap.Original.SecureWeb, snap.WrittenHTTPPort, "-setsecurewebproxy", "-setsecurewebproxystate"},
+			{live.SOCKS, snap.Original.SOCKS, snap.WrittenSOCKSPort, "-setsocksfirewallproxy", "-setsocksfirewallproxystate"},
+		} {
+			if endpointOwnedByYG(ep.live, ep.ygPort, snap.Partial) {
+				ownedAny = true
+				if err := s.restoreProxyEndpoint(svc, ep.setFlag, ep.stateFlag, ep.orig); err != nil {
+					svcErr = err
+				} else {
+					restoredAny = true
+					restoredSvc = true
+				}
 			}
 		}
-		if endpointMatchesYG(live.SecureWeb, snap.WrittenHTTPPort) {
-			ownedAny = true
-			if err := s.restoreProxyEndpoint(svc, "-setsecurewebproxy", "-setsecurewebproxystate", snap.Original.SecureWeb); err != nil {
-				lastErr = err
+		// Only restore shared PAC / AutoDiscovery / BypassDomains when no scheme on this
+		// service was taken over by a third party (e.g., Clash Party).
+		if (ownedAny || snap.Partial) && !takenOver && readErr == nil {
+			if err := s.restoreSharedProxySettings(svc, snap.Original); err != nil {
+				svcErr = err
+			} else {
+				restoredAny = true
+				restoredSvc = true
 			}
 		}
-		if endpointMatchesYG(live.SOCKS, snap.WrittenSOCKSPort) {
-			ownedAny = true
-			if err := s.restoreProxyEndpoint(svc, "-setsocksfirewallproxy", "-setsocksfirewallproxystate", snap.Original.SOCKS); err != nil {
-				lastErr = err
+		if svcErr != nil {
+			lastErr = svcErr
+			if restoredSvc {
+				snap.Partial = true
 			}
+			remaining[svc] = snap
 		}
-		if !ownedAny {
-			// Another proxy manager (e.g., Clash) already reclaimed all schemes; leave it untouched.
-			continue
+	}
+	if len(remaining) > 0 {
+		s.proxySnapshots = remaining
+		s.proxyLoadedFromLegacy = false
+		s.saveProxySnapshotsLocked(remaining, s.proxyOwnerPid, s.proxyOwnerExecPath)
+		if restoredAny {
+			s.flushDNSCache()
 		}
-		if snap.Original.AutoProxyEnabled && snap.Original.AutoProxyURL != "" {
-			if _, err := s.opts.RunNetworkSetup("-setautoproxyurl", svc, snap.Original.AutoProxyURL); err != nil {
-				lastErr = err
-			}
-			if _, err := s.opts.RunNetworkSetup("-setautoproxystate", svc, "on"); err != nil {
-				lastErr = err
-			}
+		return lastErr
+	}
+	s.proxySnapshots = nil
+	s.proxyOwnerPid = 0
+	s.proxyOwnerExecPath = ""
+	s.proxyLoadedFromLegacy = false
+	s.removeProxySnapshotFileLocked()
+	s.flushDNSCache()
+	return lastErr
+}
+
+func (s *helperServer) rollbackServiceProxy(svc string, orig macServiceProxyState) error {
+	var lastErr error
+	if err := s.restoreProxyEndpoint(svc, "-setwebproxy", "-setwebproxystate", orig.Web); err != nil {
+		lastErr = err
+	}
+	if err := s.restoreProxyEndpoint(svc, "-setsecurewebproxy", "-setsecurewebproxystate", orig.SecureWeb); err != nil {
+		lastErr = err
+	}
+	if err := s.restoreProxyEndpoint(svc, "-setsocksfirewallproxy", "-setsocksfirewallproxystate", orig.SOCKS); err != nil {
+		lastErr = err
+	}
+	if err := s.restoreSharedProxySettings(svc, orig); err != nil {
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (s *helperServer) restoreSharedProxySettings(svc string, orig macServiceProxyState) error {
+	var lastErr error
+	if orig.AutoProxyEnabled && orig.AutoProxyURL != "" {
+		if _, err := s.opts.RunNetworkSetup("-setautoproxyurl", svc, orig.AutoProxyURL); err != nil {
+			lastErr = err
 		}
-		if snap.Original.AutoDiscoveryOn {
-			if _, err := s.opts.RunNetworkSetup("-setproxyautodiscovery", svc, "on"); err != nil {
-				lastErr = err
-			}
-		}
-		bypassArgs := []string{"-setproxybypassdomains", svc}
-		if len(snap.Original.BypassDomains) > 0 {
-			bypassArgs = append(bypassArgs, snap.Original.BypassDomains...)
-		} else {
-			bypassArgs = append(bypassArgs, "Empty")
-		}
-		if _, err := s.opts.RunNetworkSetup(bypassArgs...); err != nil {
+		if _, err := s.opts.RunNetworkSetup("-setautoproxystate", svc, "on"); err != nil {
 			lastErr = err
 		}
 	}
-	s.proxySnapshots = nil
-	s.removeProxySnapshotFileLocked()
-	s.flushDNSCache()
+	if orig.AutoDiscoveryOn {
+		if _, err := s.opts.RunNetworkSetup("-setproxyautodiscovery", svc, "on"); err != nil {
+			lastErr = err
+		}
+	}
+	bypassArgs := []string{"-setproxybypassdomains", svc}
+	if len(orig.BypassDomains) > 0 {
+		bypassArgs = append(bypassArgs, orig.BypassDomains...)
+	} else {
+		bypassArgs = append(bypassArgs, "Empty")
+	}
+	if _, err := s.opts.RunNetworkSetup(bypassArgs...); err != nil {
+		lastErr = err
+	}
 	return lastErr
 }
 
@@ -873,28 +1113,41 @@ func (s *helperServer) flushDNSCache() {
 	}
 }
 
-func loadProxySnapshots(path string) map[string]managedServiceProxy {
+func loadProxySnapshots(path string) (persistedProxySnapshot, bool) {
+	path = strings.TrimSpace(path)
+	if snap, ok := loadProxySnapshotFile(path); ok {
+		return snap, false
+	}
+	if path == helperDefaultProxySnapshotPath {
+		if snap, ok := loadProxySnapshotFile(helperLegacyProxySnapshotPath); ok {
+			return snap, true
+		}
+	}
+	return persistedProxySnapshot{}, false
+}
+
+func loadProxySnapshotFile(path string) (persistedProxySnapshot, bool) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	fi, err := os.Lstat(path)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	if fi.Size() <= 0 || fi.Size() > 1<<20 {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	var persisted persistedProxySnapshot
 	if err := json.Unmarshal(raw, &persisted); err != nil {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	if persisted.Version != 1 || len(persisted.Services) == 0 {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
 	loaded := make(map[string]managedServiceProxy, len(persisted.Services))
 	for svc, entry := range persisted.Services {
@@ -909,12 +1162,13 @@ func loadProxySnapshots(path string) map[string]managedServiceProxy {
 		loaded[svc] = entry
 	}
 	if len(loaded) == 0 {
-		return nil
+		return persistedProxySnapshot{}, false
 	}
-	return loaded
+	persisted.Services = loaded
+	return persisted, true
 }
 
-func (s *helperServer) saveProxySnapshotsLocked(snapshots map[string]managedServiceProxy) {
+func (s *helperServer) saveProxySnapshotsLocked(snapshots map[string]managedServiceProxy, ownerPid int, ownerExecPath string) {
 	path := strings.TrimSpace(s.opts.ProxySnapshotPath)
 	if path == "" {
 		return
@@ -931,8 +1185,10 @@ func (s *helperServer) saveProxySnapshotsLocked(snapshots map[string]managedServ
 		return
 	}
 	payload, err := json.Marshal(persistedProxySnapshot{
-		Version:  1,
-		Services: snapshots,
+		Version:       1,
+		OwnerPid:      ownerPid,
+		OwnerExecPath: ownerExecPath,
+		Services:      snapshots,
 	})
 	if err != nil {
 		return
@@ -968,10 +1224,23 @@ func (s *helperServer) saveProxySnapshotsLocked(snapshots map[string]managedServ
 		return
 	}
 	cleanupTmp = false
+	if path == helperDefaultProxySnapshotPath {
+		removeRegularFileIfSafe(helperLegacyProxySnapshotPath)
+	}
 }
 
 func (s *helperServer) removeProxySnapshotFileLocked() {
 	path := strings.TrimSpace(s.opts.ProxySnapshotPath)
+	if path == "" {
+		return
+	}
+	removeRegularFileIfSafe(path)
+	if path == helperDefaultProxySnapshotPath {
+		removeRegularFileIfSafe(helperLegacyProxySnapshotPath)
+	}
+}
+
+func removeRegularFileIfSafe(path string) {
 	if path == "" {
 		return
 	}
@@ -985,37 +1254,92 @@ func (s *helperServer) removeProxySnapshotFileLocked() {
 	_ = os.Remove(path)
 }
 
-func (s *helperServer) readServiceProxyState(svc string) macServiceProxyState {
+// networkSetupReadSlots bounds concurrent read-only networksetup spawns.
+// shortcut: networksetup subprocesses remain under CGO_ENABLED=0, upgrade to CGO SCPreferences if sub-15ms single-tx needed
+var networkSetupReadSlots = make(chan struct{}, 8)
+
+func (s *helperServer) readServicesProxy(services []string, flags ...string) ([]macServiceProxyState, []error) {
+	states := make([]macServiceProxyState, len(services))
+	errs := make([]error, len(services))
+	var wg sync.WaitGroup
+	for i, svc := range services {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			states[i], errs[i] = s.readServiceProxy(svc, flags...)
+		}()
+	}
+	wg.Wait()
+	return states, errs
+}
+
+// readServiceProxy runs the read-only queries concurrently and returns the first read error.
+func (s *helperServer) readServiceProxy(svc string, flags ...string) (macServiceProxyState, error) {
+	outs := make([][]byte, len(flags))
+	errs := make([]error, len(flags))
+	var wg sync.WaitGroup
+	for i, flag := range flags {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			networkSetupReadSlots <- struct{}{}
+			defer func() { <-networkSetupReadSlots }()
+			outs[i], errs[i] = s.opts.RunNetworkSetup(flag, svc)
+		}()
+	}
+	wg.Wait()
 	var st macServiceProxyState
-	if out, err := s.opts.RunNetworkSetup("-getwebproxy", svc); err == nil {
-		st.Web = parseNetworkSetupProxyEndpoint(string(out))
+	var firstErr error
+	for i, flag := range flags {
+		if errs[i] != nil {
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+			continue
+		}
+		raw := string(outs[i])
+		switch flag {
+		case "-getwebproxy":
+			st.Web = parseNetworkSetupProxyEndpoint(raw)
+		case "-getsecurewebproxy":
+			st.SecureWeb = parseNetworkSetupProxyEndpoint(raw)
+		case "-getsocksfirewallproxy":
+			st.SOCKS = parseNetworkSetupProxyEndpoint(raw)
+		case "-getautoproxyurl":
+			st.AutoProxyEnabled, st.AutoProxyURL = parseNetworkSetupAutoProxy(raw)
+		case "-getproxyautodiscovery":
+			st.AutoDiscoveryOn = parseNetworkSetupAutoDiscovery(raw)
+		case "-getproxybypassdomains":
+			st.BypassDomains = parseNetworkSetupBypassDomains(raw)
+		}
 	}
-	if out, err := s.opts.RunNetworkSetup("-getsecurewebproxy", svc); err == nil {
-		st.SecureWeb = parseNetworkSetupProxyEndpoint(string(out))
-	}
-	if out, err := s.opts.RunNetworkSetup("-getsocksfirewallproxy", svc); err == nil {
-		st.SOCKS = parseNetworkSetupProxyEndpoint(string(out))
-	}
-	if out, err := s.opts.RunNetworkSetup("-getautoproxyurl", svc); err == nil {
-		st.AutoProxyEnabled, st.AutoProxyURL = parseNetworkSetupAutoProxy(string(out))
-	}
-	if out, err := s.opts.RunNetworkSetup("-getproxyautodiscovery", svc); err == nil {
-		st.AutoDiscoveryOn = parseNetworkSetupAutoDiscovery(string(out))
-	}
-	if out, err := s.opts.RunNetworkSetup("-getproxybypassdomains", svc); err == nil {
-		st.BypassDomains = parseNetworkSetupBypassDomains(string(out))
-	}
-	return st
+	return st, firstErr
 }
 
 func endpointMatchesYG(ep macProxyEndpoint, port int) bool {
 	return ep.Enabled && ep.Server == "127.0.0.1" && ep.Port == port
 }
 
+func endpointOwnedByYG(ep macProxyEndpoint, port int, allowDisabled bool) bool {
+	return (ep.Enabled || allowDisabled) && ep.Server == "127.0.0.1" && ep.Port == port
+}
+
 func serviceOwnedByYG(st macServiceProxyState, httpPort, socksPort int) bool {
 	return endpointMatchesYG(st.Web, httpPort) ||
 		endpointMatchesYG(st.SecureWeb, httpPort) ||
 		endpointMatchesYG(st.SOCKS, socksPort)
+}
+
+func serviceTakenOverByThirdParty(live macServiceProxyState, snap managedServiceProxy) bool {
+	takenOver := func(ep, orig macProxyEndpoint, ygPort int) bool {
+		if !ep.Enabled || endpointMatchesYG(ep, ygPort) {
+			return false
+		}
+		return !snap.Partial || ep != orig
+	}
+	return takenOver(live.Web, snap.Original.Web, snap.WrittenHTTPPort) ||
+		takenOver(live.SecureWeb, snap.Original.SecureWeb, snap.WrittenHTTPPort) ||
+		takenOver(live.SOCKS, snap.Original.SOCKS, snap.WrittenSOCKSPort)
 }
 
 func parseNetworkSetupProxyEndpoint(raw string) macProxyEndpoint {
@@ -1111,8 +1435,8 @@ func (s *helperServer) activeMacNetworkServices() []string {
 }
 
 func (s *helperServer) stopCurrent() {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	s.procMu.Lock()
+	defer s.procMu.Unlock()
 	s.stopCurrentLocked()
 }
 
@@ -1224,7 +1548,109 @@ func lookupUserHomeDir(uid uint32) (string, error) {
 	return u.HomeDir, nil
 }
 
+type codeSignInfo struct {
+	Identifier     string
+	TeamIdentifier string
+}
+
+func parseCodeSignInfo(output string) codeSignInfo {
+	var info codeSignInfo
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if info.Identifier == "" {
+			if val, ok := strings.CutPrefix(line, "Identifier="); ok {
+				info.Identifier = strings.TrimSpace(val)
+				continue
+			}
+		}
+		if info.TeamIdentifier == "" {
+			if val, ok := strings.CutPrefix(line, "TeamIdentifier="); ok {
+				info.TeamIdentifier = strings.TrimSpace(val)
+			}
+		}
+	}
+	return info
+}
+
+func hasRealTeamIdentifier(teamID string) bool {
+	teamID = strings.TrimSpace(teamID)
+	return teamID != "" && !strings.EqualFold(teamID, "not set")
+}
+
+func verifyCodeSignMetadata(info codeSignInfo, expectedTeamID, expectedIdentifier string) error {
+	if !hasRealTeamIdentifier(info.TeamIdentifier) || info.TeamIdentifier != expectedTeamID {
+		return fmt.Errorf("code signature team identifier mismatch (got %q)", info.TeamIdentifier)
+	}
+	if expectedIdentifier != "" && info.Identifier != expectedIdentifier {
+		return fmt.Errorf("code signature identifier mismatch (got %q, want %q)", info.Identifier, expectedIdentifier)
+	}
+	return nil
+}
+
+const codeSignCacheTTL = 60 * time.Second
+
+type fileStamp struct {
+	dev, ino         uint64
+	size             int64
+	mtimeNs, ctimeNs int64
+}
+
+func statFileStamp(path string) (fileStamp, bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileStamp{}, false
+	}
+	return fileStamp{
+		dev:     uint64(st.Dev),
+		ino:     uint64(st.Ino),
+		size:    fi.Size(),
+		mtimeNs: fi.ModTime().UnixNano(),
+		ctimeNs: statCtimeNano(st),
+	}, true
+}
+
+// newCodeSignCache memoizes successful signature checks; failures are never cached and any
+// change to the file's dev/inode/size/mtime/ctime or TTL expiry forces a fresh verification.
+// shortcut: keyed on the target file's stat only, so in-place edits to other bundle resources stay trusted until TTL expiry; shorten TTL or stat the bundle seal if that matters.
+func newCodeSignCache(verify func(targetPath, expectedIdentifier string) error) func(string, string) error {
+	type entry struct {
+		stamp     fileStamp
+		expiresAt time.Time
+	}
+	var mu sync.Mutex
+	entries := map[string]entry{}
+	return func(targetPath, expectedIdentifier string) error {
+		key := targetPath + "\x00" + expectedIdentifier
+		before, statOK := statFileStamp(targetPath)
+		mu.Lock()
+		e, hit := entries[key]
+		mu.Unlock()
+		if statOK && hit && e.stamp == before && time.Now().Before(e.expiresAt) {
+			return nil
+		}
+		err := verify(targetPath, expectedIdentifier)
+		after, afterOK := statFileStamp(targetPath)
+		mu.Lock()
+		defer mu.Unlock()
+		// Cache only if the file did not change while codesign was running.
+		if err == nil && statOK && afterOK && after == before {
+			entries[key] = entry{stamp: before, expiresAt: time.Now().Add(codeSignCacheTTL)}
+		} else {
+			delete(entries, key)
+		}
+		return err
+	}
+}
+
 func validateCallerApp(creds peerCredentials, callerHome string) error {
+	return validateCallerAppWithVerifier(creds, callerHome, verifyCodeSign)
+}
+
+func validateCallerAppWithVerifier(creds peerCredentials, callerHome string, verifyFn func(targetPath, expectedIdentifier string) error) error {
 	if creds.PID <= 0 || creds.ExecPath == "" || !filepath.IsAbs(creds.ExecPath) || hasControlChars(creds.ExecPath) {
 		return errors.New("invalid caller executable")
 	}
@@ -1241,35 +1667,43 @@ func validateCallerApp(creds peerCredentials, callerHome string) error {
 	if err := checkAppBundleHierarchy(realExec, creds.UID); err != nil {
 		return err
 	}
-	if realExec == helperInstalledAppExec {
-		return nil
-	}
-	if isSharedTempPath(realExec) {
-		return errors.New("caller executable in temporary directory is not allowed")
-	}
-	if !strings.HasSuffix(realExec, helperAppExecSuffix) {
-		return errors.New("caller is not YG VPN.app")
-	}
-	if creds.UID != 0 {
-		if callerHome == "" || !filepath.IsAbs(callerHome) {
-			return errors.New("missing caller home directory")
+	if realExec != helperInstalledAppExec {
+		if isSharedTempPath(realExec) {
+			return errors.New("caller executable in temporary directory is not allowed")
 		}
-		realHome, err := filepath.EvalSymlinks(callerHome)
-		if err != nil {
-			return errors.New("cannot resolve caller home directory")
+		if !strings.HasSuffix(realExec, helperAppExecSuffix) {
+			return errors.New("caller is not YG VPN.app")
 		}
-		if !isSubpath(realExec, realHome) {
-			return errors.New("development YG VPN.app must reside under caller home directory or /Applications")
+		if creds.UID != 0 {
+			if callerHome == "" || !filepath.IsAbs(callerHome) {
+				return errors.New("missing caller home directory")
+			}
+			realHome, err := filepath.EvalSymlinks(callerHome)
+			if err != nil {
+				return errors.New("cannot resolve caller home directory")
+			}
+			if !isSubpath(realExec, realHome) {
+				return errors.New("development YG VPN.app must reside under caller home directory or /Applications")
+			}
+		} else {
+			if !isSubpath(realExec, "/Applications") && !isSubpath(realExec, "/Users") {
+				return errors.New("caller app outside controlled locations")
+			}
 		}
-	} else {
-		if !isSubpath(realExec, "/Applications") && !isSubpath(realExec, "/Users") {
-			return errors.New("caller app outside controlled locations")
+	}
+	if verifyFn != nil {
+		if err := verifyFn(realExec, helperCallerBundleID); err != nil {
+			return fmt.Errorf("caller code signature rejected: %w", err)
 		}
 	}
 	return nil
 }
 
 func validateStartPaths(req helperRequest, creds peerCredentials, callerHome string) (validatedStartPaths, error) {
+	return validateStartPathsWithVerifier(req, creds, callerHome, verifyCodeSign)
+}
+
+func validateStartPathsWithVerifier(req helperRequest, creds peerCredentials, callerHome string, verifyFn func(targetPath, expectedIdentifier string) error) (validatedStartPaths, error) {
 	if req.OwnerPid != 0 && req.OwnerPid != creds.PID {
 		return validatedStartPaths{}, errors.New("ownerPid does not match caller PID")
 	}
@@ -1309,6 +1743,11 @@ func validateStartPaths(req helperRequest, creds peerCredentials, callerHome str
 	}
 	if filepath.Dir(realMihomo) != filepath.Dir(realCallerExec) {
 		return validatedStartPaths{}, errors.New("mihomoPath must belong to the caller's YG VPN.app bundle")
+	}
+	if verifyFn != nil {
+		if err := verifyFn(realMihomo, ""); err != nil {
+			return validatedStartPaths{}, fmt.Errorf("mihomo code signature rejected: %w", err)
+		}
 	}
 
 	// 2. Validate allowed base: <callerHome>/Library/Application Support/YG VPN

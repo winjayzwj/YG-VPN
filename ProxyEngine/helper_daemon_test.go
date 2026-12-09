@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -412,7 +414,7 @@ func TestHelperDaemonProtocolAndLifecycle(t *testing.T) {
 
 	// 1. ping when idle.
 	pingResp := sendHelperRequest(t, sockPath, helperRequest{Action: "ping"})
-	if !pingResp.OK || pingResp.Version != "1" || pingResp.Running || pingResp.PID != 0 {
+	if !pingResp.OK || pingResp.Version != "2" || pingResp.Running || pingResp.PID != 0 {
 		t.Fatalf("unexpected idle ping: %+v", pingResp)
 	}
 
@@ -899,6 +901,10 @@ func TestHelperSystemProxySnapshotPersistenceAcrossRestart(t *testing.T) {
 	if len(srv2.proxySnapshots) != 1 {
 		t.Fatalf("expected srv2 to load 1 persisted proxy snapshot, got %d", len(srv2.proxySnapshots))
 	}
+	if srv2.proxyOwnerPid != creds.PID || srv2.proxyOwnerExecPath != creds.ExecPath {
+		t.Fatalf("expected srv2 to load owner (%d, %q), got (%d, %q)",
+			creds.PID, creds.ExecPath, srv2.proxyOwnerPid, srv2.proxyOwnerExecPath)
+	}
 
 	// Updating YG ports after restart must still preserve original Clash 7890.
 	if err := srv2.setSystemProxy(7895, 7895, creds); err != nil {
@@ -1340,4 +1346,943 @@ func TestHelperStopRestoresProviderOwnershipBeforeReply(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("serve exited with error: %v", err)
 	}
+}
+
+func TestHelperBootRecoveryFromPersistedSnapshot(t *testing.T) {
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost", "<local>"},
+	}
+	ygActive := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		BypassDomains: []string{"127.0.0.1", "localhost", "*.local"},
+	}
+
+	// Obtain a genuinely dead PID by running a short-lived command to completion.
+	deadCmd := exec.Command("/usr/bin/true")
+	if err := deadCmd.Run(); err != nil {
+		t.Fatalf("run /usr/bin/true: %v", err)
+	}
+	deadPID := deadCmd.Process.Pid
+
+	cases := []struct {
+		name     string
+		snapshot persistedProxySnapshot
+	}{
+		{
+			name: "dead_owner_pid",
+			snapshot: persistedProxySnapshot{
+				Version:       1,
+				OwnerPid:      deadPID,
+				OwnerExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN",
+				Services: map[string]managedServiceProxy{
+					"Wi-Fi": {
+						Original:         clashInitial,
+						WrittenHTTPPort:  7894,
+						WrittenSOCKSPort: 7894,
+					},
+				},
+			},
+		},
+		{
+			name: "legacy_snapshot_without_owner_fields",
+			snapshot: persistedProxySnapshot{
+				Version: 1,
+				Services: map[string]managedServiceProxy{
+					"Wi-Fi": {
+						Original:         clashInitial,
+						WrittenHTTPPort:  7894,
+						WrittenSOCKSPort: 7894,
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortTempDir(t, "ygb-")
+			sockPath := filepath.Join(dir, "helper.sock")
+			snapPath := filepath.Join(dir, "helper-proxy.json")
+
+			raw, err := json.Marshal(tc.snapshot)
+			if err != nil {
+				t.Fatalf("marshal snapshot: %v", err)
+			}
+			if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+				t.Fatalf("write snapshot: %v", err)
+			}
+
+			fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+				"Wi-Fi": ygActive,
+			}, []string{"Wi-Fi"})
+			var dnsFlushes atomic.Int32
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			srv := newHelperServer(ctx, helperOptions{
+				SocketPath:        sockPath,
+				ProxySnapshotPath: snapPath,
+				RunNetworkSetup:   fake.run,
+				LoopbackPortAlive: func(port int) bool { return port == 7890 },
+				FlushDNSCache:     func() { dnsFlushes.Add(1) },
+			})
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- srv.serve(ctx) }()
+			waitForSocket(t, sockPath)
+
+			// No IPC requests are sent: recovery must already have completed during startup.
+			if got := fake.state("Wi-Fi"); !reflect.DeepEqual(got, clashInitial) {
+				t.Fatalf("Wi-Fi not restored on boot:\n got=%+v\nwant=%+v", got, clashInitial)
+			}
+			if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+				t.Fatalf("expected persisted snapshot to be deleted after boot recovery, err=%v", err)
+			}
+			if dnsFlushes.Load() != 1 {
+				t.Fatalf("expected 1 DNS flush during boot recovery, got %d", dnsFlushes.Load())
+			}
+
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Fatalf("serve exited with error: %v", err)
+			}
+		})
+	}
+}
+
+func TestHelperPersistedSnapshotRetainedWhileOwnerAlive(t *testing.T) {
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost"},
+	}
+	ygActive := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894},
+		BypassDomains: []string{"127.0.0.1", "localhost", "*.local"},
+	}
+
+	t.Run("retained_until_daemon_cancelled", func(t *testing.T) {
+		dir := shortTempDir(t, "ygl-")
+		sockPath := filepath.Join(dir, "helper.sock")
+		snapPath := filepath.Join(dir, "helper-proxy.json")
+
+		execPath, err := procPIDPath(os.Getpid())
+		if err != nil {
+			execPath = ""
+		}
+		raw, err := json.Marshal(persistedProxySnapshot{
+			Version:       1,
+			OwnerPid:      os.Getpid(),
+			OwnerExecPath: execPath,
+			Services: map[string]managedServiceProxy{
+				"Ethernet": {
+					Original:         clashInitial,
+					WrittenHTTPPort:  7894,
+					WrittenSOCKSPort: 7894,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal snapshot: %v", err)
+		}
+		if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+			t.Fatalf("write snapshot: %v", err)
+		}
+
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+			"Ethernet": ygActive,
+		}, []string{"Ethernet"})
+		var dnsFlushes atomic.Int32
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:        sockPath,
+			ProxySnapshotPath: snapPath,
+			ProcessExecPath:   procPIDPath,
+			RunNetworkSetup:   fake.run,
+			WatchdogInterval:  10 * time.Second,
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() { dnsFlushes.Add(1) },
+		})
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		time.Sleep(120 * time.Millisecond)
+
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, ygActive) {
+			t.Fatalf("live owner proxy was unexpectedly cleared on startup: %+v", got)
+		}
+		if _, err := os.Stat(snapPath); err != nil {
+			t.Fatalf("expected snapshot file retained while owner alive, err=%v", err)
+		}
+		if dnsFlushes.Load() != 0 {
+			t.Fatalf("expected 0 DNS flushes while owner alive, got %d", dnsFlushes.Load())
+		}
+
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, clashInitial) {
+			t.Fatalf("Ethernet not restored on daemon shutdown:\n got=%+v\nwant=%+v", got, clashInitial)
+		}
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("expected snapshot deleted on daemon shutdown, err=%v", err)
+		}
+	})
+
+	t.Run("restarted_helper_watches_live_owner_until_exit", func(t *testing.T) {
+		ownerCmd := exec.Command("/bin/sleep", "30")
+		if err := ownerCmd.Start(); err != nil {
+			t.Fatalf("start owner: %v", err)
+		}
+		ownerPID := ownerCmd.Process.Pid
+		t.Cleanup(func() {
+			if ownerCmd.Process != nil {
+				_ = ownerCmd.Process.Kill()
+				_ = ownerCmd.Wait()
+			}
+		})
+
+		dir := shortTempDir(t, "ygr-")
+		sockPath := filepath.Join(dir, "helper.sock")
+		snapPath := filepath.Join(dir, "helper-proxy.json")
+
+		execPath, err := procPIDPath(ownerPID)
+		if err != nil {
+			execPath = ""
+		}
+		raw, err := json.Marshal(persistedProxySnapshot{
+			Version:       1,
+			OwnerPid:      ownerPID,
+			OwnerExecPath: execPath,
+			Services: map[string]managedServiceProxy{
+				"Ethernet": {
+					Original:         clashInitial,
+					WrittenHTTPPort:  7894,
+					WrittenSOCKSPort: 7894,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal snapshot: %v", err)
+		}
+		if err := os.WriteFile(snapPath, raw, 0o600); err != nil {
+			t.Fatalf("write snapshot: %v", err)
+		}
+
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+			"Ethernet": ygActive,
+		}, []string{"Ethernet"})
+		var dnsFlushes atomic.Int32
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:        sockPath,
+			ProxySnapshotPath: snapPath,
+			ProcessExecPath:   procPIDPath,
+			RunNetworkSetup:   fake.run,
+			WatchdogInterval:  10 * time.Second,
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() { dnsFlushes.Add(1) },
+		})
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		time.Sleep(100 * time.Millisecond)
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, ygActive) {
+			t.Fatalf("live owner proxy cleared prematurely: %+v", got)
+		}
+
+		if err := ownerCmd.Process.Signal(syscall.SIGKILL); err != nil {
+			t.Fatalf("kill owner: %v", err)
+		}
+		_ = ownerCmd.Wait()
+
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if reflect.DeepEqual(fake.state("Ethernet"), clashInitial) && dnsFlushes.Load() > 0 {
+				if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+					t.Fatalf("expected snapshot removed after owner exit, err=%v", err)
+				}
+				cancel()
+				if err := <-errCh; err != nil {
+					t.Fatalf("serve exited with error: %v", err)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("restarted helper watchdog did not restore proxy after owner exit; state=%+v flushes=%d",
+			fake.state("Ethernet"), dnsFlushes.Load())
+	})
+}
+
+func TestHelperKqueueSIGKILLFastRecovery(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("kqueue EVFILT_PROC test requires macOS")
+	}
+
+	fakeHome := shortTempDir(t, "ygk-")
+	appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+	workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+
+	ownerCmd := exec.Command("/bin/sleep", "30")
+	if err := ownerCmd.Start(); err != nil {
+		t.Fatalf("start owner sleep: %v", err)
+	}
+	ownerPID := ownerCmd.Process.Pid
+	t.Cleanup(func() {
+		if ownerCmd.Process != nil {
+			_ = ownerCmd.Process.Kill()
+			_ = ownerCmd.Wait()
+		}
+	})
+
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost"},
+	}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Wi-Fi": clashInitial,
+	}, []string{"Wi-Fi"})
+
+	sockPath := filepath.Join(fakeHome, "helper.sock")
+	snapPath := filepath.Join(fakeHome, "proxy.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var dnsFlushes atomic.Int32
+	uid := uint32(os.Getuid())
+	gid := uint32(os.Getgid())
+
+	// Omit ProcessAlive so newHelperServer wires the real kqueue waitProcessExit.
+	// Use a 10s WatchdogInterval to prove recovery is driven by kqueue, not polling.
+	srv := newHelperServer(ctx, helperOptions{
+		SocketPath:        sockPath,
+		ProxySnapshotPath: snapPath,
+		PeerCreds: func(_ *net.UnixConn) (peerCredentials, error) {
+			return peerCredentials{PID: ownerPID, UID: uid, GID: gid, ExecPath: appExec}, nil
+		},
+		LookupHomeDir:       func(_ uint32) (string, error) { return fakeHome, nil },
+		ValidateCaller:      func(_ peerCredentials, _ string) error { return nil },
+		WatchdogInterval:    10 * time.Second,
+		StopTimeout:         2 * time.Second,
+		ControlReadyTimeout: 4 * time.Second,
+		SkipChown:           true,
+		RunNetworkSetup:     fake.run,
+		LoopbackPortAlive:   func(port int) bool { return port == 7890 },
+		FlushDNSCache:       func() { dnsFlushes.Add(1) },
+	})
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.serve(ctx) }()
+	waitForSocket(t, sockPath)
+
+	startResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:        "start",
+		MihomoPath:    mihomoPath,
+		WorkDir:       workDir,
+		ConfigPath:    configPath,
+		ControlSocket: controlSocket,
+		OwnerPid:      ownerPID,
+	})
+	if !startResp.OK || !startResp.Running || startResp.PID <= 0 {
+		t.Fatalf("start failed: %+v", startResp)
+	}
+	mihomoPID := startResp.PID
+
+	proxyResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:    "set-system-proxy",
+		HTTPPort:  7894,
+		SOCKSPort: 7894,
+	})
+	if !proxyResp.OK {
+		t.Fatalf("set-system-proxy failed: %+v", proxyResp)
+	}
+
+	killedAt := time.Now()
+	if err := ownerCmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("kill owner: %v", err)
+	}
+	_ = ownerCmd.Wait()
+
+	const maxRecovery = 500 * time.Millisecond
+	deadline := killedAt.Add(maxRecovery)
+	for time.Now().Before(deadline) {
+		st := sendHelperRequest(t, sockPath, helperRequest{Action: "status"})
+		if st.OK && !st.Running && !processAlive(mihomoPID) &&
+			reflect.DeepEqual(fake.state("Wi-Fi"), clashInitial) &&
+			dnsFlushes.Load() > 0 {
+			if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+				t.Fatalf("expected snapshot file removed after kqueue recovery, err=%v", err)
+			}
+			t.Logf("kqueue SIGKILL recovery completed in %v", time.Since(killedAt))
+			cancel()
+			if err := <-errCh; err != nil {
+				t.Fatalf("serve exited with error: %v", err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("kqueue recovery exceeded %v (elapsed=%v, mihomoAlive=%v, wifi=%+v, flushes=%d)",
+		maxRecovery, time.Since(killedAt), processAlive(mihomoPID), fake.state("Wi-Fi"), dnsFlushes.Load())
+}
+
+func TestWaitProcessExitKqueueCancelAndPIDReuseGuard(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("kqueue EVFILT_PROC test requires macOS")
+	}
+
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	t.Run("post_register_pid_reuse_returns_immediately", func(t *testing.T) {
+		start := time.Now()
+		ctx := withProcessExitCheck(context.Background(), func() bool { return false })
+		exited, supported := waitProcessExit(ctx, pid)
+		if !supported || !exited {
+			t.Fatalf("expected (true, true) on PID reuse mismatch, got (%v, %v)", exited, supported)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("PID reuse guard took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("ctx_cancel_wakes_immediately_without_blocking", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan [2]bool, 1)
+		go func() {
+			exited, supported := waitProcessExit(ctx, pid)
+			done <- [2]bool{exited, supported}
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancelledAt := time.Now()
+		cancel()
+		select {
+		case res := <-done:
+			if res[0] || !res[1] {
+				t.Fatalf("expected (false, true) on ctx cancel, got (%v, %v)", res[0], res[1])
+			}
+			if elapsed := time.Since(cancelledAt); elapsed > 200*time.Millisecond {
+				t.Fatalf("ctx cancel wakeup took too long: %v", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("waitProcessExit blocked after ctx cancel")
+		}
+	})
+}
+
+func TestHelperStopNotBlockedBySlowClearSystemProxy(t *testing.T) {
+	fakeHome := shortTempDir(t, "ygl-")
+	appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+	workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+	sockPath := filepath.Join(fakeHome, "helper.sock")
+	snapPath := filepath.Join(fakeHome, "proxy.json")
+
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost"},
+	}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Wi-Fi": clashInitial,
+	}, []string{"Wi-Fi"})
+
+	var blockClear atomic.Bool
+	enteredClear := make(chan struct{})
+	releaseClear := make(chan struct{})
+	var enterOnce sync.Once
+	t.Cleanup(func() {
+		select {
+		case <-releaseClear:
+		default:
+			close(releaseClear)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	uid := uint32(os.Getuid())
+	gid := uint32(os.Getgid())
+	srv := newHelperServer(ctx, helperOptions{
+		SocketPath:        sockPath,
+		ProxySnapshotPath: snapPath,
+		PeerCreds: func(_ *net.UnixConn) (peerCredentials, error) {
+			return peerCredentials{PID: os.Getpid(), UID: uid, GID: gid, ExecPath: appExec}, nil
+		},
+		LookupHomeDir:       func(_ uint32) (string, error) { return fakeHome, nil },
+		ValidateCaller:      func(_ peerCredentials, _ string) error { return nil },
+		ProcessAlive:        func(int) bool { return true },
+		WatchdogInterval:    200 * time.Millisecond,
+		StopTimeout:         2 * time.Second,
+		ControlReadyTimeout: 4 * time.Second,
+		SkipChown:           true,
+		LoopbackPortAlive:   func(port int) bool { return port == 7890 },
+		RunNetworkSetup: func(args ...string) ([]byte, error) {
+			if blockClear.Load() && len(args) > 0 && args[0] == "-setwebproxystate" {
+				enterOnce.Do(func() { close(enteredClear) })
+				<-releaseClear
+			}
+			return fake.run(args...)
+		},
+	})
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.serve(ctx) }()
+	waitForSocket(t, sockPath)
+
+	startResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:        "start",
+		MihomoPath:    mihomoPath,
+		WorkDir:       workDir,
+		ConfigPath:    configPath,
+		ControlSocket: controlSocket,
+		OwnerPid:      os.Getpid(),
+	})
+	if !startResp.OK || !startResp.Running || startResp.PID <= 0 {
+		t.Fatalf("start failed: %+v", startResp)
+	}
+	mihomoPID := startResp.PID
+
+	proxyResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:    "set-system-proxy",
+		HTTPPort:  7894,
+		SOCKSPort: 7894,
+	})
+	if !proxyResp.OK {
+		t.Fatalf("set-system-proxy failed: %+v", proxyResp)
+	}
+
+	// Block clear-system-proxy inside RunNetworkSetup while holding proxyMu.
+	blockClear.Store(true)
+	clearDone := make(chan helperResponse, 1)
+	go func() {
+		clearDone <- sendHelperRequest(t, sockPath, helperRequest{Action: "clear-system-proxy"})
+	}()
+
+	select {
+	case <-enteredClear:
+	case <-time.After(2 * time.Second):
+		t.Fatal("clear-system-proxy did not reach slow RunNetworkSetup")
+	}
+
+	// Concurrent stop must complete immediately without waiting for clear-system-proxy.
+	stopDone := make(chan helperResponse, 1)
+	go func() {
+		stopDone <- sendHelperRequest(t, sockPath, helperRequest{Action: "stop"})
+	}()
+
+	select {
+	case stopResp := <-stopDone:
+		if !stopResp.OK || stopResp.Running || stopResp.PID != 0 {
+			t.Fatalf("stop failed while clear-system-proxy was blocked: %+v", stopResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stop request blocked on slow clear-system-proxy (lock contention)")
+	}
+	if processAlive(mihomoPID) {
+		t.Fatalf("yg-mihomo PID %d still alive after stop", mihomoPID)
+	}
+
+	// Verify clear-system-proxy is still blocked until we release it.
+	select {
+	case resp := <-clearDone:
+		t.Fatalf("clear-system-proxy finished unexpectedly early: %+v", resp)
+	default:
+	}
+
+	close(releaseClear)
+	select {
+	case clearResp := <-clearDone:
+		if !clearResp.OK {
+			t.Fatalf("clear-system-proxy failed after release: %+v", clearResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for clear-system-proxy after release")
+	}
+	if got := fake.state("Wi-Fi"); !reflect.DeepEqual(got, clashInitial) {
+		t.Fatalf("Wi-Fi not restored after clear release:\n got=%+v\nwant=%+v", got, clashInitial)
+	}
+
+	cancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for helperServer shutdown")
+	}
+}
+
+func TestHelperClearSystemProxyRetainsFailedServicesAndRetries(t *testing.T) {
+	ethInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost", "<local>"},
+	}
+	wifiInitial := macServiceProxyState{
+		AutoProxyEnabled: true,
+		AutoProxyURL:     "http://127.0.0.1:7890/pac",
+		AutoDiscoveryOn:  true,
+	}
+	creds := peerCredentials{PID: 24680, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	cases := []struct {
+		name     string
+		failPred func(args []string) bool
+	}{
+		{
+			name: "write_error_on_service_a",
+			failPred: func(args []string) bool {
+				return len(args) > 1 && args[1] == "Ethernet" && strings.HasPrefix(args[0], "-set")
+			},
+		},
+		{
+			name: "read_error_on_service_a",
+			failPred: func(args []string) bool {
+				return len(args) > 1 && args[1] == "Ethernet"
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+				"Ethernet": ethInitial,
+				"Wi-Fi":    wifiInitial,
+			}, []string{"Ethernet", "Wi-Fi"})
+
+			var failServiceA atomic.Bool
+			var dnsFlushes atomic.Int32
+			snapPath := filepath.Join(t.TempDir(), "helper-proxy.json")
+
+			srv := newHelperServer(ctx, helperOptions{
+				ProxySnapshotPath: snapPath,
+				ProcessAlive:      func(int) bool { return true },
+				WatchdogInterval:  100 * time.Millisecond,
+				LoopbackPortAlive: func(port int) bool { return port == 7890 },
+				FlushDNSCache:     func() { dnsFlushes.Add(1) },
+				RunNetworkSetup: func(args ...string) ([]byte, error) {
+					if failServiceA.Load() && tc.failPred(args) {
+						return nil, errors.New("simulated networksetup failure on Ethernet")
+					}
+					return fake.run(args...)
+				},
+			})
+
+			if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+				t.Fatalf("setSystemProxy failed: %v", err)
+			}
+
+			// Fail Ethernet while allowing Wi-Fi to restore cleanly.
+			failServiceA.Store(true)
+			if err := srv.clearSystemProxy(); err == nil {
+				t.Fatal("expected partial clearSystemProxy to return error")
+			}
+
+			// Wi-Fi must be restored and DNS cache flushed for it.
+			gotWifi := fake.state("Wi-Fi")
+			if gotWifi.Web.Enabled || gotWifi.SecureWeb.Enabled || gotWifi.SOCKS.Enabled ||
+				gotWifi.AutoProxyEnabled != wifiInitial.AutoProxyEnabled ||
+				gotWifi.AutoProxyURL != wifiInitial.AutoProxyURL ||
+				gotWifi.AutoDiscoveryOn != wifiInitial.AutoDiscoveryOn ||
+				len(gotWifi.BypassDomains) != 0 {
+				t.Fatalf("Wi-Fi not restored on partial failure:\n got=%+v\nwant=%+v", gotWifi, wifiInitial)
+			}
+			if dnsFlushes.Load() != 1 {
+				t.Fatalf("expected 1 DNS flush for restored service B, got %d", dnsFlushes.Load())
+			}
+
+			// In-memory snapshots must retain ONLY Ethernet.
+			srv.proxyMu.Lock()
+			if len(srv.proxySnapshots) != 1 {
+				srv.proxyMu.Unlock()
+				t.Fatalf("expected 1 retained snapshot (Ethernet), got %v", srv.proxySnapshots)
+			}
+			if _, ok := srv.proxySnapshots["Ethernet"]; !ok {
+				srv.proxyMu.Unlock()
+				t.Fatalf("expected Ethernet retained in proxySnapshots, got %v", srv.proxySnapshots)
+			}
+			if _, ok := srv.proxySnapshots["Wi-Fi"]; ok {
+				srv.proxyMu.Unlock()
+				t.Fatalf("expected Wi-Fi removed from proxySnapshots, got %v", srv.proxySnapshots)
+			}
+			srv.proxyMu.Unlock()
+
+			// Persisted snapshot file must exist and retain ONLY Ethernet.
+			persisted, ok := loadProxySnapshotFile(snapPath)
+			if !ok {
+				t.Fatalf("expected persisted snapshot file %s to remain after partial failure", snapPath)
+			}
+			if len(persisted.Services) != 1 {
+				t.Fatalf("expected 1 persisted service, got %v", persisted.Services)
+			}
+			if _, ok := persisted.Services["Ethernet"]; !ok {
+				t.Fatalf("expected Ethernet in persisted snapshot, got %v", persisted.Services)
+			}
+
+			// Retry once Ethernet stops failing -> Ethernet restores and snapshot file is deleted.
+			failServiceA.Store(false)
+			if err := srv.clearSystemProxy(); err != nil {
+				t.Fatalf("retry clearSystemProxy failed: %v", err)
+			}
+			if gotEth := fake.state("Ethernet"); !reflect.DeepEqual(gotEth, ethInitial) {
+				t.Fatalf("Ethernet not restored on retry:\n got=%+v\nwant=%+v", gotEth, ethInitial)
+			}
+			srv.proxyMu.Lock()
+			remLen := len(srv.proxySnapshots)
+			ownerPid := srv.proxyOwnerPid
+			ownerExec := srv.proxyOwnerExecPath
+			srv.proxyMu.Unlock()
+			if remLen != 0 || ownerPid != 0 || ownerExec != "" {
+				t.Fatalf("expected proxy state cleared after full retry: len=%d ownerPid=%d ownerExec=%q", remLen, ownerPid, ownerExec)
+			}
+			if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+				t.Fatalf("expected snapshot file removed after full retry, err=%v", err)
+			}
+			if dnsFlushes.Load() != 2 {
+				t.Fatalf("expected 2 DNS flushes after retry, got %d", dnsFlushes.Load())
+			}
+		})
+	}
+}
+
+func TestHelperCodeSignVerification(t *testing.T) {
+	t.Run("rejects_fake_home_app_caller", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		appExec, _ := createFakeAppBundle(t, filepath.Join(fakeHome, "dev"))
+		realExec, err := filepath.EvalSymlinks(appExec)
+		if err != nil {
+			t.Fatalf("eval symlinks: %v", err)
+		}
+		creds := peerCredentials{
+			PID:      os.Getpid(),
+			UID:      uint32(os.Getuid()),
+			GID:      uint32(os.Getgid()),
+			ExecPath: appExec,
+		}
+
+		// Direct validation passes when VerifyCodeSign accepts and receives expected bundle ID.
+		var gotTarget, gotID string
+		if err := validateCallerAppWithVerifier(creds, fakeHome, func(target, expectedID string) error {
+			gotTarget = target
+			gotID = expectedID
+			return nil
+		}); err != nil {
+			t.Fatalf("expected valid caller when code sign passes, got: %v", err)
+		}
+		if gotTarget != realExec || gotID != helperCallerBundleID {
+			t.Fatalf("unexpected verifier args: target=%q id=%q, want (%q, %q)", gotTarget, gotID, realExec, helperCallerBundleID)
+		}
+
+		// Direct validation rejects fake $HOME/YG VPN.app when VerifyCodeSign fails.
+		signErr := errors.New("code signature team identifier mismatch")
+		if err := validateCallerAppWithVerifier(creds, fakeHome, func(string, string) error {
+			return signErr
+		}); err == nil || !strings.Contains(err.Error(), "code signature") {
+			t.Fatalf("expected code signature rejection, got: %v", err)
+		}
+
+		// Full IPC server uses VerifyCodeSign when ValidateCaller is not overridden.
+		sockDir := shortTempDir(t, "ygcs-")
+		sockPath := filepath.Join(sockDir, "h.sock")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var rejectCaller atomic.Bool
+		rejectCaller.Store(true)
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:    sockPath,
+			PeerCreds:     func(*net.UnixConn) (peerCredentials, error) { return creds, nil },
+			LookupHomeDir: func(uint32) (string, error) { return fakeHome, nil },
+			VerifyCodeSign: func(targetPath, expectedIdentifier string) error {
+				if expectedIdentifier != helperCallerBundleID {
+					return fmt.Errorf("unexpected identifier %q", expectedIdentifier)
+				}
+				if rejectCaller.Load() {
+					return signErr
+				}
+				return nil
+			},
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		rejected := sendHelperRequest(t, sockPath, helperRequest{Action: "ping"})
+		if rejected.OK || !strings.Contains(rejected.Error, "unauthorized caller") || !strings.Contains(rejected.Error, "code signature") {
+			t.Fatalf("expected fake home app rejected by VerifyCodeSign, got: %+v", rejected)
+		}
+
+		rejectCaller.Store(false)
+		accepted := sendHelperRequest(t, sockPath, helperRequest{Action: "ping"})
+		if !accepted.OK || accepted.Version != helperProtocolVersion {
+			t.Fatalf("expected verified caller accepted, got: %+v", accepted)
+		}
+
+		cancel()
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	})
+
+	t.Run("rejects_tampered_mihomo_on_start", func(t *testing.T) {
+		fakeHome := shortTempDir(t, "ygcm-")
+		appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+		workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+		realMihomo, err := filepath.EvalSymlinks(mihomoPath)
+		if err != nil {
+			t.Fatalf("eval symlinks: %v", err)
+		}
+		creds := peerCredentials{
+			PID:      os.Getpid(),
+			UID:      uint32(os.Getuid()),
+			GID:      uint32(os.Getgid()),
+			ExecPath: appExec,
+		}
+		req := helperRequest{
+			Action:        "start",
+			MihomoPath:    mihomoPath,
+			WorkDir:       workDir,
+			ConfigPath:    configPath,
+			ControlSocket: controlSocket,
+			OwnerPid:      creds.PID,
+		}
+
+		var gotTarget, gotID string
+		if _, err := validateStartPathsWithVerifier(req, creds, fakeHome, func(target, expectedID string) error {
+			gotTarget = target
+			gotID = expectedID
+			return nil
+		}); err != nil {
+			t.Fatalf("expected valid start paths when mihomo signature passes, got: %v", err)
+		}
+		if gotTarget != realMihomo || gotID != "" {
+			t.Fatalf("unexpected mihomo verifier args: target=%q id=%q, want (%q, \"\")", gotTarget, gotID, realMihomo)
+		}
+
+		tamperErr := errors.New("code signature verification failed: invalid signature")
+		if _, err := validateStartPathsWithVerifier(req, creds, fakeHome, func(string, string) error {
+			return tamperErr
+		}); err == nil || !strings.Contains(err.Error(), "mihomo code signature rejected") {
+			t.Fatalf("expected tampered mihomo rejection, got: %v", err)
+		}
+
+		// End-to-end IPC start rejects tampered yg-mihomo while ping still succeeds.
+		sockPath := filepath.Join(fakeHome, "helper.sock")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:          sockPath,
+			PeerCreds:           func(*net.UnixConn) (peerCredentials, error) { return creds, nil },
+			LookupHomeDir:       func(uint32) (string, error) { return fakeHome, nil },
+			ValidateCaller:      func(peerCredentials, string) error { return nil },
+			VerifyCodeSign:      func(string, string) error { return tamperErr },
+			ProcessAlive:        func(int) bool { return true },
+			SkipChown:           true,
+			StopTimeout:         2 * time.Second,
+			ControlReadyTimeout: 2 * time.Second,
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		startResp := sendHelperRequest(t, sockPath, req)
+		if startResp.OK || startResp.Running || !strings.Contains(startResp.Error, "mihomo code signature rejected") {
+			t.Fatalf("expected IPC start rejected for tampered yg-mihomo, got: %+v", startResp)
+		}
+
+		cancel()
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	})
+
+	t.Run("parse_codesign_dvv_output_and_metadata", func(t *testing.T) {
+		signedAppOutput := strings.Join([]string{
+			"Executable=/Applications/YG VPN.app/Contents/MacOS/YG VPN",
+			"Identifier=com.winjay.personalvpn",
+			"Format=app bundle with Mach-O thin (arm64)",
+			"Authority=Developer ID Application: Example Corp (TEAM123456)",
+			"TeamIdentifier=TEAM123456",
+			"Sealed Resources version=2 rules=13 files=48",
+		}, "\n")
+		appInfo := parseCodeSignInfo(signedAppOutput)
+		if appInfo.Identifier != "com.winjay.personalvpn" || appInfo.TeamIdentifier != "TEAM123456" {
+			t.Fatalf("unexpected parsed app info: %+v", appInfo)
+		}
+		if !hasRealTeamIdentifier(appInfo.TeamIdentifier) {
+			t.Fatalf("expected real TeamIdentifier for %q", appInfo.TeamIdentifier)
+		}
+		if err := verifyCodeSignMetadata(appInfo, "TEAM123456", helperCallerBundleID); err != nil {
+			t.Fatalf("expected matching app signature to pass, got: %v", err)
+		}
+		if err := verifyCodeSignMetadata(appInfo, "OTHER99999", helperCallerBundleID); err == nil {
+			t.Fatal("expected mismatched TeamIdentifier to fail")
+		}
+		if err := verifyCodeSignMetadata(appInfo, "TEAM123456", "com.other.app"); err == nil {
+			t.Fatal("expected mismatched Identifier to fail")
+		}
+
+		signedMihomoOutput := "Executable=/Applications/YG VPN.app/Contents/MacOS/yg-mihomo\nIdentifier=yg-mihomo\nTeamIdentifier=TEAM123456\n"
+		mihomoInfo := parseCodeSignInfo(signedMihomoOutput)
+		if err := verifyCodeSignMetadata(mihomoInfo, "TEAM123456", ""); err != nil {
+			t.Fatalf("expected matching mihomo TeamIdentifier to pass, got: %v", err)
+		}
+		if err := verifyCodeSignMetadata(mihomoInfo, "OTHER99999", ""); err == nil {
+			t.Fatal("expected mismatched mihomo TeamIdentifier to fail")
+		}
+
+		adhocOutput := "Executable=/usr/bin/true\nIdentifier=com.apple.true\nTeamIdentifier=not set\n"
+		adhocInfo := parseCodeSignInfo(adhocOutput)
+		if adhocInfo.Identifier != "com.apple.true" || adhocInfo.TeamIdentifier != "not set" {
+			t.Fatalf("unexpected adhoc info: %+v", adhocInfo)
+		}
+		if hasRealTeamIdentifier(adhocInfo.TeamIdentifier) || hasRealTeamIdentifier("") {
+			t.Fatal("expected 'not set' and empty string not to count as real TeamIdentifier")
+		}
+		if err := verifyCodeSignMetadata(adhocInfo, "TEAM123456", ""); err == nil {
+			t.Fatal("expected ad-hoc 'not set' target rejected when helper has real TeamIdentifier")
+		}
+		if err := verifyCodeSignMetadata(parseCodeSignInfo("code object is not signed at all"), "TEAM123456", ""); err == nil {
+			t.Fatal("expected unsigned output rejected")
+		}
+	})
 }
