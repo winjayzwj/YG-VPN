@@ -110,6 +110,8 @@ enum YGSettingsSection: String, CaseIterable, Identifiable {
 enum YGPreferenceKeys {
     /// Show "Y 115" latency text next to the menu bar icon. Default off.
     static let menuBarLatency = "ygShowLatencyInMenuBar"
+    /// Show the app icon in the Dock and Cmd+Tab switcher (`.regular` vs `.accessory`). Default off.
+    static let showInDock = "ygShowInDock"
     static let autoReconnect = "ygAutoReconnect"
     static let connectOnLaunch = "ygConnectOnLaunch"
 }
@@ -446,44 +448,6 @@ enum YGGlassTokens {
         light: (0.067, 0.094, 0.153),
         dark: (0.945, 0.961, 0.976)
     )
-}
-
-private struct YGSidebarVisualEffectView: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        if nsView.material != .sidebar {
-            nsView.material = .sidebar
-        }
-        if nsView.blendingMode != .behindWindow {
-            nsView.blendingMode = .behindWindow
-        }
-        if nsView.state != .followsWindowActiveState {
-            nsView.state = .followsWindowActiveState
-        }
-    }
-}
-
-/// Native macOS translucent sidebar surface with automatic opaque fallback when Reduce Transparency is enabled.
-struct YGSidebarMaterialBackground: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    var body: some View {
-        if reduceTransparency {
-            YGGlassTokens.sidebarOpaqueBackground
-        } else {
-            ZStack {
-                YGSidebarVisualEffectView()
-                YGGlassTokens.sidebarMaterialTint
-            }
-        }
-    }
 }
 
 private struct InsideYGGlass: EnvironmentKey {

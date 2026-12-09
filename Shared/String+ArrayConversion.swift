@@ -17,16 +17,3 @@ extension String {
     }
 
 }
-
-extension Optional where Wrapped == String {
-
-    func splitToArray(separator: Character = ",", trimmingCharacters: CharacterSet? = nil) -> [String] {
-        switch self {
-        case .none:
-            return []
-        case .some(let wrapped):
-            return wrapped.splitToArray(separator: separator, trimmingCharacters: trimmingCharacters)
-        }
-    }
-
-}

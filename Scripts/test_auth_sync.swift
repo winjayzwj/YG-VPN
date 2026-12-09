@@ -2073,12 +2073,13 @@ struct TestAuthSyncRunner {
     }
 
     static func testControlPlaneDirectRuleAndFakeIPFilter() throws {
-        // Public *.workers.dev endpoints must NOT be forced DIRECT so they can route via proxy,
-        // while the directly reachable custom domain (vpn.zelya.ai) bypasses proxy and fake-ip.
+        // Public *.workers.dev and vpn.zelya.ai endpoints must NOT be forced DIRECT while connected so
+        // they route via proxy for fast overseas CF edge, while custom self-hosted domains stay DIRECT.
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://yg-vpn.juvymark1.workers.dev") == nil, "public workers.dev domain returns nil")
-        let customCP = YGMihomoEngine.controlPlaneDirectRule(for: "https://vpn.zelya.ai")
-        try expectEqual(customCP?.rule, "DOMAIN,vpn.zelya.ai,DIRECT", "custom control-plane domain produces DOMAIN direct rule")
-        try expectEqual(customCP?.fakeIPFilterHost, "vpn.zelya.ai", "custom control-plane domain enters fake-ip-filter")
+        try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://vpn.zelya.ai") == nil, "vpn.zelya.ai routes via proxy when connected")
+        let customCP = YGMihomoEngine.controlPlaneDirectRule(for: "https://cp.corp.example")
+        try expectEqual(customCP?.rule, "DOMAIN,cp.corp.example,DIRECT", "custom self-hosted control-plane domain produces DOMAIN direct rule")
+        try expectEqual(customCP?.fakeIPFilterHost, "cp.corp.example", "custom self-hosted control-plane domain enters fake-ip-filter")
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "https://[2001:db8::1]:8443") == nil, "public IPv6 returns nil")
         try expect(YGMihomoEngine.controlPlaneDirectRule(for: "http://172.32.0.1:8787") == nil, "non-RFC1918 IPv4 returns nil")
 

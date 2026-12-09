@@ -202,6 +202,7 @@ struct YGSettingsView: View {
     let onApply: (YGSettings) async throws -> Void
     let onSyncClashRules: (() async throws -> Void)?
     let onInstallTunHelper: (() async throws -> Void)?
+    let onUninstallTunHelper: (() async throws -> Void)?
     let onQuickToggleSystemProxy: (() -> Void)?
     let onQuickToggleTun: (() -> Void)?
     let onExportNode: ((String) -> Void)?
@@ -246,6 +247,7 @@ struct YGSettingsView: View {
          onApply: @escaping (YGSettings) async throws -> Void,
          onSyncClashRules: (() async throws -> Void)? = nil,
          onInstallTunHelper: (() async throws -> Void)? = nil,
+         onUninstallTunHelper: (() async throws -> Void)? = nil,
          onQuickToggleSystemProxy: (() -> Void)? = nil,
          onQuickToggleTun: (() -> Void)? = nil,
          onExportNode: ((String) -> Void)? = nil,
@@ -289,6 +291,7 @@ struct YGSettingsView: View {
         self.onApply = onApply
         self.onSyncClashRules = onSyncClashRules
         self.onInstallTunHelper = onInstallTunHelper
+        self.onUninstallTunHelper = onUninstallTunHelper
         self.onQuickToggleSystemProxy = onQuickToggleSystemProxy
         self.onQuickToggleTun = onQuickToggleTun
         self.onExportNode = onExportNode
@@ -410,6 +413,7 @@ struct YGSettingsView: View {
     @AppStorage(YGPreferenceKeys.connectOnLaunch) private var connectOnLaunch = false
     @AppStorage(YGPreferenceKeys.autoReconnect) private var autoReconnect = true
     @AppStorage(YGPreferenceKeys.menuBarLatency) private var menuBarLatency = false
+    @AppStorage(YGPreferenceKeys.showInDock) private var showInDock = false
 
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var launchAtLoginError: String?
@@ -433,9 +437,13 @@ struct YGSettingsView: View {
     @State private var clashSyncCount = 0
     @State private var clashBrowserRevision = 0
     @State private var installingTunHelper = false
+    @State private var uninstallingTunHelper = false
+    @State private var showingUninstallTunHelperConfirm = false
     @State private var tunInstallError: String?
     @State private var tunInstallSuccess = false
     @State private var tunInstallCount = 0
+    @State private var tunUninstallSuccess = false
+    @State private var tunUninstallCount = 0
     @State private var copiedAddress = false
     @State private var copyAddressCount = 0
     @State private var copiedShellEnv = false
@@ -1882,9 +1890,10 @@ struct YGSettingsView: View {
             updated.tunEnabled = true
             commitImmediateSettings(updated, section: .proxy)
         } else if let onInstallTunHelper {
-            guard !installingTunHelper else { return }
+            guard !installingTunHelper, !uninstallingTunHelper else { return }
             installingTunHelper = true
             tunInstallError = nil
+            tunUninstallSuccess = false
             Task { @MainActor in
                 defer { installingTunHelper = false }
                 do {
@@ -2560,6 +2569,24 @@ struct YGSettingsView: View {
             }
             .padding(.vertical, 6)
             .frame(minHeight: 46)
+
+            groupDivider
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("在 Dock 栏显示图标")
+                        .font(.yg(13))
+                    Text("开启后在程序坞与 ⌘Tab 应用切换器中显示")
+                        .font(.yg(11))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 8)
+                Toggle("在 Dock 栏显示图标", isOn: $showInDock)
+                    .labelsHidden()
+                    .toggleStyle(YGSwitchStyle(size: .small))
+            }
+            .padding(.vertical, 6)
+            .frame(minHeight: 46)
         }
     }
 
@@ -2640,6 +2667,7 @@ struct YGSettingsView: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(YGSwitchStyle(size: .small))
+                .disabled(installingTunHelper || uninstallingTunHelper)
             }
             .padding(.vertical, 5)
             .frame(minHeight: 44)
@@ -2651,12 +2679,31 @@ struct YGSettingsView: View {
                 tunInstallSuccess = false
             } catch { }
         }
+        .task(id: tunUninstallCount) {
+            guard tunUninstallSuccess else { return }
+            do {
+                try await Task.sleep(nanoseconds: 2_500_000_000)
+                tunUninstallSuccess = false
+            } catch { }
+        }
+        .alert("卸载后台服务？", isPresented: $showingUninstallTunHelperConfirm) {
+            Button("取消", role: .cancel) { }
+            Button("卸载服务", role: .destructive) {
+                uninstallTunHelper()
+            }
+        } message: {
+            Text("卸载将停止 TUN 模式并移除系统启动项（LaunchDaemon），需要管理员授权。之后再次开启 TUN 模式时需重新授权安装。")
+        }
 
         if let tunInstallError {
             Text(tunInstallError)
                 .font(.yg(11.5))
                 .foregroundStyle(.red)
                 .fixedSize(horizontal: false, vertical: true)
+        } else if tunUninstallSuccess {
+            Label("后台服务已卸载，下次开启 TUN 模式时将重新请求授权。", systemImage: "checkmark.circle.fill")
+                .font(.yg(11.5))
+                .foregroundStyle(YGPalette.connected)
         }
 
         YGSettingsGroup {
@@ -2957,6 +3004,19 @@ struct YGSettingsView: View {
         }
     }
 
+    private var canUninstallTunHelper: Bool {
+        onUninstallTunHelper != nil && (model.state.tunHelperInstalled || YGTunHelper.isHelperInstalled)
+    }
+
+    private func uninstallTunHelperButton(controlSize: ControlSize = .mini) -> some View {
+        Button("卸载服务") {
+            showingUninstallTunHelperConfirm = true
+        }
+        .controlSize(controlSize)
+        .disabled(installingTunHelper || uninstallingTunHelper)
+        .help("停止 TUN 模式并移除后台服务与系统启动项")
+    }
+
     @ViewBuilder
     private var tunStatusControl: some View {
         if installingTunHelper {
@@ -2964,23 +3024,65 @@ struct YGSettingsView: View {
                 if !reduceMotion { ProgressView().controlSize(.mini) }
                 Text("授权中…").font(.yg(NSFont.preferredFont(forTextStyle: .caption2).pointSize)).foregroundStyle(.secondary)
             }
+        } else if uninstallingTunHelper {
+            HStack(spacing: 4) {
+                if !reduceMotion { ProgressView().controlSize(.mini) }
+                Text("卸载中…").font(.yg(NSFont.preferredFont(forTextStyle: .caption2).pointSize)).foregroundStyle(.secondary)
+            }
+        } else if model.state.tunHelperInstalled && model.state.tunHelperNeedsUpgrade {
+            HStack(spacing: 6) {
+                statusPill("有新版服务", color: YGAuthPalette.amber)
+                if onInstallTunHelper != nil {
+                    Button("更新服务", action: installTunHelper)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(installingTunHelper || uninstallingTunHelper)
+                        .help("更新后台服务至最新版本（需管理员授权）")
+                }
+                if canUninstallTunHelper {
+                    uninstallTunHelperButton()
+                }
+            }
+            .fixedSize()
         } else if model.state.tunActive {
-            statusPill("运行中", color: YGPalette.connected)
+            HStack(spacing: 6) {
+                statusPill("运行中", color: YGPalette.connected)
+                if canUninstallTunHelper {
+                    uninstallTunHelperButton()
+                }
+            }
+            .fixedSize()
         } else if model.state.tunHelperInstalled || tunInstallSuccess {
             HStack(spacing: 6) {
                 statusPill("已就绪", color: YGPalette.connected)
                 if onInstallTunHelper != nil {
                     Button("重装", action: installTunHelper)
                         .controlSize(.mini)
-                        .disabled(installingTunHelper)
+                        .disabled(installingTunHelper || uninstallingTunHelper)
                         .help("更新并重新注册受限后台服务")
                 }
+                if canUninstallTunHelper {
+                    uninstallTunHelperButton()
+                }
             }
+            .fixedSize()
         } else if onInstallTunHelper != nil {
-            Button("安装后台服务…", action: installTunHelper)
-                .controlSize(.small)
-                .disabled(installingTunHelper)
-                .help("安装受限后台服务，授权后即可开启 TUN 模式")
+            HStack(spacing: 6) {
+                Button("安装后台服务…", action: installTunHelper)
+                    .controlSize(.small)
+                    .disabled(installingTunHelper || uninstallingTunHelper)
+                    .help("安装受限后台服务，授权后即可开启 TUN 模式")
+                if canUninstallTunHelper {
+                    uninstallTunHelperButton(controlSize: .small)
+                }
+            }
+            .fixedSize()
+        } else if canUninstallTunHelper {
+            HStack(spacing: 6) {
+                statusPill("已安装", color: .secondary)
+                uninstallTunHelperButton()
+            }
+            .fixedSize()
         } else {
             statusPill("需首次授权", color: .secondary)
         }
@@ -3076,10 +3178,11 @@ struct YGSettingsView: View {
     }
 
     private func installTunHelper() {
-        guard let onInstallTunHelper, !installingTunHelper else { return }
+        guard let onInstallTunHelper, !installingTunHelper, !uninstallingTunHelper else { return }
         installingTunHelper = true
         tunInstallError = nil
         tunInstallSuccess = false
+        tunUninstallSuccess = false
         Task { @MainActor in
             defer { installingTunHelper = false }
             do {
@@ -3088,6 +3191,24 @@ struct YGSettingsView: View {
                 tunInstallCount += 1
             } catch {
                 tunInstallError = YGDisplay.safeText(error.localizedDescription, fallback: "安装 TUN 后台服务失败。")
+            }
+        }
+    }
+
+    private func uninstallTunHelper() {
+        guard let onUninstallTunHelper, !installingTunHelper, !uninstallingTunHelper else { return }
+        uninstallingTunHelper = true
+        tunInstallError = nil
+        tunInstallSuccess = false
+        tunUninstallSuccess = false
+        Task { @MainActor in
+            defer { uninstallingTunHelper = false }
+            do {
+                try await onUninstallTunHelper()
+                tunUninstallSuccess = true
+                tunUninstallCount += 1
+            } catch {
+                tunInstallError = YGDisplay.safeText(error.localizedDescription, fallback: "卸载 TUN 后台服务失败。")
             }
         }
     }
@@ -3397,7 +3518,7 @@ private struct YGNodeFlagBadge: View {
         let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
         if regionCode == "JP" {
             shape.fill(.white)
-                .overlay(Circle().fill(Color(red: 0.74, green: 0, blue: 0.18)).frame(width: 5.5, height: 5.5))
+                .overlay(YGJapanFlagDot(diameter: 5.5))
                 .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
                 .frame(width: 15, height: 10.5)
         } else if let flag = YGRegion.flag(for: regionCode) {
@@ -3425,7 +3546,7 @@ private struct YGNodeCircleFlag: View {
         if regionCode == "JP" {
             Circle()
                 .fill(.white)
-                .overlay(Circle().fill(Color(red: 0.74, green: 0, blue: 0.18)).frame(width: 13, height: 13))
+                .overlay(YGJapanFlagDot(diameter: 13))
         } else if let flag = YGRegion.flag(for: regionCode) {
             Text(flag)
                 .font(.system(size: 20))

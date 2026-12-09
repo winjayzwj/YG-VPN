@@ -261,8 +261,6 @@ private struct ConnectionSurface: ViewModifier {
         } else if destructiveHover {
             content.background(YGPalette.destructive.opacity(0.08), in: shape)
                 .background(YGGlassTokens.cardBackground, in: shape)
-        } else if opaque {
-            content.background(YGGlassTokens.cardBackground, in: shape)
         } else {
             content.background(YGGlassTokens.cardBackground, in: shape)
         }

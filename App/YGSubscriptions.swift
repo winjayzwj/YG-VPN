@@ -197,12 +197,17 @@ struct YGSubscriptionUsage: Codable, Equatable, Sendable {
 
     var formattedExpireDate: String? {
         guard let expireAt else { return nil }
+        return Self.expireDateFormatter.string(from: expireAt)
+    }
+
+    /// Configured once and only read afterwards; `DateFormatter.string(from:)` is thread-safe.
+    private static let expireDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: expireAt)
-    }
+        return formatter
+    }()
 
     private static let uint64UpperBoundDouble: Double = 18446744073709551616.0 // 2^64
 
@@ -424,6 +429,16 @@ final class YGSubscriptionStore {
         let result: YGYAMLSubscriptionParseResult
     }
 
+    /// On-disk parse cache (`Caches/parsed-sub-<hash>.json`) so cold launches skip the Ruby parser.
+    private struct ParsedDiskCacheEnvelope: Codable {
+        let version: Int
+        let appBuild: String
+        let contentHash: String
+        let result: YGYAMLSubscriptionParseResult
+    }
+
+    private nonisolated static let parsedDiskCacheVersion = 1
+
     private final class StateDiskWriter: @unchecked Sendable {
         private static let ioQueue = DispatchQueue(
             label: "com.winjay.personalvpn.subscription-state-io",
@@ -542,6 +557,7 @@ final class YGSubscriptionStore {
     let baseDirectoryURL: URL
     let stateFileURL: URL
     let subscriptionsDirectoryURL: URL
+    let parsedCacheDirectoryURL: URL
 
     private(set) var state: YGAppPersistedState
     private var parseCache: [String: CachedParseEntry] = [:]
@@ -557,6 +573,11 @@ final class YGSubscriptionStore {
         self.baseDirectoryURL = resolvedBase
         self.stateFileURL = resolvedBase.appendingPathComponent("app-state.json", isDirectory: false)
         self.subscriptionsDirectoryURL = resolvedBase.appendingPathComponent("Subscriptions", isDirectory: true)
+        if baseDirectoryURL == nil, let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            self.parsedCacheDirectoryURL = caches.appendingPathComponent("YG VPN", isDirectory: true)
+        } else {
+            self.parsedCacheDirectoryURL = resolvedBase.appendingPathComponent("Caches", isDirectory: true)
+        }
         self.diskWriter = StateDiskWriter(baseDirectoryURL: resolvedBase, stateFileURL: self.stateFileURL)
         self.state = Self.readStateFile(at: self.stateFileURL)
     }
@@ -734,8 +755,12 @@ final class YGSubscriptionStore {
               FileManager.default.fileExists(atPath: fileURL.path) else {
             throw YGSubscriptionError.storageFailure("本地订阅文件已丢失，请重新导入或刷新订阅。")
         }
+        if let diskParsed = await diskCachedParsed(contentHash: record.contentHash) {
+            parseCache[id] = CachedParseEntry(contentHash: record.contentHash, result: diskParsed)
+            return diskParsed
+        }
         let parsed = try await YGYAMLImporter.parseSubscription(at: fileURL, scriptURL: scriptURL)
-        parseCache[id] = CachedParseEntry(contentHash: record.contentHash, result: parsed)
+        rememberParsed(parsed, id: id, contentHash: record.contentHash)
         return parsed
     }
 
@@ -854,6 +879,10 @@ final class YGSubscriptionStore {
                               cached.contentHash == existing.contentHash {
                         previousParsedForActive = cached.result
                     } else if existingFileExists,
+                              let existing,
+                              let diskParsed = await diskCachedParsed(contentHash: existing.contentHash) {
+                        previousParsedForActive = diskParsed
+                    } else if existingFileExists,
                               let oldFileURL = yamlFileURL(for: existing?.yamlFileName) {
                         previousParsedForActive = try? await YGYAMLImporter.parseSubscription(
                             at: oldFileURL,
@@ -869,7 +898,7 @@ final class YGSubscriptionStore {
                 )
                 let fileName = existing?.yamlFileName ?? Self.makeSafeYAMLFileName(prefix: "cloud", seed: cleanCloudID)
                 try writeSubscriptionYAML(rawData, fileName: fileName)
-                parseCache[recordID] = CachedParseEntry(contentHash: computedHash, result: parsed)
+                rememberParsed(parsed, id: recordID, contentHash: computedHash)
 
                 if isActiveUpdate && state.activeSubscriptionID == recordID {
                     activeSubUpdated = true
@@ -1227,7 +1256,7 @@ final class YGSubscriptionStore {
         let id = YGSubscriptionID.local()
         let fileName = Self.makeSafeYAMLFileName(prefix: "local", seed: UUID().uuidString)
         try writeSubscriptionYAML(rawData, fileName: fileName)
-        parseCache[id] = CachedParseEntry(contentHash: hash, result: parsed)
+        rememberParsed(parsed, id: id, contentHash: hash)
 
         let record = YGSubscriptionRecord(
             id: id,
@@ -1274,7 +1303,7 @@ final class YGSubscriptionStore {
         }.value
         let fileName = Self.makeSafeYAMLFileName(prefix: "local", seed: UUID().uuidString)
         try writeSubscriptionYAML(fetched.data, fileName: fileName)
-        parseCache[id] = CachedParseEntry(contentHash: hash, result: parsed)
+        rememberParsed(parsed, id: id, contentHash: hash)
 
         let record = YGSubscriptionRecord(
             id: id,
@@ -1322,7 +1351,7 @@ final class YGSubscriptionStore {
         }.value
         let fileName = existing.yamlFileName ?? Self.makeSafeYAMLFileName(prefix: "local", seed: UUID().uuidString)
         try writeSubscriptionYAML(fetched.data, fileName: fileName)
-        parseCache[id] = CachedParseEntry(contentHash: hash, result: parsed)
+        rememberParsed(parsed, id: id, contentHash: hash)
 
         guard let currentIndex = state.subscriptions.firstIndex(where: { $0.id == id }) else {
             throw YGSubscriptionError.subscriptionNotFound
@@ -1410,6 +1439,61 @@ final class YGSubscriptionStore {
             throw YGSubscriptionError.storageFailure("订阅文件名无效。")
         }
         try Self.atomicWritePrivateFile(data, to: destination)
+    }
+
+    private func rememberParsed(_ parsed: YGYAMLSubscriptionParseResult, id: String, contentHash: String) {
+        parseCache[id] = CachedParseEntry(contentHash: contentHash, result: parsed)
+        guard let url = Self.parsedDiskCacheURL(directory: parsedCacheDirectoryURL, contentHash: contentHash) else { return }
+        Task.detached(priority: .utility) {
+            YGSubscriptionStore.writeParsedDiskCache(parsed, contentHash: contentHash, to: url)
+        }
+    }
+
+    private func diskCachedParsed(contentHash: String) async -> YGYAMLSubscriptionParseResult? {
+        guard let url = Self.parsedDiskCacheURL(directory: parsedCacheDirectoryURL, contentHash: contentHash) else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            YGSubscriptionStore.readParsedDiskCache(at: url, contentHash: contentHash)
+        }.value
+    }
+
+    private nonisolated static var currentAppBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+    }
+
+    private nonisolated static func parsedDiskCacheURL(directory: URL, contentHash: String) -> URL? {
+        let safeHash = String(contentHash.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(128))
+        guard !safeHash.isEmpty else { return nil }
+        return directory.appendingPathComponent("parsed-sub-\(safeHash).json", isDirectory: false)
+    }
+
+    /// Returns nil on miss; a corrupt or stale (format/build/hash mismatch) file is deleted.
+    private nonisolated static func readParsedDiskCache(at url: URL, contentHash: String) -> YGYAMLSubscriptionParseResult? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let envelope = try? JSONDecoder().decode(ParsedDiskCacheEnvelope.self, from: data),
+           envelope.version == parsedDiskCacheVersion,
+           envelope.appBuild == currentAppBuild,
+           envelope.contentHash == contentHash {
+            return envelope.result
+        }
+        try? FileManager.default.removeItem(at: url)
+        return nil
+    }
+
+    /// Best effort: atomic 0600 write, failures ignored.
+    private nonisolated static func writeParsedDiskCache(
+        _ result: YGYAMLSubscriptionParseResult,
+        contentHash: String,
+        to url: URL
+    ) {
+        let envelope = ParsedDiskCacheEnvelope(
+            version: parsedDiskCacheVersion,
+            appBuild: currentAppBuild,
+            contentHash: contentHash,
+            result: result
+        )
+        guard let data = try? JSONEncoder().encode(envelope) else { return }
+        try? ensureDirectory(url.deletingLastPathComponent())
+        try? atomicWritePrivateFile(data, to: url)
     }
 
     private func removeYAMLFile(named fileName: String?) {

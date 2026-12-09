@@ -87,11 +87,13 @@ private struct YGClientReleaseListResponse: Decodable {
 
 enum YGAppUpdateError: LocalizedError {
     case invalidDownloadURL
+    case missingChecksum
     case downloadFailed(String)
     case checksumMismatch(expected: String, actual: String)
     case mountFailed(String)
     case appBundleNotFound
     case bundleIdentifierMismatch(expected: String, actual: String)
+    case codeSignatureInvalid(String)
     case destinationNotWritable(String)
     case installerLaunchFailed(String)
 
@@ -99,6 +101,8 @@ enum YGAppUpdateError: LocalizedError {
         switch self {
         case .invalidDownloadURL:
             return "更新包下载地址无效（仅允许 HTTPS 链接）。"
+        case .missingChecksum:
+            return "该版本缺少 SHA-256 校验值，无法自动安装，请点击「浏览器下载」手动安装。"
         case .downloadFailed(let detail):
             return "下载更新包失败：\(detail)"
         case .checksumMismatch:
@@ -109,6 +113,10 @@ enum YGAppUpdateError: LocalizedError {
             return "更新镜像中未找到意构加速应用程序包。"
         case .bundleIdentifierMismatch:
             return "安装包签名标识与当前应用不匹配，已中止安装。"
+        case .codeSignatureInvalid(let detail):
+            return detail.isEmpty
+                ? "安装包代码签名校验未通过，已中止安装以保护系统安全。"
+                : "安装包代码签名校验未通过，已中止安装：\(detail)"
         case .destinationNotWritable(let dir):
             return "没有写入 \(dir) 的权限，请点击「浏览器下载」手动拖入应用程序目录。"
         case .installerLaunchFailed(let detail):
@@ -125,6 +133,9 @@ private final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate 
     private let destinationURL: URL
     private var finished = false
     private let lock = NSLock()
+    // Only touched from the session's serial delegate queue.
+    private var lastProgressReportNanos: UInt64 = 0
+    private static let progressReportIntervalNanos: UInt64 = 100_000_000
 
     init(destinationURL: URL, onProgress: @escaping (Int64, Int64) -> Void) {
         self.destinationURL = destinationURL
@@ -157,6 +168,11 @@ private final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate 
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        // Throttle to 10 Hz so multi-MB/s downloads don't flood the main actor with SwiftUI updates.
+        let now = DispatchTime.now().uptimeNanoseconds
+        let isComplete = totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite
+        guard isComplete || now &- lastProgressReportNanos >= Self.progressReportIntervalNanos else { return }
+        lastProgressReportNanos = now
         onProgress(totalBytesWritten, totalBytesExpectedToWrite)
     }
 
@@ -216,6 +232,7 @@ final class YGAppUpdater: ObservableObject {
     private var periodicTask: Task<Void, Never>?
     private var activeInstallTask: Task<Void, Never>?
     private var activeDownloadSession: URLSession?
+    private var downloadGeneration: UInt64 = 0
     private var serverURLProvider: (() -> String)?
 
     private static let checkIntervalSeconds: UInt64 = 4 * 60 * 60
@@ -306,8 +323,14 @@ final class YGAppUpdater: ObservableObject {
     }
 
     func isInstalledVersion(_ release: YGAppReleasePayload) -> Bool {
-        YGAppVersionComparator.ParsedVersion(release.version)
-            == YGAppVersionComparator.ParsedVersion(currentVersion)
+        guard YGAppVersionComparator.ParsedVersion(release.version)
+            == YGAppVersionComparator.ParsedVersion(currentVersion) else {
+            return false
+        }
+        if release.build > 0 {
+            return release.build == currentBuild
+        }
+        return true
     }
 
     func isNewerThanInstalled(_ release: YGAppReleasePayload) -> Bool {
@@ -407,13 +430,16 @@ final class YGAppUpdater: ObservableObject {
 
     func startInstall() {
         guard let release = activeRelease, !isBusy else { return }
+        downloadGeneration &+= 1
+        let generation = downloadGeneration
         activeInstallTask?.cancel()
         activeInstallTask = Task { [weak self] in
-            await self?.runDownloadVerifyAndInstall(release)
+            await self?.runDownloadVerifyAndInstall(release, generation: generation)
         }
     }
 
     func cancelDownload() {
+        downloadGeneration &+= 1
         activeInstallTask?.cancel()
         activeInstallTask = nil
         activeDownloadSession?.invalidateAndCancel()
@@ -433,10 +459,16 @@ final class YGAppUpdater: ObservableObject {
 
     // MARK: - Download -> SHA-256 -> Mount & Pre-flight -> Detached Replace & Relaunch
 
-    private func runDownloadVerifyAndInstall(_ release: YGAppReleasePayload) async {
+    private func runDownloadVerifyAndInstall(_ release: YGAppReleasePayload, generation: UInt64) async {
+        guard generation == downloadGeneration else { return }
         guard let downloadURL = URL(string: release.downloadUrl),
               downloadURL.scheme?.lowercased() == "https" else {
             phase = .failed(release: release, message: YGAppUpdateError.invalidDownloadURL.localizedDescription)
+            return
+        }
+        let expectedSha = release.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !expectedSha.isEmpty else {
+            phase = .failed(release: release, message: YGAppUpdateError.missingChecksum.localizedDescription)
             return
         }
 
@@ -445,32 +477,34 @@ final class YGAppUpdater: ObservableObject {
         let dmgURL = stagingDir.appendingPathComponent("YG-VPN-\(release.version).dmg")
         var attachedMountPoint: String?
 
-        func cleanupOnFailure() {
+        func cleanupOnFailure() async {
             if let mp = attachedMountPoint {
-                Self.detachDMGSync(mountPoint: mp)
                 attachedMountPoint = nil
+                await Self.detachDMG(at: mp)
             }
-            try? FileManager.default.removeItem(at: stagingDir)
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: stagingDir)
+            }.value
         }
 
         do {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            guard generation == downloadGeneration else { throw CancellationError() }
             phase = .downloading(release: release, progress: 0, receivedBytes: 0, totalBytes: -1)
 
-            try await downloadDMG(from: downloadURL, to: dmgURL, release: release)
+            try await downloadDMG(from: downloadURL, to: dmgURL, release: release, generation: generation)
             try Task.checkCancellation()
+            guard generation == downloadGeneration else { throw CancellationError() }
 
             phase = .verifying(release)
-            let expectedSha = release.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !expectedSha.isEmpty {
-                let actualSha = try await Task.detached(priority: .userInitiated) {
-                    try Self.computeFileSHA256(url: dmgURL)
-                }.value
-                guard actualSha == expectedSha else {
-                    throw YGAppUpdateError.checksumMismatch(expected: expectedSha, actual: actualSha)
-                }
+            let actualSha = try await Task.detached(priority: .userInitiated) {
+                try Self.computeFileSHA256(url: dmgURL)
+            }.value
+            guard actualSha == expectedSha else {
+                throw YGAppUpdateError.checksumMismatch(expected: expectedSha, actual: actualSha)
             }
             try Task.checkCancellation()
+            guard generation == downloadGeneration else { throw CancellationError() }
 
             phase = .installing(release)
             let targetAppPath = Self.resolveTargetAppPath()
@@ -481,10 +515,11 @@ final class YGAppUpdater: ObservableObject {
 
             let expectedBundleID = Bundle.main.bundleIdentifier ?? "com.winjay.personalvpn"
             let prepared = try await Task.detached(priority: .userInitiated) {
-                try Self.mountAndValidateDMG(dmgURL: dmgURL, expectedBundleID: expectedBundleID)
+                try await Self.mountAndValidateDMG(dmgURL: dmgURL, expectedBundleID: expectedBundleID)
             }.value
             attachedMountPoint = prepared.mountPoint
             try Task.checkCancellation()
+            guard generation == downloadGeneration else { throw CancellationError() }
 
             try Self.launchDetachedInstallerScript(
                 stagingDir: stagingDir,
@@ -514,7 +549,7 @@ final class YGAppUpdater: ObservableObject {
             // were somehow blocked by an external modal panel.
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard let self else { return }
+                guard let self, self.downloadGeneration == generation else { return }
                 if case .installing(let current) = self.phase, current.id == release.id {
                     self.phase = .failed(
                         release: release,
@@ -523,21 +558,26 @@ final class YGAppUpdater: ObservableObject {
                 }
             }
         } catch is CancellationError {
-            cleanupOnFailure()
-            phase = .available(release)
+            if generation == downloadGeneration {
+                phase = .available(release)
+            }
+            await cleanupOnFailure()
         } catch {
-            cleanupOnFailure()
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            phase = .failed(release: release, message: message)
+            if generation == downloadGeneration {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                phase = .failed(release: release, message: message)
+            }
+            await cleanupOnFailure()
         }
     }
 
-    private func downloadDMG(from remoteURL: URL, to localURL: URL, release: YGAppReleasePayload) async throws {
+    private func downloadDMG(from remoteURL: URL, to localURL: URL, release: YGAppReleasePayload, generation: UInt64) async throws {
         let attempts = YGAuthClient.downloadAttempts(for: remoteURL)
         var lastError: Error?
 
         for (index, attempt) in attempts.enumerated() {
             try Task.checkCancellation()
+            guard generation == downloadGeneration else { throw CancellationError() }
             if index > 0 {
                 try? FileManager.default.removeItem(at: localURL)
                 if case .downloading = phase {
@@ -558,13 +598,14 @@ final class YGAppUpdater: ObservableObject {
                     from: attempt.url,
                     to: localURL,
                     release: release,
+                    generation: generation,
                     configuration: config
                 )
                 return
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError {
-                if urlError.code == .cancelled || Task.isCancelled {
+                if urlError.code == .cancelled || Task.isCancelled || generation != downloadGeneration {
                     throw CancellationError()
                 }
                 lastError = urlError
@@ -585,12 +626,14 @@ final class YGAppUpdater: ObservableObject {
         from remoteURL: URL,
         to localURL: URL,
         release: YGAppReleasePayload,
+        generation: UInt64,
         configuration: URLSessionConfiguration
     ) async throws {
+        guard generation == downloadGeneration else { throw CancellationError() }
         let delegate = YGDMGDownloadDelegate(destinationURL: localURL) { [weak self] received, total in
             let progress: Double = total > 0 ? min(1, max(0, Double(received) / Double(total))) : 0
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.downloadGeneration == generation else { return }
                 if case .downloading = self.phase {
                     self.phase = .downloading(
                         release: release,
@@ -644,25 +687,61 @@ final class YGAppUpdater: ObservableObject {
         return "/Applications/YG VPN.app"
     }
 
-    nonisolated private static func mountAndValidateDMG(
-        dmgURL: URL,
-        expectedBundleID: String
-    ) throws -> (mountPoint: String, sourceAppPath: String) {
+    nonisolated private static func runProcessCapturingOutput(
+        executablePath: String,
+        arguments: [String]
+    ) throws -> (status: Int32, stdout: Data, stderr: Data) {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        proc.arguments = ["attach", "-nobrowse", "-readonly", "-plist", dmgURL.path]
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
-        proc.waitUntilExit()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        defer {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        // Drain stdout and stderr concurrently before waiting for exit to prevent 64KB pipe deadlocks.
+        final class OutputBox: @unchecked Sendable {
+            var stdout = Data()
+            var stderr = Data()
+        }
+        let box = OutputBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.stderr = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.wait()
+        proc.waitUntilExit()
+        return (proc.terminationStatus, box.stdout, box.stderr)
+    }
+
+    nonisolated private static func mountAndValidateDMG(
+        dmgURL: URL,
+        expectedBundleID: String
+    ) async throws -> (mountPoint: String, sourceAppPath: String) {
+        let attachResult = try runProcessCapturingOutput(
+            executablePath: "/usr/bin/hdiutil",
+            arguments: ["attach", "-nobrowse", "-readonly", "-plist", dmgURL.path]
+        )
+
+        let outData = attachResult.stdout
+        let errText = String(data: attachResult.stderr, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard proc.terminationStatus == 0 else {
-            throw YGAppUpdateError.mountFailed(errText.isEmpty ? "exit \(proc.terminationStatus)" : errText)
+        guard attachResult.status == 0 else {
+            throw YGAppUpdateError.mountFailed(errText.isEmpty ? "exit \(attachResult.status)" : errText)
         }
 
         guard let plist = try PropertyListSerialization.propertyList(from: outData, options: [], format: nil) as? [String: Any],
@@ -679,7 +758,7 @@ final class YGAppUpdater: ObservableObject {
         } else if let firstApp = (try? fm.contentsOfDirectory(atPath: mountPoint))?.first(where: { $0.hasSuffix(".app") }) {
             sourceAppPath = (mountPoint as NSString).appendingPathComponent(firstApp)
         } else {
-            detachDMGSync(mountPoint: mountPoint)
+            await detachDMG(at: mountPoint)
             throw YGAppUpdateError.appBundleNotFound
         }
 
@@ -688,26 +767,55 @@ final class YGAppUpdater: ObservableObject {
         guard let infoData = try? Data(contentsOf: infoPlistURL),
               let infoDict = try? PropertyListSerialization.propertyList(from: infoData, options: [], format: nil) as? [String: Any],
               let bundleID = infoDict["CFBundleIdentifier"] as? String else {
-            detachDMGSync(mountPoint: mountPoint)
+            await detachDMG(at: mountPoint)
             throw YGAppUpdateError.appBundleNotFound
         }
 
         if !expectedBundleID.isEmpty && bundleID != expectedBundleID {
-            detachDMGSync(mountPoint: mountPoint)
+            await detachDMG(at: mountPoint)
             throw YGAppUpdateError.bundleIdentifierMismatch(expected: expectedBundleID, actual: bundleID)
+        }
+
+        let signResult: (status: Int32, stdout: Data, stderr: Data)
+        do {
+            signResult = try runProcessCapturingOutput(
+                executablePath: "/usr/bin/codesign",
+                arguments: ["--verify", "--deep", "--strict", sourceAppPath]
+            )
+        } catch {
+            await detachDMG(at: mountPoint)
+            throw YGAppUpdateError.codeSignatureInvalid(error.localizedDescription)
+        }
+        guard signResult.status == 0 else {
+            let signErr = String(data: signResult.stderr, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            await detachDMG(at: mountPoint)
+            throw YGAppUpdateError.codeSignatureInvalid(signErr.isEmpty ? "exit \(signResult.status)" : signErr)
         }
 
         return (mountPoint, sourceAppPath)
     }
 
-    nonisolated private static func detachDMGSync(mountPoint: String) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        proc.arguments = ["detach", mountPoint, "-force"]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
+    nonisolated private static func detachDMG(at mountPoint: String) async {
+        await Task.detached(priority: .utility) {
+            let runDetach: ([String]) -> Int32? = { arguments in
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                proc.arguments = arguments
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    return proc.terminationStatus
+                } catch {
+                    return nil
+                }
+            }
+            if let status = runDetach(["detach", mountPoint]), status != 0 {
+                _ = runDetach(["detach", mountPoint, "-force"])
+            }
+        }.value
     }
 
     nonisolated private static func launchDetachedInstallerScript(
@@ -1018,9 +1126,14 @@ struct YGAppUpdateSheet: View {
         .padding(.top, 2)
     }
 
-    private static func formatDownloadProgress(received: Int64, total: Int64, progress: Double) -> String {
+    private static let byteCountFormatter: ByteCountFormatter = {
         let fmt = ByteCountFormatter()
         fmt.countStyle = .file
+        return fmt
+    }()
+
+    private static func formatDownloadProgress(received: Int64, total: Int64, progress: Double) -> String {
+        let fmt = byteCountFormatter
         let r = fmt.string(fromByteCount: max(0, received))
         if total > 0 {
             let t = fmt.string(fromByteCount: total)

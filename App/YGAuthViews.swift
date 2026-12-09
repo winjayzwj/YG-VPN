@@ -181,11 +181,7 @@ private struct YGAuthRegionBadge: View {
         let normalized = YGRegion.normalizedCode(regionCode)
         if normalized == "JP" {
             shape.fill(.white)
-                .overlay(
-                    Circle()
-                        .fill(Color(red: 0.74, green: 0, blue: 0.18))
-                        .frame(width: 6.5, height: 6.5)
-                )
+                .overlay(YGJapanFlagDot(diameter: 6.5))
                 .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
                 .frame(width: 18, height: 12)
         } else if let flag = YGRegion.flag(for: normalized) {
@@ -1227,12 +1223,16 @@ struct YGAccountPageView: View {
         if let nodeMonth = account.cloudNodes.compactMap({ $0.monthlyTraffic?.periodMonth }).first(where: { !$0.isEmpty }) {
             return nodeMonth
         }
+        return Self.periodMonthFormatter.string(from: Date())
+    }
+
+    private static let periodMonthFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
         formatter.dateFormat = "yyyy-MM"
-        return formatter.string(from: Date())
-    }
+        return formatter
+    }()
 
     private var monthlyTrafficCard: some View {
         let userTraffic = account.monthlyTraffic

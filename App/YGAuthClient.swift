@@ -801,6 +801,100 @@ enum YGDeviceIdentity {
     }
 }
 
+// MARK: - Refresh Token Single-Flight Coordinator
+
+/// Serializes concurrent refresh-token rotations so parallel 401 retries share a single
+/// `/api/v1/auth/refresh` call and late callers presenting a rotated token reuse the newer session.
+actor YGRefreshCoordinator {
+    private var generation: UInt64 = 0
+    private var inFlight: (generation: UInt64, token: String, task: Task<YGAuthSession, Error>)?
+    private var lastRotatedFromToken: String?
+    private var lastRotatedSession: YGAuthSession?
+
+    func refresh(
+        session: YGAuthSession,
+        latestStoredSession: @Sendable () -> YGAuthSession?,
+        performRefresh: @escaping @Sendable (YGAuthSession) async throws -> YGAuthSession
+    ) async throws -> YGAuthSession {
+        let startGen = generation
+        while let active = inFlight {
+            if active.generation == startGen, active.token == session.refreshToken {
+                let value = try await active.task.value
+                guard generation == startGen else { throw YGAuthError.sessionExpired }
+                return value
+            }
+            _ = try? await active.task.value
+        }
+        guard generation == startGen else { throw YGAuthError.sessionExpired }
+
+        if let newer = Self.newerSession(
+            for: session,
+            stored: latestStoredSession(),
+            cachedFrom: lastRotatedFromToken,
+            cachedSession: lastRotatedSession
+        ) {
+            return newer
+        }
+
+        let tokenBeingRefreshed = session.refreshToken
+        let task = Task { try await performRefresh(session) }
+        inFlight = (generation: startGen, token: tokenBeingRefreshed, task: task)
+        defer {
+            if inFlight?.generation == startGen, inFlight?.token == tokenBeingRefreshed {
+                inFlight = nil
+            }
+        }
+
+        let refreshed = try await task.value
+        guard generation == startGen else { throw YGAuthError.sessionExpired }
+        lastRotatedFromToken = tokenBeingRefreshed
+        lastRotatedSession = refreshed
+        return refreshed
+    }
+
+    func reset() {
+        generation &+= 1
+        inFlight?.task.cancel()
+        inFlight = nil
+        lastRotatedFromToken = nil
+        lastRotatedSession = nil
+    }
+
+    private static func newerSession(
+        for session: YGAuthSession,
+        stored: YGAuthSession?,
+        cachedFrom: String?,
+        cachedSession: YGAuthSession?
+    ) -> YGAuthSession? {
+        if let stored,
+           !stored.sessionExpired,
+           !stored.refreshToken.isEmpty,
+           stored.refreshToken != session.refreshToken,
+           stored.user.id == session.user.id,
+           stored.serverURL == session.serverURL {
+            return stored
+        }
+        // Only fall back to in-memory cache if Keychain still holds an active session for the same account
+        // (or if Keychain is unavailable in unit tests, where stored may be nil only when cachedSession matches
+        // and was never cleared by reset()).
+        if let stored,
+           stored.sessionExpired || stored.user.id != session.user.id || stored.serverURL != session.serverURL {
+            return nil
+        }
+        if let cachedFrom,
+           cachedFrom == session.refreshToken,
+           let cachedSession,
+           !cachedSession.sessionExpired,
+           !cachedSession.refreshToken.isEmpty,
+           cachedSession.refreshToken != session.refreshToken,
+           cachedSession.user.id == session.user.id,
+           cachedSession.serverURL == session.serverURL {
+            return cachedSession
+        }
+        return nil
+    }
+}
+
 // MARK: - Auth Client
 
 final class YGAuthClient: Sendable {
@@ -871,6 +965,7 @@ final class YGAuthClient: Sendable {
     let service: String
     private let directSession: URLSession
     private let standardSession: URLSession
+    private let refreshCoordinator = YGRefreshCoordinator()
 
     init(service: String) {
         self.service = service
@@ -1096,9 +1191,21 @@ final class YGAuthClient: Sendable {
         return false
     }
 
+    private static let preferProxyLock = NSLock()
+    private nonisolated(unsafe) static var _preferSystemProxyForPrimaryControlPlane = false
+
+    static func setPreferSystemProxyForPrimaryControlPlane(_ enabled: Bool) {
+        preferProxyLock.withLock { _preferSystemProxyForPrimaryControlPlane = enabled }
+    }
+
+    static var preferSystemProxyForPrimaryControlPlane: Bool {
+        preferProxyLock.withLock { _preferSystemProxyForPrimaryControlPlane }
+    }
+
     static func requestAttempts(
         for baseURL: String,
-        includeSystemProxy: Bool = hasActiveSystemProxy()
+        includeSystemProxy: Bool = hasActiveSystemProxy(),
+        preferSystemProxy: Bool = preferSystemProxyForPrimaryControlPlane
     ) throws -> [ControlPlaneRequestAttempt] {
         let normalized = try normalizeServerURL(baseURL)
         guard let components = URLComponents(string: normalized),
@@ -1108,16 +1215,26 @@ final class YGAuthClient: Sendable {
         if isLocalHost(host) {
             return [ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct)]
         }
-        var attempts: [ControlPlaneRequestAttempt] = [
-            ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct)
-        ]
-        if includeSystemProxy {
+        var attempts: [ControlPlaneRequestAttempt] = []
+        let proxyFirst = preferSystemProxy && includeSystemProxy && host.lowercased() == "vpn.zelya.ai"
+        if proxyFirst {
             attempts.append(ControlPlaneRequestAttempt(baseURL: normalized, transport: .systemProxy))
+            attempts.append(ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct))
+        } else {
+            attempts.append(ControlPlaneRequestAttempt(baseURL: normalized, transport: .direct))
+            if includeSystemProxy {
+                attempts.append(ControlPlaneRequestAttempt(baseURL: normalized, transport: .systemProxy))
+            }
         }
         if let alternate = alternateControlPlaneBaseURL(for: normalized) {
-            attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .direct))
-            if includeSystemProxy {
+            if proxyFirst {
                 attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .systemProxy))
+                attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .direct))
+            } else {
+                attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .direct))
+                if includeSystemProxy {
+                    attempts.append(ControlPlaneRequestAttempt(baseURL: alternate, transport: .systemProxy))
+                }
             }
         }
         return attempts
@@ -1319,12 +1436,17 @@ final class YGAuthClient: Sendable {
         if delta < 86_400 {
             return "\(Int(delta / 3600)) 小时前"
         }
+        return relativeDateFormatter.string(from: date)
+    }
+
+    /// Configured once and only read afterwards; `DateFormatter.string(from:)` is thread-safe.
+    private static let relativeDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = .autoupdatingCurrent
         formatter.dateFormat = "MM-dd HH:mm"
-        return formatter.string(from: date)
-    }
+        return formatter
+    }()
 
     static func relativeTimeText(fromISO text: String?, now: Date = Date()) -> String {
         guard let date = parseISO8601(text) else { return "近期活跃" }
@@ -1448,6 +1570,7 @@ final class YGAuthClient: Sendable {
             sessionExpired: false
         )
         try saveSession(session)
+        await refreshCoordinator.reset()
         return session
     }
 
@@ -1538,6 +1661,12 @@ final class YGAuthClient: Sendable {
         updated.avatarId = decoded.user.avatarId ?? avatarId ?? updated.avatarId
         updated.monthlyTraffic = mergedTraffic
         updated.sessionExpired = false
+        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
+        guard let currentStored = loadSession(),
+              currentStored.user.id == session.user.id,
+              currentStored.serverURL == session.serverURL else {
+            throw YGAuthError.sessionExpired
+        }
         try saveSession(updated)
         return updated
     }
@@ -1693,6 +1822,12 @@ final class YGAuthClient: Sendable {
         var updated = activeSession
         updated.devices.removeAll { $0.id == id }
         updated.sessionExpired = false
+        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
+        guard let currentStored = loadSession(),
+              currentStored.user.id == session.user.id,
+              currentStored.serverURL == session.serverURL else {
+            throw YGAuthError.sessionExpired
+        }
         try saveSession(updated)
         return updated
     }
@@ -1710,6 +1845,7 @@ final class YGAuthClient: Sendable {
             )
         }
         clearSession()
+        await refreshCoordinator.reset()
     }
 
     // MARK: - Authenticated Request with Single Refresh Retry
@@ -1756,6 +1892,16 @@ final class YGAuthClient: Sendable {
     }
 
     private func markSessionExpired(_ session: YGAuthSession) {
+        guard let stored = loadSession() else {
+            // Session was already cleared (e.g. logout); never resurrect a stale session in Keychain.
+            return
+        }
+        let sameAccount = stored.user.id == session.user.id && stored.serverURL == session.serverURL
+        let sameTokens = stored.refreshToken == session.refreshToken && stored.accessToken == session.accessToken
+        if !sameAccount || (!stored.sessionExpired && !sameTokens) {
+            // Another concurrent refresh or fresh re-login already persisted a newer active session.
+            return
+        }
         var expired = session
         expired.sessionExpired = true
         try? saveSession(expired)
@@ -1778,6 +1924,16 @@ final class YGAuthClient: Sendable {
             markSessionExpired(session)
             throw YGAuthError.sessionExpired
         }
+        return try await refreshCoordinator.refresh(
+            session: session,
+            latestStoredSession: { [self] in self.loadSession() },
+            performRefresh: { [self] current in
+                try await self.performRefreshRequest(current, baseURL: baseURL)
+            }
+        )
+    }
+
+    private func performRefreshRequest(_ session: YGAuthSession, baseURL: String) async throws -> YGAuthSession {
         struct RefreshBody: Encodable {
             let refreshToken: String
         }
@@ -1813,6 +1969,12 @@ final class YGAuthClient: Sendable {
             updated.device = device
         }
         updated.sessionExpired = false
+        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
+        guard let currentStored = loadSession(),
+              currentStored.user.id == session.user.id,
+              currentStored.serverURL == session.serverURL else {
+            throw YGAuthError.sessionExpired
+        }
         try saveSession(updated)
         return updated
     }

@@ -120,22 +120,102 @@ enum YGRuleEngine {
 
     // MARK: - Snapshot Loading
 
+    private struct SnapshotFingerprint: Equatable {
+        let path: String
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+    }
+
+    private static let snapshotCacheLock = NSLock()
+    nonisolated(unsafe) private static var snapshotCache: (fingerprint: SnapshotFingerprint, file: YGClashSnapshotFile)?
+
+    private static func snapshotFingerprint(at url: URL) -> SnapshotFingerprint? {
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return SnapshotFingerprint(
+            path: url.path,
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int(st.st_mtimespec.tv_nsec),
+            size: Int64(st.st_size)
+        )
+    }
+
+    /// Drops the in-process snapshot cache; called after every snapshot write.
+    static func invalidateClashSnapshotCache() {
+        snapshotCacheLock.lock()
+        snapshotCache = nil
+        snapshotCacheLock.unlock()
+    }
+
     static func loadClashSnapshotFile() -> YGClashSnapshotFile? {
-        let url = snapshotFileURL
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url) else {
-            return nil
+        loadClashSnapshotFile(at: snapshotFileURL)
+    }
+
+    /// Decodes the snapshot at most once per `(path, mtime, size)`; repeated main-actor reads hit memory.
+    static func loadClashSnapshotFile(at url: URL) -> YGClashSnapshotFile? {
+        guard let fingerprint = snapshotFingerprint(at: url) else { return nil }
+        snapshotCacheLock.lock()
+        if let cached = snapshotCache, cached.fingerprint == fingerprint {
+            snapshotCacheLock.unlock()
+            return cached.file
         }
+        snapshotCacheLock.unlock()
+
+        guard let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode(YGClashSnapshotFile.self, from: data) {
-            return decoded
+        guard let decoded = (try? decoder.decode(YGClashSnapshotFile.self, from: data))
+                ?? (try? JSONDecoder().decode(YGClashSnapshotFile.self, from: data)) else {
+            return nil
         }
-        return try? JSONDecoder().decode(YGClashSnapshotFile.self, from: data)
+        // Re-check so a concurrent writer never leaves a stale decode cached under the new fingerprint.
+        if snapshotFingerprint(at: url) == fingerprint {
+            snapshotCacheLock.lock()
+            snapshotCache = (fingerprint, decoded)
+            snapshotCacheLock.unlock()
+        }
+        return decoded
     }
 
     static func loadClashSnapshotMeta() -> YGClashSnapshotMeta? {
-        loadClashSnapshotFile()?.meta
+        loadClashSnapshotMeta(in: policyDirectoryURL)
+    }
+
+    /// Prefers the tiny `clash-snapshot.meta.json` sidecar so cold start never decodes a multi-MB snapshot.
+    static func loadClashSnapshotMeta(in directoryURL: URL) -> YGClashSnapshotMeta? {
+        let snapshotURL = directoryURL.appendingPathComponent("clash-snapshot.json", isDirectory: false)
+        let metaURL = directoryURL.appendingPathComponent("clash-snapshot.meta.json", isDirectory: false)
+        guard let snapshotPrint = snapshotFingerprint(at: snapshotURL) else { return nil }
+        if let metaPrint = snapshotFingerprint(at: metaURL),
+           (metaPrint.mtimeSec, metaPrint.mtimeNsec) >= (snapshotPrint.mtimeSec, snapshotPrint.mtimeNsec),
+           let data = try? Data(contentsOf: metaURL) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let meta = try? decoder.decode(YGClashSnapshotMeta.self, from: data) {
+                return meta
+            }
+        }
+        guard let meta = loadClashSnapshotFile(at: snapshotURL)?.meta else { return nil }
+        try? writeMetaSidecar(meta, in: directoryURL)
+        return meta
+    }
+
+    private static func writeMetaSidecar(_ meta: YGClashSnapshotMeta, in dir: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(meta)
+        let fm = FileManager.default
+        let destinationURL = dir.appendingPathComponent("clash-snapshot.meta.json", isDirectory: false)
+        let tempURL = dir.appendingPathComponent(".clash-snapshot-meta-\(UUID().uuidString).tmp")
+        guard fm.createFile(atPath: tempURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw YGTunnelError("无法保存 Clash 规则快照摘要。")
+        }
+        if rename(tempURL.path, destinationURL.path) != 0 {
+            try? fm.removeItem(at: tempURL)
+            throw YGTunnelError("无法保存 Clash 规则快照摘要。")
+        }
     }
 
     static func loadClashSnapshotRuleItems() -> [YGRuleSnapshot.Rule]? {
@@ -291,7 +371,7 @@ enum YGRuleEngine {
         var rules: [String] = []
 
         if settings.aiAppsViaVPN {
-            rules.append(contentsOf: try loadAIRules())
+            rules.append(contentsOf: loadAIRules())
         }
 
         for customRule in settings.rules {
@@ -357,19 +437,25 @@ enum YGRuleEngine {
 
     // MARK: - Internal Helpers
 
-    private static func runClashDiscovery(scriptURL: URL) async throws -> (Data, Data) {
-        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+    /// Runs a bundled Ruby script with concurrent GCD pipe draining and a bounded timeout.
+    /// Shared by `YGRuleEngine` and `YGYAMLImporter` so neither blocks Swift cooperative threads.
+    static func runRubyScript(
+        scriptURL: URL,
+        arguments: [String],
+        environment: [String: String],
+        timeoutSeconds: Int,
+        maxStdoutBytes: Int,
+        maxStderrBytes: Int,
+        launchError: Error? = nil,
+        timeoutError: Error,
+        emptyResultError: Error
+    ) async throws -> (Data, Data) {
         let process = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
-        process.arguments = ["--disable-gems", scriptURL.path, "discover", "--ai", "off"]
-        process.environment = [
-            "HOME": homePath,
-            "PATH": "/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-            "YG_RULE_SNAPSHOT": "1"
-        ]
+        process.arguments = ["--disable-gems", scriptURL.path] + arguments
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
@@ -383,7 +469,7 @@ enum YGRuleEngine {
             try process.run()
         } catch {
             process.terminationHandler = nil
-            throw error
+            throw launchError ?? error
         }
         try? stdoutPipe.fileHandleForWriting.close()
         try? stderrPipe.fileHandleForWriting.close()
@@ -409,12 +495,12 @@ enum YGRuleEngine {
                     // so cooperative threads are never blocked and RunLoop wakeup races cannot hang.
                     ioGroup.enter()
                     DispatchQueue.global(qos: .userInitiated).async {
-                        box.out = Self.readAllFD(outFD, maxBytes: 128 * 1024)
+                        box.out = Self.readAllFD(outFD, maxBytes: maxStdoutBytes)
                         ioGroup.leave()
                     }
                     ioGroup.enter()
                     DispatchQueue.global(qos: .userInitiated).async {
-                        box.err = Self.readAllFD(errFD, maxBytes: 16 * 1024 * 1024)
+                        box.err = Self.readAllFD(errFD, maxBytes: maxStderrBytes)
                         ioGroup.leave()
                     }
                     ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
@@ -424,11 +510,11 @@ enum YGRuleEngine {
                 }
             }
             group.addTask {
-                try await Task.sleep(for: .seconds(20))
+                try await Task.sleep(for: .seconds(timeoutSeconds))
                 if process.isRunning {
                     process.terminate()
                 }
-                throw YGTunnelError("读取本机 Clash 规则超时，请稍后重试。")
+                throw timeoutError
             }
 
             defer {
@@ -440,10 +526,29 @@ enum YGRuleEngine {
             }
 
             guard let first = try await group.next() else {
-                throw YGTunnelError("读取本机 Clash 规则失败。")
+                throw emptyResultError
             }
             return first
         }
+    }
+
+    private static func runClashDiscovery(scriptURL: URL) async throws -> (Data, Data) {
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        return try await runRubyScript(
+            scriptURL: scriptURL,
+            arguments: ["discover", "--ai", "off"],
+            environment: [
+                "HOME": homePath,
+                "PATH": "/usr/bin:/bin",
+                "LANG": "en_US.UTF-8",
+                "YG_RULE_SNAPSHOT": "1"
+            ],
+            timeoutSeconds: 20,
+            maxStdoutBytes: 128 * 1024,
+            maxStderrBytes: 16 * 1024 * 1024,
+            timeoutError: YGTunnelError("读取本机 Clash 规则超时，请稍后重试。"),
+            emptyResultError: YGTunnelError("读取本机 Clash 规则失败。")
+        )
     }
 
     private nonisolated static func readAllFD(_ fd: Int32, maxBytes: Int) -> Data {
@@ -496,11 +601,19 @@ enum YGRuleEngine {
             _ = Darwin.chmod(destinationURL.path, mode_t(0o600))
         } catch {
             try? fm.removeItem(at: tempURL)
+            invalidateClashSnapshotCache()
             throw YGTunnelError("保存 Clash 规则快照失败：\(error.localizedDescription)")
         }
+        invalidateClashSnapshotCache()
+        try? writeMetaSidecar(file.meta, in: dir)
     }
 
-    private static func loadAIRules() throws -> [String] {
+    /// Exact number of leading AI priority rules emitted when `aiAppsViaVPN` is enabled.
+    static var aiRuleCount: Int {
+        loadAIRules().count
+    }
+
+    private static func loadAIRules() -> [String] {
         let policy: AIPolicy
         if let url = Bundle.main.url(forResource: "ai-policy", withExtension: "json"),
            let data = try? Data(contentsOf: url),

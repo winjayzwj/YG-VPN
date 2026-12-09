@@ -956,7 +956,7 @@ struct TestSubscriptionsRunner {
         try expect(!renderedA.contains("fallback-filter:"), "C1: must not emit blocking fallback-filter")
         try expect(!renderedA.contains("dns-query#"), "C1: must not emit tunneled DoH DNS")
         try expect(!renderedA.contains("YG-DNS-PROXY"), "C1: must not inject dead YG-DNS-PROXY group")
-        try expect(renderedA.contains("DOMAIN,vpn.zelya.ai,DIRECT"), "C1: direct custom control plane must bypass proxy")
+        try expect(!renderedA.contains("DOMAIN,vpn.zelya.ai,DIRECT"), "C1: connected vpn.zelya.ai must route via proxy for fast CF edge")
         try expect(!renderedA.contains("DOMAIN,yg-vpn.juvymark1.workers.dev,DIRECT"), "C1: public workers.dev control plane must not be forced DIRECT")
         try expectEqual(
             YGMihomoEngine.ensureIPCIDRNoResolve("IP-CIDR,173.245.48.0/20,YG"),
@@ -2274,8 +2274,16 @@ struct TestSubscriptionsRunner {
             "sniffer must include QUIC UDP 443 sniffing"
         )
         try expect(
+            hybridYAML.contains("    - \"captive.apple.com\""),
+            "fake-ip-filter must include captive.apple.com for macOS captive portal detection"
+        )
+        try expect(
             hybridYAML.contains("  route-exclude-address:\n    - \"203.0.113.88/32\""),
             "TUN mode with SSH relay IPv4 host must exclude relay /32 from TUN routes"
+        )
+        try expect(
+            !hybridYAML.contains("DOMAIN,203.0.113.88,DIRECT"),
+            "TUN mode with IPv4 SSH relay must use route-exclude-address, not a DOMAIN rule"
         )
 
         // IPv6 SSH relay host exclusion uses /128
@@ -2294,9 +2302,69 @@ struct TestSubscriptionsRunner {
             ipv6RelayYAML.contains("  route-exclude-address:\n    - \"2001:db8::99/128\""),
             "TUN mode with SSH relay IPv6 host must exclude relay /128 from TUN routes"
         )
+        try expect(
+            !ipv6RelayYAML.contains("DOMAIN,2001:db8::99,DIRECT"),
+            "TUN mode with IPv6 SSH relay must use route-exclude-address, not a DOMAIN rule"
+        )
+
+        // Hostname SSH relay in TUN global mode emits top-priority deduplicated DOMAIN,<host>,DIRECT rule
+        let tunGlobalSettings = YGSettings(mode: "all", proxyEnabled: true, tunEnabled: true, mixedPort: 17894)
+        let hostRelayYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: "198.51.100.20",
+            port: 51820,
+            settings: tunGlobalSettings,
+            rules: ["DOMAIN-SUFFIX,google.com,YG", "DOMAIN,relay-jp.example.com,DIRECT", "MATCH,YG"],
+            runtimeDir: runtimeDir,
+            relayMode: "ssh",
+            relayHost: "Relay-JP.Example.COM"
+        )
+        let relayRuleLine = "  - \"DOMAIN,relay-jp.example.com,DIRECT\""
+        let proxyRuleLine = "  - \"DOMAIN-SUFFIX,google.com,YG\""
+        let matchRuleLine = "  - \"MATCH,YG\""
+        let relayRuleCount = hostRelayYAML.components(separatedBy: relayRuleLine).count - 1
+        try expectEqual(
+            relayRuleCount,
+            1,
+            "TUN mode with hostname SSH relay must emit deduplicated DOMAIN,<host>,DIRECT rule exactly once"
+        )
+        if let relayRange = hostRelayYAML.range(of: relayRuleLine),
+           let proxyRange = hostRelayYAML.range(of: proxyRuleLine),
+           let matchRange = hostRelayYAML.range(of: matchRuleLine) {
+            try expect(
+                relayRange.lowerBound < proxyRange.lowerBound && relayRange.lowerBound < matchRange.lowerBound,
+                "hostname SSH relay DIRECT rule must appear before proxy rules and MATCH"
+            )
+        } else {
+            throw TestFailure(description: "expected relay, proxy, and MATCH rule lines in hostRelayYAML")
+        }
+        try expect(
+            !hostRelayYAML.contains("route-exclude-address:"),
+            "hostname SSH relay must not emit invalid IP route-exclude-address"
+        )
+        try expect(
+            hostRelayYAML.contains("    - \"captive.apple.com\""),
+            "TUN global config fake-ip-filter must include captive.apple.com"
+        )
 
         // 2. Single-member nodes keep direct binding (no url-test overhead)
         let nonTunSettings = YGSettings(mode: "rule", proxyEnabled: true, tunEnabled: false, mixedPort: 17894)
+        let nonTunHostRelayYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
+            tunnelConfig: tunnelConfig,
+            peer: peer,
+            server: "198.51.100.20",
+            port: 51820,
+            settings: nonTunSettings,
+            rules: ["MATCH,YG"],
+            runtimeDir: runtimeDir,
+            relayMode: "ssh",
+            relayHost: "relay-jp.example.com"
+        )
+        try expect(
+            !nonTunHostRelayYAML.contains(relayRuleLine),
+            "non-TUN mode must not emit TUN-only hostname SSH relay DIRECT rule"
+        )
         let wgOnlyYAML = try YGMihomoEngine.renderCompanyNodeConfigYAML(
             tunnelConfig: tunnelConfig,
             peer: peer,
@@ -2346,6 +2414,20 @@ struct TestSubscriptionsRunner {
             nil,
             "detectForeignTunConflict(tunEnabled: false) must always return nil"
         )
+        try expectEqual(
+            YGMihomoEngine.detectForeignTunConflict(tunEnabled: true, ownTunActive: true),
+            nil,
+            "detectForeignTunConflict(tunEnabled: true, ownTunActive: true) must skip netstat and return nil"
+        )
+        let hostNetstat = try runCommand(executable: "/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"])
+        if hostNetstat.exitCode == 0 {
+            let expectedForeignIface = YGMihomoEngine.detectForeignTunRoute(in: hostNetstat.stdout)
+            try expectEqual(
+                YGMihomoEngine.detectForeignTunConflict(tunEnabled: true, ownTunActive: false),
+                expectedForeignIface,
+                "detectForeignTunConflict(tunEnabled: true, ownTunActive: false) must always inspect netstat routes"
+            )
+        }
         let defaultUtunNetstat = """
         Destination        Gateway            Flags               Netif Expire
         default            172.19.0.1         UGScg                 utun7

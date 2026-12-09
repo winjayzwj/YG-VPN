@@ -198,7 +198,7 @@ private struct RuleSource: View {
             if let loaded {
                 RuleList(
                     rows: rows,
-                    aiRuleOffset: loaded.aiEnabled == true ? 2 : 0,
+                    aiRuleOffset: loaded.aiEnabled == true ? YGRuleEngine.aiRuleCount : 0,
                     hiddenCount: hiddenCount,
                     isSubscriptionSnapshot: loaded.source.hasPrefix("subscription:"),
                     query: $externalQuery,

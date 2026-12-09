@@ -6,52 +6,107 @@ struct YGLineReading {
     let milliseconds: Double?
     let date = Date()
 
+    private static let probeTimeout: TimeInterval = 2.5
+    private static let udpOnlyProtocols: Set<String> = ["hysteria", "hysteria2", "hy2", "tuic", "wireguard", "wg"]
+
     // An idle endpoint can be timed without starting a second WireGuard session
     // or binding the configured ListenPort. The UI labels this separately.
     static func measure(_ profile: VPNProfile) async -> Self {
-        await Task.detached(priority: .utility) {
-            if profile.hasWireGuardConfig {
-                guard let config = try? profile.parsed(),
-                      let host = config.peers.compactMap(\.endpoint).first?.host else {
-                    return Self(milliseconds: nil)
-                }
-                switch host {
-                case .ipv4(let ip):
-                    return Self(milliseconds: ping(String(describing: ip), ipv6: false))
-                case .ipv6(let ip):
-                    return Self(milliseconds: ping(String(describing: ip), ipv6: true))
-                case .name(let name, _):
-                    return Self(milliseconds: ping(name, ipv6: false) ?? ping(name, ipv6: true))
-                @unknown default:
-                    return Self(milliseconds: nil)
-                }
+        if profile.hasWireGuardConfig {
+            guard let config = try? profile.parsed(),
+                  let host = config.peers.compactMap(\.endpoint).first?.host else {
+                return Self(milliseconds: nil)
             }
+            switch host {
+            case .ipv4(let ip):
+                return Self(milliseconds: await ping(String(describing: ip), ipv6: false))
+            case .ipv6(let ip):
+                return Self(milliseconds: await ping(String(describing: ip), ipv6: true))
+            case .name(let name, _):
+                return Self(milliseconds: await pingEither(name))
+            @unknown default:
+                return Self(milliseconds: nil)
+            }
+        }
 
-            guard let rawHost = profile.endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawHost.isEmpty else {
-                return Self(milliseconds: nil)
-            }
-            let cleanHost: String
-            if rawHost.hasPrefix("["), rawHost.hasSuffix("]"), rawHost.count > 2 {
-                cleanHost = String(rawHost.dropFirst().dropLast())
-            } else {
-                cleanHost = rawHost
-            }
-            guard !cleanHost.isEmpty,
-                  !cleanHost.contains(where: { $0.isWhitespace }) else {
-                return Self(milliseconds: nil)
-            }
-            if IPv4Address(cleanHost) != nil {
-                return Self(milliseconds: ping(cleanHost, ipv6: false))
-            }
-            if IPv6Address(cleanHost) != nil {
-                return Self(milliseconds: ping(cleanHost, ipv6: true))
-            }
-            return Self(milliseconds: ping(cleanHost, ipv6: false) ?? ping(cleanHost, ipv6: true))
-        }.value
+        guard let rawHost = profile.endpointHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty else {
+            return Self(milliseconds: nil)
+        }
+        let cleanHost: String
+        if rawHost.hasPrefix("["), rawHost.hasSuffix("]"), rawHost.count > 2 {
+            cleanHost = String(rawHost.dropFirst().dropLast())
+        } else {
+            cleanHost = rawHost
+        }
+        guard !cleanHost.isEmpty,
+              !cleanHost.hasPrefix("-"),
+              !cleanHost.contains(where: { $0.isWhitespace }) else {
+            return Self(milliseconds: nil)
+        }
+        // A TCP handshake to the known proxy port is faster and more accurate than spawning ping.
+        let protocolName = profile.protocolType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if let port = profile.endpointPort, (1...65535).contains(port), !udpOnlyProtocols.contains(protocolName),
+           let rtt = await tcpConnectRTT(host: cleanHost, port: port) {
+            return Self(milliseconds: rtt)
+        }
+        if IPv4Address(cleanHost) != nil {
+            return Self(milliseconds: await ping(cleanHost, ipv6: false))
+        }
+        if IPv6Address(cleanHost) != nil {
+            return Self(milliseconds: await ping(cleanHost, ipv6: true))
+        }
+        return Self(milliseconds: await pingEither(cleanHost))
     }
 
-    private static func ping(_ host: String, ipv6: Bool) -> Double? {
+    /// Pings IPv4 and IPv6 concurrently (bounded by one timeout) and prefers the IPv4 result.
+    private static func pingEither(_ host: String) async -> Double? {
+        async let v4 = ping(host, ipv6: false)
+        async let v6 = ping(host, ipv6: true)
+        let first = await v4
+        let second = await v6
+        return first ?? second
+    }
+
+    private final class ProbeState: @unchecked Sendable {
+        // Only touched on the probe's serial queue.
+        var finished = false
+    }
+
+    private static func tcpConnectRTT(host: String, port: Int) async -> Double? {
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return nil }
+        let params = NWParameters.tcp
+        params.preferNoProxies = true
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        let queue = DispatchQueue(label: "com.winjay.personalvpn.tcp-probe")
+        let state = ProbeState()
+        let started = DispatchTime.now().uptimeNanoseconds
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Double?, Never>) in
+            let finish: @Sendable (Double?) -> Void = { value in
+                guard !state.finished else { return }
+                state.finished = true
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                continuation.resume(returning: value)
+            }
+            connection.stateUpdateHandler = { newState in
+                switch newState {
+                case .ready:
+                    let elapsed = DispatchTime.now().uptimeNanoseconds &- started
+                    finish(Double(elapsed) / 1_000_000)
+                case .failed, .cancelled, .waiting:
+                    finish(nil)
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + probeTimeout) { finish(nil) }
+        }
+    }
+
+    /// Runs ping without blocking a cooperative thread; terminated after `probeTimeout`.
+    private static func ping(_ host: String, ipv6: Bool) async -> Double? {
         guard !host.isEmpty, !host.hasPrefix("-") else { return nil }
         let process = Process()
         let output = Pipe()
@@ -60,14 +115,26 @@ struct YGLineReading {
         process.environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 4) {
-            if process.isRunning { process.terminate() }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Double?, Never>) in
+            process.terminationHandler = { _ in
+                let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                guard let range = text.range(of: "time[=<][0-9.]+", options: .regularExpression) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: Double(text[range].dropFirst(5)))
+            }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(returning: nil)
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + probeTimeout) {
+                if process.isRunning { process.terminate() }
+            }
         }
-        process.waitUntilExit()
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard let range = text.range(of: "time[=<][0-9.]+", options: .regularExpression) else { return nil }
-        return Double(text[range].dropFirst(5))
     }
 }
 

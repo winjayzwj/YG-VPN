@@ -443,51 +443,6 @@ module ClashPolicy
     raise Error, 'core_signature_invalid' unless ok
   end
 
-  # Valid DIRECT rules need normal outbound sockets. Deny writes outside our
-  # runtime, reading the original Party config, other execs, and nonlocal binds.
-  SANDBOX = <<~SB
-    (version 1)
-    (allow default)
-    (deny file-write*)
-    (allow file-write* (subpath (param "RUNTIME")))
-    (deny file-read* (subpath (param "PARTY")))
-    (deny process-exec*)
-    (allow process-exec* (literal (param "CORE")))
-    (deny network-bind)
-    (allow network-bind (local ip "localhost:*") (subpath (param "RUNTIME")))
-  SB
-
-  def self.core_args(dir)
-    raise Error, 'elevated_launch_refused' if Process.euid.zero? || Process.euid != Process.uid
-    core = File.join(dir,'mihomo')
-    FileUtils.copy_file(BINARY, core)
-    File.chmod(0500,core)
-    verify_core(core)
-    ['/usr/bin/sandbox-exec','-D',"RUNTIME=#{dir}",'-D',"CORE=#{core}",'-D',"PARTY=#{File.realpath(ROOT)}",
-     '-p',SANDBOX,core,'-d',dir,'-f',File.join(dir,'config.json')]
-  end
-
-  def self.clock
-    Process.clock_gettime(Process::CLOCK_MONOTONIC)
-  end
-
-  def self.terminate(pid)
-    return unless pid
-    return if Process.waitpid(pid, Process::WNOHANG)
-    Process.kill('TERM',pid)
-    deadline = clock + 0.8
-    until Process.waitpid(pid, Process::WNOHANG)
-      if clock > deadline
-        Process.kill('KILL',pid)
-        Process.waitpid(pid)
-        break
-      end
-      sleep 0.02
-    end
-  rescue Errno::ESRCH, Errno::ECHILD
-    nil
-  end
-
   def self.ports(options)
     external = {'socks'=>options.fetch('--socks-port'),'http'=>options.fetch('--http-port')}
     external['mixed'] = options['--mixed-port'] if options.key?('--mixed-port')
@@ -498,31 +453,6 @@ module ClashPolicy
     [external, upstream]
   rescue KeyError, ArgumentError
     raise Error, 'invalid_ports'
-  end
-
-  def self.verify_runtime(plan, socket, pid, ports)
-    if plan.live_rules
-      rows = get(socket,'/rules').fetch('rules')
-      actual = rows.slice(plan.prefix.size, plan.live_rules.size)
-      raise Error, 'effective_rules_changed' unless actual && actual.size == plan.live_rules.size &&
-        actual.map { |a| a.values_at('type','payload') } == plan.expected_live
-    end
-    unless plan.providers.empty?
-      running = get(socket,'/providers/rules').fetch('providers')
-      raise Error, 'invalid_provider_cache' unless running.keys.sort == plan.providers.keys.sort &&
-        running.all? do |name, p|
-          count = p['ruleCount']
-          count.is_a?(Integer) && count.positive? && count == plan.provider_counts.fetch(name, count)
-        end
-    end
-    owned_ports!(pid, ports)
-  end
-
-  def self.owned_ports!(pid, ports)
-    # A successful connect alone could belong to another process on a busy port.
-    names = IO.popen(['/usr/sbin/lsof','-nP','-a','-p',pid.to_s,'-iTCP','-sTCP:LISTEN','-Fn'],err: File::NULL,&:read)
-    expected = ports.map { |n| "n127.0.0.1:#{n}" }
-    raise Error, 'listen_failed' unless names.lines.map(&:strip).grep(/^n/).sort == expected.sort
   end
 
   def self.emit(h)
@@ -563,119 +493,18 @@ module ClashPolicy
     nil
   end
 
-  def self.closed_input?(delay)
-    return false unless IO.select([STDIN],nil,nil,delay)
-    # The contract has no stdin commands. EOF (also from a dead parent) or
-    # any unsolicited input ends this instance.
-    true
-  end
-
-  def self.front_path(path)
-    raise Error, 'missing_policy_front' if path.to_s.empty? || !path.start_with?('/')
-    real = File.realpath(path)
-    stat = File.stat(real)
-    raise Error, 'invalid_policy_front' unless stat.file? && File.executable?(real) && (stat.mode & 06022).zero? &&
-      system('/usr/bin/codesign','--verify','--strict',real,out:File::NULL,err:File::NULL)
-    real
-  rescue SystemCallError
-    raise Error, 'missing_policy_front'
-  end
-
-  def self.serve(plan, external, upstream, front = ENV['YG_POLICY_FRONT'], snapshot: nil)
-    front = front_path(front)
-    password = SecureRandom.hex(32)
-    stopped = false
-    %w[TERM INT HUP].each { |sig| Signal.trap(sig) { stopped = true } }
-    Dir.mktmpdir('yg-policy-', '/private/tmp') do |dir|
-      begin
-        policy_port = TCPServer.open('127.0.0.1',0) { |s| s.addr[1] }
-      end while (external.values + [upstream]).include?(policy_port)
-      plan.materialize(dir,policy_port,upstream,password)
-      args = core_args(dir)
-      sock = File.join(dir,'api.sock')
-      env = {'HOME'=>dir,'TMPDIR'=>dir,'PATH'=>'/usr/bin:/bin','LANG'=>'C'}
-      return if stopped || closed_input?(0)
-      pid = Process.spawn(env, *args, '-ext-ctl-unix',sock, unsetenv_others:true,
-                          chdir:dir, in:File::NULL,out:File::NULL,err:File::NULL,close_others:true)
-      begin
-        deadline = clock + 10
-        until File.socket?(sock)
-          return if stopped || closed_input?(0.03)
-          raise Error, 'core_start_failed' if Process.waitpid(pid,Process::WNOHANG)
-          raise Error, 'core_timeout' if clock >= deadline
-        end
-        # Controller initialization can precede listener and provider setup.
-        loop do
-          return if stopped || closed_input?(0)
-          raise Error, 'core_start_failed' if Process.waitpid(pid,Process::WNOHANG)
-          begin
-            verify_runtime(plan,sock,pid,[policy_port])
-            break
-          rescue Error => e
-            raise unless %w[listen_failed invalid_provider_cache controller_read_failed effective_rules_changed].include?(e.message)
-            raise if clock >= deadline
-            return if stopped || closed_input?(0.1)
-          end
-        end
-        # Retire the verification API and private credential file before
-        # admitting clients. Both processes retain the session secret in memory.
-        File.unlink(sock)
-        File.unlink(File.join(dir,'config.json'))
-        return if stopped || closed_input?(0)
-        input, writer = IO.pipe
-        reader, output = IO.pipe
-        front_pid = Process.spawn(env,front,'policy-front',unsetenv_others:true,chdir:dir,
-                                  in:input,out:output,err:File::NULL,close_others:true)
-        input.close
-        output.close
-        writer.puts(JSON.generate('socksPort'=>external.fetch('socks'),'httpPort'=>external.fetch('http'),
-                    'mixedPort'=>external.fetch('mixed',0),'policyPort'=>policy_port,'password'=>password,
-                    'processRules'=>plan.process_rules))
-        writer.flush
-        deadline = clock + 10
-        notice = +''
-        until notice.include?("\n")
-          return if stopped || closed_input?(0)
-          raise Error, 'front_timeout' if clock >= deadline
-          next unless IO.select([reader],nil,nil,0.05)
-          chunk = reader.read_nonblock(1024,exception:false)
-          raise Error, 'front_start_failed' unless chunk.is_a?(String) && notice.bytesize < 4096
-          notice << chunk
-        end
-        raise Error, 'front_start_failed' unless JSON.parse(notice.lines.first)['event'] == 'ready'
-        owned_ports!(front_pid,external.values)
-        emit(plan.info.merge('event'=>'ready'))
-        # A slow or closed reader cannot hold up readiness or child supervision.
-        snapshot_writer = Thread.new { publish_snapshot(plan, snapshot) } if snapshot
-        until stopped || closed_input?(0.1)
-          raise Error, 'core_exited' if Process.waitpid(pid,Process::WNOHANG)
-          raise Error, 'front_exited' if Process.waitpid(front_pid,Process::WNOHANG)
-        end
-      ensure
-        snapshot_writer&.kill
-        [writer,reader,input,output].compact.each { |pipe| pipe.close unless pipe.closed? }
-        terminate(front_pid)
-        terminate(pid)
-      end
-    end
-  end
-
   def self.main(argv)
     File.umask(0077)
     snapshot = snapshot_pipe
     command, *pairs = argv
-    raise Error, 'invalid_arguments' unless %w[discover serve].include?(command) && pairs.size.even?
+    raise Error, 'invalid_arguments' unless command == 'discover' && pairs.size.even?
     options = pairs.each_slice(2).to_h
-    raise Error, 'invalid_arguments' unless (options.keys - %w[--mixed-port --socks-port --http-port --upstream-port --ai --front]).empty?
+    raise Error, 'invalid_arguments' unless (options.keys - %w[--ai]).empty?
     raise Error, 'invalid_arguments' unless %w[on off].include?(options.fetch('--ai','on'))
     verify_core(BINARY)
     plan = Plan.new(*source, options.fetch('--ai','on') == 'on')
-    if command == 'discover'
-      emit(plan.info.merge('event'=>'discovered'))
-      publish_snapshot(plan, snapshot) if snapshot
-    else
-      serve(plan,*ports(options),options['--front'] || ENV['YG_POLICY_FRONT'], snapshot: snapshot)
-    end
+    emit(plan.info.merge('event'=>'discovered'))
+    publish_snapshot(plan, snapshot) if snapshot
   end
 end
 

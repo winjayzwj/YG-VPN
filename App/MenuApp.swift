@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Network
 import NetworkExtension
 import OSLog
 import Security
@@ -15,7 +16,8 @@ enum PersonalVPNMain {
         let app = NSApplication.shared
         let delegate = MenuApp()
         app.delegate = delegate
-        app.setActivationPolicy(.accessory)
+        let showInDock = UserDefaults.standard.bool(forKey: YGPreferenceKeys.showInDock)
+        app.setActivationPolicy(showInDock ? .regular : .accessory)
         withExtendedLifetime(delegate) { app.run() }
     }
 }
@@ -100,23 +102,40 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private var fallbackNodeID: String?
     private var nodeNotice: String?
     private var applyingSettings = false
+    private var isTogglingQuickControl = false
     private var lineReadings: [String: YGLineReading] = [:]
     private var measuringNodes = Set<String>()
     private var measurementQueue: [String] = []
     private var measuring = false
+    private var measurementRenderPending = false
+    private static let maxConcurrentMeasurements = 6
     private var confirmedThisSession = false
     private var reconnectEnabled: Bool { UserDefaults.standard.bool(forKey: "ygAutoReconnect") }
     private var statusTask: Task<Void, Never>?
+    private var lastWakeAt: Date?
+    private let wakeGraceInterval: TimeInterval = 20
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.winjay.personalvpn.netpath", qos: .utility)
+    private var lastNetworkPathSignature: String?
+    private var networkChangeTask: Task<Void, Never>?
     private var lastProblem: String?
     private let systemProxy = YGSystemProxy()
-    private var proxyApplied = false
+    private var proxyApplied = false {
+        didSet {
+            YGAuthClient.setPreferSystemProxyForPrimaryControlPlane(proxyApplied)
+        }
+    }
     private var appliedSystemProxyPorts: (socks: Int, http: Int)?
     private var proxyAppliedViaHelper = false
     private var tunHelperReady = YGTunHelper.isHelperInstalled
+    private var tunHelperNeedsUpgrade = false
+    private var isDisconnecting = false
     private var isInstallingTunHelper = false
+    private var isUninstallingTunHelper = false
     private var helperInstallTask: Task<Void, Error>?
     private var helperInstallDeclined = false
     private var enablingSystemProxy = false
+    private var pendingSystemProxyPorts: (socks: Int, http: Int)?
     private var clashSnapshotMeta: YGClashSnapshotMeta? = YGRuleEngine.loadClashSnapshotMeta()
     private var cachedPreviewSnapshot: YGRuleSnapshot?
     private var settingsWindow: NSWindow?
@@ -130,14 +149,20 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private var menuBarLatency: Double?
     private let menuPanel = YGStatusPanel()
 
-    /// Installs standard App & Edit menus so Cmd+V/C/X/A/Z work in every TextField and SecureField
-    /// even when running with `.accessory` activation policy.
+    /// Installs standard App, Edit, and Window menus so Cmd+V/C/X/A/Z and Dock mode window commands
+    /// work reliably across both `.accessory` and `.regular` activation policies.
     private func installMainMenu() {
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "意构加速")
         appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏意构加速", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthersItem = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出意构加速", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
@@ -158,7 +183,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
         NSApplication.shared.mainMenu = mainMenu
+        NSApplication.shared.windowsMenu = windowMenu
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -167,6 +202,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         NotificationCenter.default.addObserver(self, selector: #selector(probeNow), name: .init("YGProbeNow"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reconnectNow), name: .init("YGReconnect"), object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
+        startNetworkPathMonitor()
         NotificationCenter.default.addObserver(self, selector: #selector(syncUIVisibility), name: NSWindow.didResignKeyNotification, object: menuPanel)
         NotificationCenter.default.addObserver(self, selector: #selector(syncUIVisibility), name: NSWindow.willCloseNotification, object: menuPanel)
         menuPanel.install(VPNPanel(
@@ -192,6 +228,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem.button?.setAccessibilityLabel("意构加速")
         loadStoredSettings()
+        updateDockVisibility()
         restorePersistedUIState()
         bindNavigationPersistence()
         message = "正在载入…"
@@ -201,7 +238,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             catch { profileReadError = error.localizedDescription }
             authSession = authClient.loadSession()
             if hasSystemTunnelPermission { manager = try? await loadManager() }
-            tunHelperReady = await YGTunHelper.isHelperReachable()
+            _ = await refreshTunHelperStatus()
             clashSnapshotMeta = YGRuleEngine.loadClashSnapshotMeta()
             await loadActiveSubscriptionIfNeeded()
             refreshPreviewSnapshotCache()
@@ -219,7 +256,9 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                       let http = panelModel.settings.effectiveHTTPPort else { return false }
                 return systemProxy.isAlreadyApplied(socksPort: socks, httpPort: http)
             }()
-            if !tunnelActive && systemProxy.ownsSettings && !willReuseSystemProxy {
+            let helperHasProxySnapshot = tunHelperReady && YGTunHelper.hasProxySnapshot
+            let hasStaleSystemProxy = systemProxy.ownsSettings || helperHasProxySnapshot
+            if !tunnelActive && hasStaleSystemProxy && !willReuseSystemProxy {
                 let configuredPorts = [
                     panelModel.settings.mixedPort,
                     panelModel.settings.httpPort,
@@ -231,14 +270,19 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     if tunHelperReady {
                         try? await YGTunHelper.clearSystemProxy()
                     }
-                    if systemProxy.ownsSettings {
+                    if systemProxy.refreshOwnsSettings() {
                         try? systemProxy.disable()
                     }
                 } else {
-                    do {
-                        try systemProxy.disable()
-                    } catch {
-                        YGTunnel.log.error("failed to clear pre-existing system proxy on startup: \(error.localizedDescription, privacy: .public)")
+                    if helperHasProxySnapshot {
+                        try? await YGTunHelper.clearSystemProxy()
+                    }
+                    if systemProxy.refreshOwnsSettings() {
+                        do {
+                            try systemProxy.disable()
+                        } catch {
+                            YGTunnel.log.error("failed to clear pre-existing system proxy on startup: \(error.localizedDescription, privacy: .public)")
+                        }
                     }
                 }
             }
@@ -292,6 +336,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         flushCloudTrafficOnTerminate()
         resetTrafficTracking(for: nil)
         wantsConnection = false
+        isDisconnecting = false
+        lastWakeAt = nil
         pendingNodeID = nil
         pendingSubscriptionID = nil
         switchingSubscriptionID = nil
@@ -299,6 +345,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         retryTask?.cancel()
         statusTask?.cancel()
         liveGroupsRefreshTask?.cancel()
+        stopNetworkPathMonitor()
         stopPeriodicSync()
         YGAppUpdater.shared.stopPeriodicChecks()
         activeSyncTask?.cancel()
@@ -355,7 +402,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private var canManageNodes: Bool {
-        startupComplete && profileReadError == nil && !applyingSettings && message == nil && status != .disconnecting
+        startupComplete && profileReadError == nil && !applyingSettings && !isDisconnecting && message == nil && status != .disconnecting
     }
 
     private var switchingID: String? {
@@ -463,7 +510,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return (.connecting, "正在切换节点…")
         } else if restartRequested || retryTask != nil {
             return (.retrying, "正在重连…")
-        } else if status == .disconnecting || (localTunnel != nil && !wantsConnection) {
+        } else if status == .disconnecting || isDisconnecting || (localTunnel != nil && !wantsConnection) {
             return (.disconnecting, "正在断开…")
         } else if localTunnel != nil {
             if fresh && latest.exitIP?.isEmpty == false {
@@ -515,8 +562,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             profileName: node?.profile?.name,
             profileError: profileReadError,
             phase: phase,
-            shouldDisconnect: tunnelActive || status == .disconnecting || retryTask != nil,
-            canToggle: !applyingSettings && message == nil && status != .disconnecting && switchingSubscriptionID == nil && (tunnelActive || selectedCanConnect),
+            shouldDisconnect: tunnelActive || status == .disconnecting || isDisconnecting || retryTask != nil,
+            canToggle: !applyingSettings && !isDisconnecting && !isUninstallingTunHelper && message == nil && status != .disconnecting && switchingSubscriptionID == nil && (tunnelActive || selectedCanConnect),
             canManageNodes: canManageNodes,
             exitIP: verified ? latest.exitIP : nil,
             latencyMS: fresh ? latest.latencyMS.flatMap { $0 > 0 ? $0 : nil } : nil,
@@ -534,6 +581,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             systemProxyActive: proxyApplied && (proxyAppliedViaHelper || systemProxy.ownsSettings),
             tunActive: localTunnel?.isTunActive ?? false,
             tunHelperInstalled: tunHelperReady,
+            tunHelperNeedsUpgrade: tunHelperNeedsUpgrade,
             tunInstalling: isInstallingTunHelper,
             clashSnapshotSummary: formatSnapshotSummary(clashSnapshotMeta),
             tunnelAddressSummary: isCompanyActive ? node?.profile?.tunnelAddressSummary : nil,
@@ -582,15 +630,38 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
 
     @objc private func preferencesChanged() {
         updateStatusItemTitle()
+        updateDockVisibility()
+    }
+
+    private func updateDockVisibility() {
+        let showInDock = UserDefaults.standard.bool(forKey: YGPreferenceKeys.showInDock)
+        let target: NSApplication.ActivationPolicy = showInDock ? .regular : .accessory
+        guard NSApp.activationPolicy() != target else { return }
+        let keepSettingsFront = settingsWindow?.isVisible == true
+        NSApp.setActivationPolicy(target)
+        if keepSettingsFront {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window = self.settingsWindow, window.isVisible else { return }
+                self.bringForward()
+                window.orderFrontRegardless()
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     private func setRouteMode(_ mode: String) {
-        guard ["all", "rule", "direct"].contains(mode), panelModel.settings.mode != mode else { return }
+        guard !isTogglingQuickControl, !isBusyForSettingsApply,
+              ["all", "rule", "direct"].contains(mode),
+              panelModel.settings.mode != mode else { return }
+        isTogglingQuickControl = true
         var updated = panelModel.settings
         updated.mode = mode
-        Task {
-            do { try await applySettings(updated) }
-            catch { showError("切换分流模式失败", error) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isTogglingQuickControl = false }
+            guard !self.isBusyForSettingsApply else { return }
+            do { try await self.applySettings(updated) }
+            catch { self.showError("切换分流模式失败", error) }
         }
     }
 
@@ -636,6 +707,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                                       onApply: applySettings,
                                       onSyncClashRules: syncClashRules,
                                       onInstallTunHelper: installTunHelper,
+                                      onUninstallTunHelper: uninstallTunHelper,
                                       onQuickToggleSystemProxy: { [weak self] in self?.quickToggleSystemProxy() },
                                       onQuickToggleTun: { [weak self] in self?.quickToggleTunMode() },
                                       onExportNode: exportNodePackage,
@@ -1497,7 +1569,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func disconnectActiveTunnel(notice: String?) {
-        bumpConnectionGeneration()
+        let gen = bumpConnectionGeneration()
         subscriptionStore.setWasConnected(false)
         flushCloudTrafficInBackground(minimumTotalBytes: 1)
         pendingNodeID = nil
@@ -1512,11 +1584,25 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             lastProblem = nil
         }
         if let tunnel = localTunnel {
-            try? clearAppliedSystemProxySync(timeout: 2.0)
             message = "正在断开…"
             nodeNotice = notice
-            render()
-            tunnel.stop(.disconnectButton)
+            if proxyApplied || proxyAppliedViaHelper || systemProxy.ownsSettings {
+                isDisconnecting = true
+                render()
+                Task { @MainActor [weak self, weak tunnel] in
+                    guard let self else { return }
+                    try? await self.disableSystemProxy(expectedGeneration: gen)
+                    self.isDisconnecting = false
+                    guard let tunnel, self.localTunnel === tunnel, self.connectionGeneration == gen else {
+                        self.render()
+                        return
+                    }
+                    tunnel.stop(.disconnectButton)
+                }
+            } else {
+                render()
+                tunnel.stop(.disconnectButton)
+            }
             return
         }
         if tunnelActive {
@@ -1555,22 +1641,32 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         return result
     }
 
-    private func ensureHelperInstalled(allowPrompt: Bool) async throws -> Bool {
-        if await YGTunHelper.isHelperReachable() {
-            tunHelperReady = true
+    @discardableResult
+    private func refreshTunHelperStatus() async -> YGTunHelper.HelperPingInfo {
+        let info = await YGTunHelper.pingHelper()
+        tunHelperReady = info.reachable
+        tunHelperNeedsUpgrade = info.needsUpgrade
+        return info
+    }
+
+    private func ensureHelperInstalled(allowPrompt: Bool, forceReinstall: Bool = false) async throws -> Bool {
+        let info = await refreshTunHelperStatus()
+        if !forceReinstall && info.reachable {
             helperInstallDeclined = false
+            render()
             return true
         }
-        tunHelperReady = false
-        guard allowPrompt, !helperInstallDeclined else { return false }
+        guard allowPrompt, !helperInstallDeclined else {
+            render()
+            return tunHelperReady
+        }
         if let existing = helperInstallTask {
             try await existing.value
             return tunHelperReady
         }
         let task = Task { @MainActor in
             try await YGTunHelper.installHelper()
-            let reachable = await YGTunHelper.isHelperReachable()
-            self.tunHelperReady = reachable
+            _ = await self.refreshTunHelperStatus()
             self.helperInstallDeclined = false
             self.render()
         }
@@ -1588,14 +1684,34 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private func enableSystemProxy(socks: Int, http: Int, userInitiated: Bool = false) async throws {
         if userInitiated { helperInstallDeclined = false }
         if enablingSystemProxy {
+            pendingSystemProxyPorts = (socks, http)
             if let existing = helperInstallTask {
                 try? await existing.value
             }
             return
         }
         enablingSystemProxy = true
-        defer { enablingSystemProxy = false }
+        defer {
+            enablingSystemProxy = false
+            pendingSystemProxyPorts = nil
+        }
 
+        var target = (socks: socks, http: http)
+        while true {
+            pendingSystemProxyPorts = nil
+            try await applySystemProxyOnce(socks: target.socks, http: target.http, userInitiated: userInitiated)
+            guard let pending = pendingSystemProxyPorts,
+                  panelModel.settings.systemProxyEnabled,
+                  !isDisconnecting,
+                  !didPerformShutdownCleanup,
+                  pending.socks != appliedSystemProxyPorts?.socks || pending.http != appliedSystemProxyPorts?.http else {
+                break
+            }
+            target = pending
+        }
+    }
+
+    private func applySystemProxyOnce(socks: Int, http: Int, userInitiated: Bool) async throws {
         do {
             if try await ensureHelperInstalled(allowPrompt: true) {
                 try await YGTunHelper.setSystemProxy(httpPort: http, socksPort: socks)
@@ -1629,6 +1745,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func clearAppliedSystemProxySync(timeout: TimeInterval) throws {
+        pendingSystemProxyPorts = nil
         if proxyAppliedViaHelper {
             YGTunHelper.clearSystemProxySync(timeout: timeout)
             proxyAppliedViaHelper = false
@@ -1640,10 +1757,20 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         appliedSystemProxyPorts = nil
     }
 
-    private func disableSystemProxy() async throws {
+    private func disableSystemProxy(expectedGeneration: UInt64? = nil) async throws {
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            return
+        }
+        pendingSystemProxyPorts = nil
         if proxyAppliedViaHelper {
             try await YGTunHelper.clearSystemProxy()
+            if let expectedGeneration, connectionGeneration != expectedGeneration {
+                return
+            }
             proxyAppliedViaHelper = false
+        }
+        if let expectedGeneration, connectionGeneration != expectedGeneration {
+            return
         }
         if systemProxy.ownsSettings {
             try systemProxy.disable()
@@ -1653,12 +1780,115 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func installTunHelper() async throws {
+        guard !isUninstallingTunHelper else {
+            throw YGTunnelError("正在卸载后台服务，请稍候。")
+        }
         helperInstallDeclined = false
-        _ = try await ensureHelperInstalled(allowPrompt: true)
+        _ = try await ensureHelperInstalled(allowPrompt: true, forceReinstall: true)
+    }
+
+    private func uninstallTunHelper() async throws {
+        guard !isUninstallingTunHelper else { return }
+        guard !isInstallingTunHelper, !isDisconnecting, helperInstallTask == nil, !applyingSettings,
+              switchingID == nil, switchingSubscriptionID == nil else {
+            throw YGTunnelError("正在切换连接或配置，请稍后再卸载后台服务。")
+        }
+        isUninstallingTunHelper = true
+        defer {
+            isUninstallingTunHelper = false
+            render()
+        }
+
+        let helperRunningMihomo = await YGTunHelper.helperStatus()
+        let activeTunnelUsesHelper = (localTunnel != nil && (
+            localTunnel?.isTunActive == true
+                || panelModel.settings.tunEnabled
+                || proxyAppliedViaHelper
+                || helperRunningMihomo
+        )) || (retryTask != nil && panelModel.settings.tunEnabled)
+
+        if activeTunnelUsesHelper {
+            if proxyAppliedViaHelper || proxyApplied || systemProxy.ownsSettings {
+                do {
+                    try await disableSystemProxy()
+                } catch {
+                    proxyAppliedViaHelper = false
+                    if systemProxy.ownsSettings {
+                        try? systemProxy.disable()
+                    }
+                    proxyApplied = false
+                    appliedSystemProxyPorts = nil
+                }
+            }
+            disconnectActiveTunnel(notice: nil)
+            let stopDeadline = ContinuousClock.now + .seconds(5)
+            while localTunnel != nil && ContinuousClock.now < stopDeadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if await YGTunHelper.helperStatus() {
+                try? await YGTunHelper.stopMihomo()
+            }
+        } else {
+            if proxyAppliedViaHelper {
+                do {
+                    try await disableSystemProxy()
+                } catch {
+                    proxyAppliedViaHelper = false
+                    if systemProxy.ownsSettings {
+                        try? systemProxy.disable()
+                    }
+                    proxyApplied = false
+                    appliedSystemProxyPorts = nil
+                }
+            } else if YGTunHelper.isHelperInstalled {
+                try? await YGTunHelper.clearSystemProxy()
+            }
+            if helperRunningMihomo {
+                try? await YGTunHelper.stopMihomo()
+            }
+        }
+
+        do {
+            try await YGTunHelper.uninstallHelper()
+        } catch {
+            _ = await refreshTunHelperStatus()
+            render()
+            throw error
+        }
+
+        if panelModel.settings.tunEnabled {
+            var next = panelModel.settings
+            next.tunEnabled = false
+            if !next.proxyEnabled {
+                next.proxyEnabled = true
+                next.mixedPort = next.mixedPort ?? 7897
+            }
+            if let encoded = try? JSONEncoder().encode(next) {
+                UserDefaults.standard.set(encoded, forKey: "ygRoutingSettings")
+            }
+            panelModel.settings = next
+            refreshPreviewSnapshotCache()
+        }
+
+        tunHelperReady = false
+        tunHelperNeedsUpgrade = false
+        helperInstallDeclined = false
+        proxyAppliedViaHelper = false
+        render()
+    }
+
+    private var isBusyForSettingsApply: Bool {
+        applyingSettings
+            || isDisconnecting
+            || isInstallingTunHelper
+            || isUninstallingTunHelper
+            || switchingID != nil
+            || switchingSubscriptionID != nil
     }
 
     private func quickToggleSystemProxy() {
-        guard !applyingSettings, switchingID == nil, switchingSubscriptionID == nil else { return }
+        guard !isTogglingQuickControl, !isBusyForSettingsApply else { return }
+        isTogglingQuickControl = true
         helperInstallDeclined = false
         var updated = panelModel.settings
         updated.systemProxyEnabled.toggle()
@@ -1668,14 +1898,18 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 updated.mixedPort = updated.mixedPort ?? 7897
             }
         }
-        Task {
-            do { try await applySettings(updated) }
-            catch { showError("切换系统代理失败", error) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isTogglingQuickControl = false }
+            guard !self.isBusyForSettingsApply else { return }
+            do { try await self.applySettings(updated) }
+            catch { self.showError("切换系统代理失败", error) }
         }
     }
 
     private func quickToggleTunMode() {
-        guard !applyingSettings, !isInstallingTunHelper, switchingID == nil, switchingSubscriptionID == nil else { return }
+        guard !isTogglingQuickControl, !isBusyForSettingsApply else { return }
+        isTogglingQuickControl = true
         if panelModel.settings.tunEnabled {
             var updated = panelModel.settings
             updated.tunEnabled = false
@@ -1685,6 +1919,8 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                defer { self.isTogglingQuickControl = false }
+                guard !self.isBusyForSettingsApply else { return }
                 do { try await self.applySettings(updated) }
                 catch { self.showError("关闭 TUN 模式失败", error) }
             }
@@ -1693,9 +1929,11 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let reachable = await YGTunHelper.isHelperReachable()
-            self.tunHelperReady = reachable
-            if !reachable {
+            defer { self.isTogglingQuickControl = false }
+            let info = await self.refreshTunHelperStatus()
+            self.render()
+            guard !self.isBusyForSettingsApply else { return }
+            if !info.reachable {
                 self.isInstallingTunHelper = true
                 self.render()
                 do {
@@ -1714,6 +1952,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 self.render()
             }
 
+            guard !self.isBusyForSettingsApply else { return }
             var updated = self.panelModel.settings
             updated.tunEnabled = true
             do {
@@ -1724,19 +1963,26 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
     }
 
-    private func confirmTunHelperInstall() -> Bool {
+    private func confirmTunHelperInstall(isUpgrade: Bool = false) -> Bool {
         bringForward()
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "首次开启 TUN 模式需安装后台服务"
-        alert.informativeText = "安装时仅需输入一次管理员密码，之后开启或关闭 TUN 模式与切换节点均免输密码。后台服务仅允许运行意构加速内置核心。"
-        alert.addButton(withTitle: "授权安装")
-        alert.addButton(withTitle: "取消")
+        if isUpgrade {
+            alert.messageText = "检测到新版 TUN 后台服务"
+            alert.informativeText = "更新后台服务可获得最新的系统代理与 TUN 稳定性修复，仅需输入一次管理员密码。暂不更新也可继续使用当前服务开启 TUN 模式。"
+            alert.addButton(withTitle: "更新服务")
+            alert.addButton(withTitle: "暂不更新")
+        } else {
+            alert.messageText = "首次开启 TUN 模式需安装后台服务"
+            alert.informativeText = "安装时仅需输入一次管理员密码，之后开启或关闭 TUN 模式与切换节点均免输密码。后台服务仅允许运行意构加速内置核心。"
+            alert.addButton(withTitle: "授权安装")
+            alert.addButton(withTitle: "取消")
+        }
         return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func applySettings(_ settings: YGSettings) async throws {
-        guard switchingID == nil, switchingSubscriptionID == nil, !applyingSettings else { throw YGTunnelError("请等切换完成后再应用设置。") }
+        guard switchingID == nil, switchingSubscriptionID == nil, !applyingSettings, !isDisconnecting, !isUninstallingTunHelper else { throw YGTunnelError("请等切换完成后再应用设置。") }
         applyingSettings = true
         render()
         defer { applyingSettings = false; render() }
@@ -1747,11 +1993,32 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         if settings.systemProxyEnabled && (settings.effectiveSOCKSPort == nil || settings.effectiveHTTPPort == nil) {
             throw YGTunnelError("开启系统代理需要配置混合端口，或同时配置 SOCKS5 与 HTTP 端口。")
         }
-        if settings.tunEnabled && !tunHelperReady {
-            let reachable = await YGTunHelper.isHelperReachable()
-            tunHelperReady = reachable
-            if !reachable && localTunnel != nil {
-                throw YGTunHelperError.helperNotInstalled
+        if settings.tunEnabled {
+            let info = await refreshTunHelperStatus()
+            if !info.reachable {
+                if localTunnel != nil {
+                    throw YGTunHelperError.helperNotInstalled
+                }
+            } else if info.needsUpgrade && !previous.tunEnabled {
+                if confirmTunHelperInstall(isUpgrade: true) {
+                    isInstallingTunHelper = true
+                    render()
+                    do {
+                        try await installTunHelper()
+                    } catch YGTunHelperError.authorizationCancelled {
+                        // User cancelled upgrade authorization; keep using the existing reachable helper.
+                    } catch {
+                        _ = await refreshTunHelperStatus()
+                        isInstallingTunHelper = false
+                        render()
+                        showError("更新 TUN 后台服务失败", error)
+                        if !tunHelperReady && localTunnel != nil {
+                            throw error
+                        }
+                    }
+                    isInstallingTunHelper = false
+                    render()
+                }
             }
         }
         if let tunnel = localTunnel {
@@ -1762,12 +2029,16 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
         do {
             if localTunnel != nil {
-                if settings.systemProxyEnabled,
-                   let socks = settings.effectiveSOCKSPort,
-                   let http = settings.effectiveHTTPPort {
-                    let portsChanged = appliedSystemProxyPorts?.socks != socks || appliedSystemProxyPorts?.http != http
-                    if !proxyApplied || portsChanged {
-                        try await enableSystemProxy(socks: socks, http: http, userInitiated: true)
+                if settings.systemProxyEnabled {
+                    let liveMixed = latest.mixedPort.flatMap { $0 > 0 ? $0 : nil }
+                    let liveSocks = latest.socksPort.flatMap { $0 > 0 ? $0 : nil }
+                    let liveHTTP = latest.httpPort.flatMap { $0 > 0 ? $0 : nil }
+                    if let socks = liveMixed ?? liveSocks ?? settings.effectiveSOCKSPort,
+                       let http = liveMixed ?? liveHTTP ?? settings.effectiveHTTPPort {
+                        let portsChanged = appliedSystemProxyPorts?.socks != socks || appliedSystemProxyPorts?.http != http
+                        if !proxyApplied || portsChanged {
+                            try await enableSystemProxy(socks: socks, http: http, userInitiated: true)
+                        }
                     }
                 } else if !settings.systemProxyEnabled && (proxyApplied || systemProxy.ownsSettings) {
                     try await disableSystemProxy()
@@ -2562,6 +2833,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         }
     }
 
+    private func cleanupRetainedProxyIfIdle(expectedGeneration: UInt64? = nil) {
+        guard localTunnel == nil,
+              proxyApplied || proxyAppliedViaHelper || systemProxy.ownsSettings else { return }
+        let gen = expectedGeneration ?? connectionGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.localTunnel == nil else { return }
+            try? await self.disableSystemProxy(expectedGeneration: gen)
+            self.render()
+        }
+    }
+
     private func continueSwitch() {
         if let targetSubID = pendingSubscriptionID {
             pendingSubscriptionID = nil
@@ -2573,6 +2855,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     wantsConnection = false
                     subscriptionStore.setWasConnected(false)
                     nodeNotice = "已切换至「公司分配」，但当前没有可用节点。"
+                    cleanupRetainedProxyIfIdle()
                     render()
                     return
                 }
@@ -2592,6 +2875,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                                   self.localTunnel == nil,
                                   self.subscriptionStore.state.activeSubscriptionID == targetSubID,
                                   self.subscriptionStore.subscription(id: targetSubID) != nil else {
+                                self.cleanupRetainedProxyIfIdle()
                                 return
                             }
                             self.activeSubscriptionParsed = parsed
@@ -2599,10 +2883,14 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                             self.refreshPreviewSnapshotCache()
                             self.startLocalTarget(.subscription(id: targetSubID, parsed: parsed))
                         } catch {
-                            guard gen == self.connectionGeneration else { return }
+                            guard gen == self.connectionGeneration else {
+                                self.cleanupRetainedProxyIfIdle()
+                                return
+                            }
                             self.wantsConnection = false
                             self.subscriptionStore.setWasConnected(false)
                             self.subscriptionError = error.localizedDescription
+                            self.cleanupRetainedProxyIfIdle(expectedGeneration: gen)
                             self.render()
                         }
                     }
@@ -2611,7 +2899,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         guard let id = pendingNodeID ?? fallbackNodeID,
-              let profile = catalog.nodes.first(where: { $0.id == id })?.profile else { return }
+              let profile = catalog.nodes.first(where: { $0.id == id })?.profile else {
+            wantsConnection = false
+            cleanupRetainedProxyIfIdle()
+            render()
+            return
+        }
         if pendingNodeID == nil {
             let failed = catalog.selected.map(option)?.displayName ?? "目标节点"
             nodeNotice = "\(failed) 连接失败，已选回原节点。"
@@ -2683,22 +2976,47 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         guard !measuring, !measurementQueue.isEmpty else { return }
         measuring = true
         render()
+        let workers = min(Self.maxConcurrentMeasurements, measurementQueue.count)
         Task {
-            while !measurementQueue.isEmpty {
-                let id = measurementQueue.removeFirst()
-                if let profile = catalog.nodes.first(where: { $0.id == id })?.profile {
-                    let reading = await YGLineReading.measure(profile)
-                    if catalog.nodes.first(where: { $0.id == id })?.profile == profile {
-                        lineReadings[id] = reading
-                    } else {
-                        measurementQueue.append(id)
-                        continue
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<workers {
+                    group.addTask { @MainActor [weak self] in
+                        await self?.drainMeasurementQueue()
                     }
                 }
-                measuringNodes.remove(id)
-                render()
             }
             measuring = false
+            render()
+        }
+    }
+
+    /// Each worker pulls node IDs from the shared main-actor queue so at most N probes run at once.
+    private func drainMeasurementQueue() async {
+        while !measurementQueue.isEmpty {
+            let id = measurementQueue.removeFirst()
+            if let profile = catalog.nodes.first(where: { $0.id == id })?.profile {
+                let reading = await YGLineReading.measure(profile)
+                if catalog.nodes.first(where: { $0.id == id })?.profile == profile {
+                    lineReadings[id] = reading
+                } else {
+                    measurementQueue.append(id)
+                    continue
+                }
+            }
+            measuringNodes.remove(id)
+            scheduleMeasurementRender()
+        }
+    }
+
+    /// Coalesces per-node completions into at most one render every 150ms.
+    private func scheduleMeasurementRender() {
+        guard !measurementRenderPending else { return }
+        measurementRenderPending = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self else { return }
+            self.measurementRenderPending = false
+            self.render()
         }
     }
 
@@ -2748,8 +3066,105 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     @objc private func handleWake() {
+        lastWakeAt = Date()
         localTunnel?.handleSystemWake()
         triggerAutoSyncIfNeeded(minInterval: 10)
+    }
+
+    private func startNetworkPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = path.status == .satisfied
+            let signature = MenuApp.networkPathSignature(for: path)
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(isSatisfied: isSatisfied, signature: signature)
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathMonitorQueue)
+    }
+
+    private func stopNetworkPathMonitor() {
+        networkChangeTask?.cancel()
+        networkChangeTask = nil
+        pathMonitor?.pathUpdateHandler = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastNetworkPathSignature = nil
+    }
+
+    private nonisolated static func networkPathSignature(for path: Network.NWPath) -> String {
+        let statusLabel: String
+        switch path.status {
+        case .satisfied: statusLabel = "satisfied"
+        case .unsatisfied: statusLabel = "unsatisfied"
+        case .requiresConnection: statusLabel = "requiresConnection"
+        @unknown default: statusLabel = "unknown"
+        }
+        let interfaces = Set(
+            path.availableInterfaces
+                .filter { !$0.name.hasPrefix("utun") }
+                .map { "\($0.name):\($0.type)" }
+        ).sorted().joined(separator: ",")
+        return "\(statusLabel)|\(interfaces)"
+    }
+
+    private func handleNetworkPathUpdate(isSatisfied: Bool, signature: String) {
+        guard !didPerformShutdownCleanup else { return }
+        guard let previous = lastNetworkPathSignature else {
+            lastNetworkPathSignature = signature
+            return
+        }
+        guard signature != previous else { return }
+        lastNetworkPathSignature = signature
+        networkChangeTask?.cancel()
+        networkChangeTask = nil
+        guard isSatisfied else { return }
+
+        networkChangeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard let self, !Task.isCancelled, !self.didPerformShutdownCleanup else { return }
+            self.networkChangeTask = nil
+            self.handleSettledNetworkChange()
+        }
+    }
+
+    private func handleSettledNetworkChange() {
+        guard let tunnel = localTunnel else { return }
+        YGTunnel.log.notice("network path changed; refreshing active tunnel and proxy state")
+        lastWakeAt = Date()
+        tunnel.handleSystemWake()
+        if proxyApplied,
+           panelModel.settings.systemProxyEnabled,
+           !enablingSystemProxy, !applyingSettings, !isDisconnecting,
+           let ports = appliedSystemProxyPorts {
+            if proxyAppliedViaHelper {
+                if tunHelperReady || YGTunHelper.hasProxySnapshot {
+                    Task { @MainActor [weak self, weak tunnel] in
+                        guard let self, let tunnel, self.localTunnel === tunnel,
+                              self.proxyApplied, self.proxyAppliedViaHelper,
+                              self.panelModel.settings.systemProxyEnabled,
+                              !self.enablingSystemProxy, !self.applyingSettings, !self.isDisconnecting,
+                              !self.didPerformShutdownCleanup else { return }
+                        let targetPorts = self.appliedSystemProxyPorts ?? ports
+                        do {
+                            try await YGTunHelper.setSystemProxy(httpPort: targetPorts.http, socksPort: targetPorts.socks)
+                            self.render()
+                        } catch {
+                            YGTunnel.log.notice("failed to re-apply helper system proxy after network change: \(error.localizedDescription, privacy: .public)")
+                        }
+                    }
+                }
+            } else if !systemProxy.isAlreadyApplied(socksPort: ports.socks, httpPort: ports.http) {
+                do {
+                    try systemProxy.enable(socksPort: ports.socks, httpPort: ports.http)
+                    render()
+                } catch {
+                    YGTunnel.log.notice("failed to re-apply system proxy after network change: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
     }
 
     @objc private func reconnectNow() {
@@ -2757,7 +3172,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func reconnectActiveConnection(notice: String?) {
-        guard message == nil, switchingID == nil, switchingSubscriptionID == nil, !applyingSettings else { return }
+        guard message == nil, !isDisconnecting, switchingID == nil, switchingSubscriptionID == nil, !applyingSettings else { return }
         let activeSubID = subscriptionStore.state.activeSubscriptionID
         if activeSubID == YGSubscriptionID.companyAssigned {
             guard let selected = catalog.selected else { return }
@@ -2888,7 +3303,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             render()
             return
         }
-        guard panelModel.state.canToggle else { return }
+        guard !isDisconnecting, panelModel.state.canToggle else { return }
         nodeNotice = nil
         subscriptionError = nil
         if let retryTask {
@@ -2908,27 +3323,47 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             return
         }
         if let tunnel = localTunnel {
-            do {
-                try clearAppliedSystemProxySync(timeout: 2.0)
-            } catch {
-                showError("恢复系统代理失败", error)
-                return
-            }
-            bumpConnectionGeneration()
-            if switchingID != nil { store.rememberSelection(catalog.selectedID) }
-            pendingNodeID = nil
-            pendingSubscriptionID = nil
-            switchingSubscriptionID = nil
-            fallbackNodeID = nil
-            restartRequested = false
-            wantsConnection = false
-            subscriptionStore.setWasConnected(false)
-            flushCloudTrafficInBackground(minimumTotalBytes: 1)
+            let gen = connectionGeneration
+            let eventType = NSApp.currentEvent.map { String(describing: $0.type) } ?? "no-event"
+            isDisconnecting = true
             message = "正在断开…"
             render()
-            let eventType = NSApp.currentEvent.map { String(describing: $0.type) } ?? "no-event"
-            YGTunnel.log.notice("disconnect action event=\(eventType, privacy: .public)")
-            tunnel.stop(.disconnectButton)
+            Task { @MainActor [weak self, weak tunnel] in
+                guard let self else { return }
+                do {
+                    try await self.disableSystemProxy(expectedGeneration: gen)
+                } catch {
+                    self.isDisconnecting = false
+                    if self.message == "正在断开…" {
+                        self.message = nil
+                    }
+                    self.render()
+                    self.showError("恢复系统代理失败", error)
+                    return
+                }
+                self.isDisconnecting = false
+                guard let tunnel, self.localTunnel === tunnel, self.connectionGeneration == gen else {
+                    if self.message == "正在断开…" {
+                        self.message = nil
+                    }
+                    self.render()
+                    return
+                }
+                self.bumpConnectionGeneration()
+                if self.switchingID != nil { self.store.rememberSelection(self.catalog.selectedID) }
+                self.pendingNodeID = nil
+                self.pendingSubscriptionID = nil
+                self.switchingSubscriptionID = nil
+                self.fallbackNodeID = nil
+                self.restartRequested = false
+                self.wantsConnection = false
+                self.subscriptionStore.setWasConnected(false)
+                self.flushCloudTrafficInBackground(minimumTotalBytes: 1)
+                self.message = "正在断开…"
+                self.render()
+                YGTunnel.log.notice("disconnect action event=\(eventType, privacy: .public)")
+                tunnel.stop(.disconnectButton)
+            }
             return
         }
         if tunnelActive {
@@ -3069,6 +3504,9 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             }
 
             let nowFresh = sample.hasFreshHandshake(at: now)
+            if nowFresh {
+                self.lastWakeAt = nil
+            }
             if nowFresh && sample.exitIP?.isEmpty == false && self.connectedSince == nil {
                 if let selectedNodeID, self.fallbackNodeID != nil {
                     self.fallbackNodeID = nil
@@ -3160,13 +3598,19 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             guard let self, let tunnel, self.localTunnel === tunnel else { return }
             self.flushCloudTrafficInBackground(minimumTotalBytes: 1)
             self.resetTrafficTracking(for: nil)
-            do {
-                try self.clearAppliedSystemProxySync(timeout: 2.0)
-            } catch {
-                self.showError("恢复系统代理失败", error)
-            }
             let switching = self.wantsConnection && (self.switchingID != nil || self.pendingSubscriptionID != nil)
+            // Keep the system proxy across a node/subscription switch on unchanged ports: tearing it down
+            // only opens a fail-open direct window and the next engine re-applies on any port change.
+            let keepProxyForSwitch = switching
+                && self.proxyApplied
+                && self.panelModel.settings.systemProxyEnabled
+                && self.appliedSystemProxyPorts?.socks == self.panelModel.settings.effectiveSOCKSPort
+                && self.appliedSystemProxyPorts?.http == self.panelModel.settings.effectiveHTTPPort
+            let needsProxyCleanup = !keepProxyForSwitch
+                && (self.proxyApplied || self.proxyAppliedViaHelper || self.systemProxy.ownsSettings)
+            let stopGen = self.connectionGeneration
             self.localTunnel = nil
+            self.lastWakeAt = nil
             self.latest = YGMeasurement()
             self.rxRate = 0
             self.txRate = 0
@@ -3183,34 +3627,64 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             self.statusTask?.cancel()
             self.message = nil
             self.lastProblem = problem
-            if switching {
-                self.continueSwitch()
+            if needsProxyCleanup {
+                self.isDisconnecting = true
+                self.render()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    var clearError: Error?
+                    do {
+                        try await self.disableSystemProxy(expectedGeneration: stopGen)
+                    } catch {
+                        clearError = error
+                    }
+                    self.isDisconnecting = false
+                    if let clearError, self.connectionGeneration == stopGen {
+                        self.showError("恢复系统代理失败", clearError)
+                    }
+                    guard self.connectionGeneration == stopGen, self.localTunnel == nil else {
+                        self.render()
+                        return
+                    }
+                    self.finishLocalTunnelStop(switching: switching)
+                }
                 return
             }
-            self.switchingSubscriptionID = nil
-            if self.syncPendingActiveSubscriptionFromCacheIfNeeded() {
-                self.scheduleRecovery()
-                self.render()
-            } else {
-                self.reloadPendingActiveSubscriptionAfterStop()
-            }
+            self.finishLocalTunnelStop(switching: switching)
         }
         let requestedAt = Date()
         statusTask = Task { [weak self, weak tunnel] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self, let tunnel, self.localTunnel === tunnel else { return }
-                if fallbackNodeID != nil && Date().timeIntervalSince(requestedAt) >= 75 {
+                let now = Date()
+                if fallbackNodeID != nil && now.timeIntervalSince(requestedAt) >= 75 {
                     tunnel.stop(.handshakeTimeout)
                     return
                 }
-                if let reason = latest.watchdogReason(at: Date(), started: requestedAt,
+                let fresh = latest.hasFreshHandshake(at: now)
+                if fresh {
+                    lastWakeAt = nil
+                } else if let wakeAt = lastWakeAt, now.timeIntervalSince(wakeAt) >= wakeGraceInterval {
+                    lastWakeAt = nil
+                }
+                if let reason = latest.watchdogReason(at: now, started: requestedAt,
                                                      established: connectedSince != nil, reconnect: reconnectEnabled) {
+                    if reason == .staleHandshake,
+                       let wakeAt = lastWakeAt,
+                       now.timeIntervalSince(wakeAt) < wakeGraceInterval {
+                        let nextPhase = resolveConnectionPhase(fresh: fresh).phase
+                        if nextPhase != panelModel.state.phase {
+                            render()
+                        }
+                        continue
+                    }
                     let foreignTun: String? = (reason == .handshakeTimeout && !panelModel.settings.tunEnabled)
                         ? await YGMihomoEngine.detectForeignTunConflict()
                         : nil
                     guard !Task.isCancelled, self.localTunnel === tunnel else { return }
                     if latest.hasFreshHandshake(at: Date()) {
+                        lastWakeAt = nil
                         render()
                         continue
                     }
@@ -3229,7 +3703,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     }
                     return
                 }
-                let nextPhase = resolveConnectionPhase(fresh: latest.hasFreshHandshake(at: Date())).phase
+                let nextPhase = resolveConnectionPhase(fresh: fresh).phase
                 if nextPhase != panelModel.state.phase {
                     render()
                 }
@@ -3310,6 +3784,20 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                     if report { showError("连接失败", error) }
                 }
             }
+        }
+    }
+
+    private func finishLocalTunnelStop(switching: Bool) {
+        if switching {
+            continueSwitch()
+            return
+        }
+        switchingSubscriptionID = nil
+        if syncPendingActiveSubscriptionFromCacheIfNeeded() {
+            scheduleRecovery()
+            render()
+        } else {
+            reloadPendingActiveSubscriptionAfterStop()
         }
     }
 
@@ -3522,7 +4010,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func selectSubscription(_ id: String) {
-        guard startupComplete, !applyingSettings, switchingSubscriptionID == nil else { return }
+        guard startupComplete, !applyingSettings, !isDisconnecting, switchingSubscriptionID == nil else { return }
         guard id != subscriptionStore.state.activeSubscriptionID else { return }
         guard id == YGSubscriptionID.companyAssigned || subscriptionStore.subscription(id: id) != nil else { return }
 
@@ -3781,9 +4269,13 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         Task { @MainActor [weak self, weak tunnel] in
             guard let self, let tunnel, self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
             do {
-                try await tunnel.selectProxy(group: group, proxy: proxy)
+                let liveGroups = try await tunnel.selectProxy(group: group, proxy: proxy)
                 guard self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
-                await self.refreshLiveProxyGroups(for: tunnel)
+                if let liveGroups, !liveGroups.isEmpty {
+                    self.applyLiveProxyGroups(liveGroups)
+                } else {
+                    await self.refreshLiveProxyGroups(for: tunnel)
+                }
             } catch {
                 guard self.localTunnel === tunnel, self.connectionGeneration == gen else { return }
                 await self.refreshLiveProxyGroups(for: tunnel)
@@ -3932,6 +4424,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     private func refreshLiveProxyGroups(for tunnel: YGMihomoEngine) async {
         let fetched = await tunnel.fetchLiveProxyGroups()
         guard localTunnel === tunnel else { return }
+        applyLiveProxyGroups(fetched)
+    }
+
+    private func applyLiveProxyGroups(_ fetched: [String: YGLiveProxyGroupState]) {
         liveProxyGroups = fetched
         var uniquePositiveDelays: [String: Int] = [:]
         for group in fetched.values {

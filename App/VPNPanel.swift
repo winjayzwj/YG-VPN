@@ -42,6 +42,7 @@ struct VPNPanelState {
     var systemProxyActive: Bool = false
     var tunActive: Bool = false
     var tunHelperInstalled: Bool = false
+    var tunHelperNeedsUpgrade: Bool = false
     var tunInstalling: Bool = false
     var clashSnapshotSummary: String? = nil
     var tunnelAddressSummary: String? = nil
@@ -561,59 +562,13 @@ struct YGLogo: View {
     }
 }
 
-struct YGStatus: View {
-    let state: VPNPanelState
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+struct YGJapanFlagDot: View {
+    let diameter: CGFloat
 
     var body: some View {
-        HStack(spacing: 8) {
-            if state.showsProgress && !state.isConnected && !reduceMotion {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
-            } else {
-                Circle()
-                    .fill(state.isConnected ? YGPalette.connected : Color.secondary)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-            }
-            Text(state.publicStatus)
-                .font(.yg(14, weight: .semibold))
-                .lineLimit(2).truncationMode(.middle).help(state.publicStatus)
-            if state.isConnected, state.connectedSince != nil {
-                YGDuration(state: state)
-                    .font(.ygMono(13)).foregroundStyle(.secondary)
-                    .fixedSize().help("连接时长")
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: state.status)
-    }
-}
-
-struct YGNodeName: View {
-    let node: VPNNodeOption?
-    var compact = false
-    var selected = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.ygTheme) private var ygTheme
-
-    var body: some View {
-        HStack(spacing: compact ? 6 : 8) {
-            if let node {
-                YGRegionFlag(regionCode: node.resolvedRegionCode, compact: compact)
-                    .frame(width: compact ? 18 : 22, height: compact ? 12 : 14)
-                    .accessibilityHidden(true)
-                Text(node.displayName)
-                    .fontWeight(selected ? .semibold : .medium)
-                    .foregroundStyle(selected ? ygTheme.accentInk : Color.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(node.displayName)
-            } else {
-                Text("—")
-            }
-        }
-        .contentTransition(.opacity)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: node?.displayName)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: node?.resolvedRegionCode)
+        Circle()
+            .fill(Color(red: 0.74, green: 0, blue: 0.18))
+            .frame(width: diameter, height: diameter)
     }
 }
 
@@ -626,8 +581,7 @@ struct YGRegionFlag: View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         if regionCode == "JP" {
             shape.fill(.white)
-                .overlay(Circle().fill(Color(red: 0.74, green: 0, blue: 0.18))
-                    .frame(width: compact ? 6.5 : 8.5, height: compact ? 6.5 : 8.5))
+                .overlay(YGJapanFlagDot(diameter: compact ? 6.5 : 8.5))
                 .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
         } else if let flag = YGRegion.flag(for: regionCode) {
             shape.fill(.white)
@@ -643,205 +597,6 @@ struct YGRegionFlag: View {
             Image(systemName: "globe")
                 .font(.system(size: compact ? 12 : 13))
                 .foregroundStyle(.secondary)
-        }
-    }
-}
-
-struct YGNodeRow: View {
-    let state: VPNPanelState
-    let node: VPNNodeOption
-    let navigationHint: String?
-    let onTap: () -> Void
-    let onEdit: () -> Void
-    let onImport: () -> Void
-    let onDelete: () -> Void
-    let onDisconnect: () -> Void
-    var onExport: (() -> Void)? = nil
-    /// true: 38pt card in the main window grid. false: 30pt list row inside a popover module.
-    var isGrid = false
-
-    @Environment(\.ygSelectedInk) private var selectedInk
-    @State private var hovering = false
-
-    var body: some View {
-        let isMaintenance = node.isMaintenance
-        let selected = node.isConfigured && !isMaintenance && state.activeSelection == node.id
-        let active = node.isConfigured && state.activeSelection == node.id && state.shouldDisconnect
-        let timing = state.timing(node)
-        let switching = state.switchingID == node.id
-        let value = isMaintenance ? "维护中" : (!node.isConfigured ? "未配置" : (switching ? "切换中" : timing.value))
-        let canTap = navigationHint != nil || (node.isConfigured && !isMaintenance && state.canManageNodes)
-        let cloudTraffic = node.isCloudManaged ? node.monthlyTraffic : nil
-        let cloudTrafficTooltip: String? = {
-            guard node.isCloudManaged else { return nil }
-            if let mt = cloudTraffic {
-                let used = YGDisplay.bytes(Double(mt.totalBytes))
-                let quota = YGDisplay.bytes(Double(mt.monthlyQuotaBytes))
-                let pct = String(format: "%.1f%%", mt.usagePercent)
-                let suffix = mt.isExceeded ? " · 已超额" : (mt.isWarning ? " · 接近上限" : "")
-                return "本月流量：\(used) / \(quota)（\(pct)\(suffix)）"
-            }
-            if let q = node.monthlyQuotaBytes, q > 0 {
-                return "本月流量：0 B / \(YGDisplay.bytes(Double(q)))"
-            }
-            return nil
-        }()
-        let baseHelp = navigationHint ?? (isMaintenance ? "该节点正在维护中，暂不可连接" : (node.isConfigured ? state.timingHelp(node) : "从右侧更多操作导入配置"))
-        let fullHelp = cloudTrafficTooltip.map { "\(baseHelp)\n\($0)" } ?? baseHelp
-        HStack(spacing: 0) {
-            Button(action: onTap) {
-                HStack(spacing: 6) {
-                    YGRegionFlag(regionCode: node.resolvedRegionCode, compact: true)
-                        .frame(width: 16, height: 11)
-                        .accessibilityHidden(true)
-                    Text(node.displayName)
-                        .font(.yg(isGrid ? 12 : 12.5, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? selectedInk : Color.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    if !isMaintenance, let mt = cloudTraffic, mt.isWarning || mt.isExceeded {
-                        Text(mt.isExceeded ? "超额" : "\(Int(mt.usagePercent.rounded()))%")
-                            .font(.yg(9.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(mt.isExceeded ? YGPalette.destructive : YGAuthPalette.amber)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule().fill(mt.isExceeded ? YGAuthPalette.redSoft : YGAuthPalette.amberSoft)
-                            )
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Group {
-                        if isMaintenance {
-                            Text("维护中")
-                                .font(.yg(10.5, weight: .semibold))
-                                .foregroundStyle(YGAuthPalette.amber)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(YGAuthPalette.amberSoft))
-                        } else if node.isConfigured && !switching {
-                            Text(value)
-                                .font(.ygMono(11.5, weight: .semibold))
-                                .foregroundStyle(timing.color)
-                        } else {
-                            Text(value)
-                                .font(.yg(11))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.leading, isGrid ? 11 : 8)
-                .frame(maxWidth: .infinity, minHeight: isGrid ? 38 : 30, maxHeight: isGrid ? 38 : 30)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canTap)
-            .opacity(isMaintenance ? 0.58 : (node.isConfigured ? 1 : 0.5))
-            .accessibilityLabel(node.displayName)
-            .accessibilityValue(isMaintenance ? "维护中" : (state.isLive(node) ? "已连接，" + value : value))
-            .accessibilityHint(navigationHint ?? (isMaintenance ? "该节点正在维护中，暂不可连接" : (node.isConfigured ? "选择并连接此节点" : "从更多操作导入配置")))
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .help(fullHelp)
-
-            Menu {
-                if node.isCloudManaged {
-                    Button(isMaintenance ? "状态：维护中（暂不可连接）" : "公司分配节点（自动同步）") {}
-                        .disabled(true)
-                    if let cloudTrafficTooltip {
-                        Button(cloudTrafficTooltip) {}
-                            .disabled(true)
-                    }
-                    if !isMaintenance && !selected && node.isConfigured {
-                        Button("切换至此节点", action: onTap)
-                            .disabled(!canTap)
-                    }
-                    if active {
-                        Divider()
-                        Button(state.isLive(node) ? "断开连接" : "取消连接", action: onDisconnect)
-                            .disabled(!state.canToggle)
-                    }
-                } else {
-                    Button("修改名称…", action: onEdit)
-                        .disabled(!state.canManageNodes)
-                    if selected {
-                        Button(node.isConfigured ? "更换配置…" : "导入配置…", action: onImport)
-                            .keyboardShortcut("o")
-                            .disabled(!state.canManageNodes)
-                    } else {
-                        Button(node.isConfigured ? "更换配置…" : "导入配置…", action: onImport)
-                            .disabled(!state.canManageNodes)
-                    }
-                    if node.isConfigured, let onExport {
-                        Button("导出节点包…", action: onExport)
-                            .disabled(!state.canManageNodes)
-                    }
-                    if active {
-                        Divider()
-                        Button(state.isLive(node) ? "断开连接" : "取消连接", action: onDisconnect)
-                            .disabled(!state.canToggle)
-                    }
-                    Divider()
-                    Button(role: .destructive, action: onDelete) {
-                        Text(node.isConfigured ? "删除配置…" : "移除节点…")
-                    }
-                    .disabled(state.switchingID != nil || !state.canManageNodes)
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .frame(width: 24)
-            .padding(.trailing, isGrid ? 4 : 2)
-            .accessibilityLabel(node.displayName + " 的选项")
-            .help(node.isCloudManaged ? (isMaintenance ? "该公司分配节点正在维护中" : "公司分配节点选项") : "修改名称、更换或删除配置")
-        }
-        .modifier(YGNodeRowSurface(isGrid: isGrid, selected: selected, hovering: hovering && canTap))
-        .onHover { hovering = $0 }
-    }
-}
-
-private struct YGNodeRowSurface: ViewModifier {
-    let isGrid: Bool
-    let selected: Bool
-    let hovering: Bool
-
-    @Environment(\.ygTheme) private var ygTheme
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        if isGrid {
-            content
-                .background {
-                    if hovering && !selected {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(YGGlassTokens.wellBackground.opacity(0.6))
-                    }
-                }
-                .modifier(YGCard(radius: 10, selected: selected))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
-        } else {
-            let fill: Color = {
-                if selected { return ygTheme.accent.opacity(colorScheme == .dark ? 0.22 : 0.12) }
-                if hovering { return YGGlassTokens.wellBackground }
-                return Color.clear
-            }()
-            content
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(fill)
-                )
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: selected)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
         }
     }
 }
@@ -913,48 +668,6 @@ private struct YGCopyButton: View {
             }
         }
         .onChange(of: value) { _ in copied = false }
-    }
-}
-
-struct YGAddressRow: View {
-    let icon: String
-    let title: String
-    let value: String?
-
-    var body: some View {
-        HStack(spacing: 8) {
-            if value?.contains("://") == true {
-                address.lineLimit(1).minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                Image(systemName: icon).font(.system(size: 13)).frame(width: 16)
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        rowLabel.fixedSize()
-                        Spacer(minLength: 4)
-                        address.fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        rowLabel
-                        address.lineLimit(2).truncationMode(.middle)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            YGCopyButton(title: title, value: value)
-        }
-        .frame(minHeight: 32)
-    }
-
-    private var rowLabel: some View {
-        Text(title).font(.yg(12)).foregroundStyle(.secondary)
-    }
-
-    private var address: some View {
-        Text(value ?? "—").font(.ygMono(11.5))
-            .monospacedDigit()
-            .textSelection(.enabled)
     }
 }
 
@@ -1113,22 +826,6 @@ extension YGDisplay {
     static func rate(_ value: Double, connected: Bool) -> String {
         guard connected, value.isFinite, value >= 0 else { return "—" }
         return bytes(value) + "/s"
-    }
-}
-
-struct YGDuration: View {
-    let state: VPNPanelState
-
-    var body: some View {
-        if state.isConnected, let since = state.connectedSince {
-            TimelineView(.periodic(from: .now, by: 1)) { tick in
-                let seconds = Int(max(0, tick.date.timeIntervalSince(since)))
-                Text(String(format: "%02ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60))
-                    .monospacedDigit()
-            }
-        } else {
-            Text("—")
-        }
     }
 }
 

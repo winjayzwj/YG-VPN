@@ -18,6 +18,7 @@ final class YGSystemProxy {
     // Keep the network-preferences authorization alive for this process so back-to-back
     // proxy updates within macOS's authorization grace period do not re-prompt.
     private nonisolated(unsafe) var cachedAuth: AuthorizationRef?
+    private var cachedOwnsSettings: Bool?
 
     deinit {
         if let auth = cachedAuth {
@@ -28,6 +29,21 @@ final class YGSystemProxy {
     /// Another proxy manager can reclaim the service while YG VPN is running.
     /// A historical receipt alone must never trigger an authorization prompt.
     var ownsSettings: Bool {
+        if let cached = cachedOwnsSettings {
+            return cached
+        }
+        return refreshOwnsSettings()
+    }
+
+    /// Re-verifies live proxy ownership against SCPreferences and refreshes the cache.
+    @discardableResult
+    func refreshOwnsSettings() -> Bool {
+        let owned = readOwnsSettings()
+        cachedOwnsSettings = owned
+        return owned
+    }
+
+    private func readOwnsSettings() -> Bool {
         guard let prefs = SCPreferencesCreate(nil, clientName, nil),
               let receipt = try? readReceipt(prefs),
               let services = SCPreferencesGetValue(prefs, kSCPrefNetworkServices) as? [String: Settings] else { return false }
@@ -63,6 +79,7 @@ final class YGSystemProxy {
                 return false
             }
         }
+        cachedOwnsSettings = true
         return true
     }
 
@@ -81,8 +98,8 @@ final class YGSystemProxy {
     }
 
     func disable() throws {
-        // The common startup/quit path with no receipt needs no authorization.
-        guard ownsSettings else { return }
+        // Always re-verify live ownership so a reclaimed service never triggers an admin prompt.
+        guard refreshOwnsSettings() else { return }
         try update(ports: nil)
     }
 
@@ -140,7 +157,10 @@ final class YGSystemProxy {
         defer { SCPreferencesUnlock(prefs) }
 
         let previous = try readReceipt(prefs)
-        if ports == nil && previous == nil { return }
+        if ports == nil && previous == nil {
+            cachedOwnsSettings = false
+            return
+        }
         let old = previous ?? [:]
         let targets: Set<String> = ports == nil ? [] : try primaryServices(prefs)
         var next = Receipt()
@@ -204,6 +224,7 @@ final class YGSystemProxy {
         do {
             try commitAndApply(prefs)
         } catch let failure {
+            cachedOwnsSettings = nil
             // A failed commit can have an uncertain outcome. Reinstall the
             // exact locked preimages, including any pre-existing user edits.
             do {
@@ -217,7 +238,17 @@ final class YGSystemProxy {
             throw ProxyError("\(failure.localizedDescription) 已回滚本次更改。")
         }
         // A crash before this metadata-only commit leaves a retryable receipt.
-        if next.isEmpty { try clearReceipt(prefs) }
+        if next.isEmpty {
+            do {
+                try clearReceipt(prefs)
+                cachedOwnsSettings = false
+            } catch {
+                cachedOwnsSettings = nil
+                throw error
+            }
+        } else {
+            cachedOwnsSettings = true
+        }
     }
 
     private func primaryServices(_ prefs: SCPreferences) throws -> Set<String> {
@@ -247,11 +278,23 @@ final class YGSystemProxy {
     }
 
     private static let endpointSchemes = ["HTTP", "HTTPS", "SOCKS"]
+    private static let defaultBypassDomains = [
+        "127.0.0.1",
+        "localhost",
+        "*.local",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]
+    private static let defaultExcludeSimpleHostnames = 1
 
     private var nonEndpointManagedGroups: [[String]] {
         [
             ["ProxyAutoConfigEnable", "ProxyAutoConfigURLString", "ProxyAutoConfigJavaScript"],
-            ["ProxyAutoDiscoveryEnable"], [kSCResvInactive as String]
+            ["ProxyAutoDiscoveryEnable"],
+            [kSCPropNetProxiesExceptionsList as String],
+            [kSCPropNetProxiesExcludeSimpleHostnames as String],
+            [kSCResvInactive as String],
         ]
     }
 
@@ -356,6 +399,8 @@ final class YGSystemProxy {
         for key in ["ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable"] where current[key] != nil {
             result[key] = 0
         }
+        result[kSCPropNetProxiesExceptionsList as String] = Self.defaultBypassDomains
+        result[kSCPropNetProxiesExcludeSimpleHostnames as String] = Self.defaultExcludeSimpleHostnames
         result.removeValue(forKey: kSCResvInactive as String)
         return result
     }

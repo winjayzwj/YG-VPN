@@ -409,8 +409,17 @@ struct YGNodePackage: Codable, Equatable, Sendable {
             throw YGNodeBundleError.missingWireGuardConfig
         }
         if let nodeID {
+            let trimmed = nodeID.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasControl = nodeID.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
-            if nodeID.contains("/") || nodeID.contains("..") || hasControl {
+            if trimmed.isEmpty
+                || nodeID != trimmed
+                || nodeID.count > 64
+                || nodeID == "."
+                || nodeID.hasPrefix(".")
+                || nodeID.contains("/")
+                || nodeID.contains("\\")
+                || nodeID.contains("..")
+                || hasControl {
                 throw YGNodeBundleError.invalidNodeID
             }
         }

@@ -649,62 +649,7 @@ enum YGYAMLImporter {
     static func protocolDisplayName(_ type: String) -> String {
         let trimmed = type.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Unknown" }
-
-        switch trimmed.lowercased() {
-        case "hysteria2":
-            return "Hysteria2"
-        case "hysteria":
-            return "Hysteria"
-        case "vless":
-            return "VLESS"
-        case "vmess":
-            return "VMess"
-        case "ss", "shadowsocks":
-            return "Shadowsocks"
-        case "ssr", "shadowsocksr":
-            return "SSR"
-        case "trojan":
-            return "Trojan"
-        case "wireguard":
-            return "WireGuard"
-        case "tuic":
-            return "TUIC"
-        case "socks5":
-            return "SOCKS5"
-        case "http":
-            return "HTTP"
-        case "snell":
-            return "Snell"
-        case "ssh":
-            return "SSH"
-        case "anytls":
-            return "AnyTLS"
-        case "mieru":
-            return "Mieru"
-        case "sudoku":
-            return "Sudoku"
-        case "masque":
-            return "MASQUE"
-        case "trusttunnel":
-            return "TrustTunnel"
-        case "shadowquic":
-            return "ShadowQUIC"
-        case "openvpn":
-            return "OpenVPN"
-        case "tailscale":
-            return "Tailscale"
-        case "zerotier":
-            return "ZeroTier"
-        case "easytier":
-            return "EasyTier"
-        case "gost-relay", "gostrelay":
-            return "GOST Relay"
-        default:
-            if trimmed.count <= 4 {
-                return trimmed.uppercased()
-            }
-            return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
-        }
+        return VPNProfile.normalizedProtocolDisplayName(trimmed)
     }
 
     static func protocolSummary(for proxies: [YGYAMLImportedProxy]) -> String {
@@ -760,111 +705,20 @@ enum YGYAMLImporter {
         command: String = "parse",
         inputURL: URL
     ) async throws -> (Data, Data) {
-        let process = Process()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ruby")
-        process.arguments = ["--disable-gems", scriptURL.path, command, inputURL.path]
-        process.environment = [
-            "PATH": "/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-            "LC_ALL": "en_US.UTF-8"
-        ]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let exitSemaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            exitSemaphore.signal()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            process.terminationHandler = nil
-            throw YGYAMLImportError.executionFailed("无法启动 YAML 解析器。")
-        }
-        try? stdoutPipe.fileHandleForWriting.close()
-        try? stderrPipe.fileHandleForWriting.close()
-
-        let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
-        let errFD = stderrPipe.fileHandleForReading.fileDescriptor
-        let timeoutSec = timeoutSeconds
-        let maxOut = maxStdoutBytes
-        let maxErr = maxStderrBytes
-
-        defer {
-            try? stdoutPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForReading.close()
-        }
-
-        return try await withThrowingTaskGroup(of: (Data, Data).self) { group in
-            group.addTask {
-                await withCheckedContinuation { (continuation: CheckedContinuation<(Data, Data), Never>) in
-                    final class PipeResultBox: @unchecked Sendable {
-                        var out = Data()
-                        var err = Data()
-                    }
-                    let box = PipeResultBox()
-                    let ioGroup = DispatchGroup()
-                    // Drain stdout and stderr concurrently on GCD threads (never block Swift cooperative threads
-                    // or call NSConcreteTask.waitUntilExit() which spins a CFRunLoop and can miss wakeups).
-                    ioGroup.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        box.out = Self.readAllFD(outFD, maxBytes: maxOut)
-                        ioGroup.leave()
-                    }
-                    ioGroup.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        box.err = Self.readAllFD(errFD, maxBytes: maxErr)
-                        ioGroup.leave()
-                    }
-                    ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                        _ = exitSemaphore.wait(timeout: .now() + .seconds(2))
-                        continuation.resume(returning: (box.out, box.err))
-                    }
-                }
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(timeoutSec))
-                if process.isRunning {
-                    process.terminate()
-                }
-                throw YGYAMLImportError.parseTimeout
-            }
-
-            defer {
-                group.cancelAll()
-                if process.isRunning {
-                    process.terminate()
-                    kill(process.processIdentifier, SIGKILL)
-                }
-            }
-
-            guard let first = try await group.next() else {
-                throw YGYAMLImportError.executionFailed("解析 YAML 文件失败。")
-            }
-            return first
-        }
-    }
-
-    private nonisolated static func readAllFD(_ fd: Int32, maxBytes: Int) -> Data {
-        var result = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while result.count < maxBytes {
-            let count = buffer.withUnsafeMutableBytes { ptr -> ssize_t in
-                guard let base = ptr.baseAddress else { return -1 }
-                return Darwin.read(fd, base, min(ptr.count, maxBytes - result.count))
-            }
-            if count < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            if count == 0 { break }
-            result.append(contentsOf: buffer.prefix(Int(count)))
-        }
-        return result
+        try await YGRuleEngine.runRubyScript(
+            scriptURL: scriptURL,
+            arguments: [command, inputURL.path],
+            environment: [
+                "PATH": "/usr/bin:/bin",
+                "LANG": "en_US.UTF-8",
+                "LC_ALL": "en_US.UTF-8"
+            ],
+            timeoutSeconds: timeoutSeconds,
+            maxStdoutBytes: maxStdoutBytes,
+            maxStderrBytes: maxStderrBytes,
+            launchError: YGYAMLImportError.executionFailed("无法启动 YAML 解析器。"),
+            timeoutError: YGYAMLImportError.parseTimeout,
+            emptyResultError: YGYAMLImportError.executionFailed("解析 YAML 文件失败。")
+        )
     }
 }

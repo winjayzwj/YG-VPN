@@ -50,9 +50,22 @@ struct VPNProfile: Codable, Equatable, Sendable {
         return "Mihomo"
     }
 
+    /// Content-keyed cache so `render()` never re-parses WireGuard INI + keys for every node.
+    nonisolated(unsafe) private static let addressSummaryCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 256
+        return cache
+    }()
+
     var tunnelAddressSummary: String? {
         if hasWireGuardConfig {
-            return (try? parsed())?.interface.addresses.first?.stringRepresentation
+            let key = configuration as NSString
+            if let cached = Self.addressSummaryCache.object(forKey: key) {
+                return cached.length == 0 ? nil : cached as String
+            }
+            let summary = (try? parsed())?.interface.addresses.first?.stringRepresentation
+            Self.addressSummaryCache.setObject((summary ?? "") as NSString, forKey: key)
+            return summary
         }
         return displayProtocolName
     }
@@ -85,7 +98,34 @@ struct VPNProfile: Codable, Equatable, Sendable {
             return "HTTP"
         case "snell":
             return "Snell"
+        case "ssh":
+            return "SSH"
+        case "anytls":
+            return "AnyTLS"
+        case "mieru":
+            return "Mieru"
+        case "sudoku":
+            return "Sudoku"
+        case "masque":
+            return "MASQUE"
+        case "trusttunnel":
+            return "TrustTunnel"
+        case "shadowquic":
+            return "ShadowQUIC"
+        case "openvpn":
+            return "OpenVPN"
+        case "tailscale":
+            return "Tailscale"
+        case "zerotier":
+            return "ZeroTier"
+        case "easytier":
+            return "EasyTier"
+        case "gost-relay", "gostrelay":
+            return "GOST Relay"
         default:
+            if trimmed.count <= 4 {
+                return trimmed.uppercased()
+            }
             return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
         }
     }

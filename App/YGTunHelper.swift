@@ -9,6 +9,7 @@ enum YGTunHelperError: LocalizedError, Equatable, Sendable {
     case missingBundledHelper
     case authorizationCancelled
     case installFailed(String)
+    case uninstallFailed(String)
     case requestFailed(String)
 
     var errorDescription: String? {
@@ -20,9 +21,11 @@ enum YGTunHelperError: LocalizedError, Equatable, Sendable {
         case .missingBundledHelper:
             return "应用包内缺少连接组件，请重新安装意构加速。"
         case .authorizationCancelled:
-            return "已取消管理员授权，未安装 TUN 后台服务。"
+            return "已取消管理员授权，未更改后台服务。"
         case .installFailed(let detail):
             return detail.isEmpty ? "安装 TUN 后台服务失败，请稍后重试。" : "安装 TUN 后台服务失败：\(detail)"
+        case .uninstallFailed(let detail):
+            return detail.isEmpty ? "卸载 TUN 后台服务失败，请稍后重试。" : "卸载 TUN 后台服务失败：\(detail)"
         case .requestFailed(let detail):
             return detail.isEmpty ? "TUN 后台服务执行请求失败。" : detail
         }
@@ -38,6 +41,27 @@ enum YGTunHelper {
     nonisolated static let socketPath = "/var/run/com.winjay.personalvpn.helper.sock"
     nonisolated static let helperInstallPath = "/Library/PrivilegedHelperTools/com.winjay.personalvpn.helper"
     nonisolated static let plistPath = "/Library/LaunchDaemons/com.winjay.personalvpn.helper.plist"
+    nonisolated static let requiredProtocolVersion = "2"
+    nonisolated static let proxySnapshotPaths = [
+        "/var/db/com.winjay.personalvpn.helper-proxy.json",
+        "/var/run/com.winjay.personalvpn.helper-proxy.json"
+    ]
+
+    /// True when the privileged helper still holds a persisted system-proxy snapshot on disk.
+    nonisolated static var hasProxySnapshot: Bool {
+        proxySnapshotPaths.contains { path in
+            var st = stat()
+            return lstat(path, &st) == 0
+        }
+    }
+
+    struct HelperPingInfo: Equatable, Sendable {
+        let reachable: Bool
+        let version: String?
+        var needsUpgrade: Bool {
+            reachable && version != YGTunHelper.requiredProtocolVersion
+        }
+    }
 
     struct HelperStatus: Equatable, Sendable {
         let running: Bool
@@ -94,14 +118,22 @@ enum YGTunHelper {
             && FileManager.default.fileExists(atPath: plistPath)
     }
 
-    /// Pings the helper Unix socket and verifies `{"ok": true}`.
-    static func isHelperReachable() async -> Bool {
+    /// Pings the helper Unix socket and returns reachability along with its protocol version.
+    static func pingHelper() async -> HelperPingInfo {
         do {
             let response = try await send(PingRequest(), timeout: 1.5)
-            return response.ok
+            guard response.ok else {
+                return HelperPingInfo(reachable: false, version: nil)
+            }
+            return HelperPingInfo(reachable: true, version: response.version)
         } catch {
-            return false
+            return HelperPingInfo(reachable: false, version: nil)
         }
+    }
+
+    /// Pings the helper Unix socket and verifies `{"ok": true}`.
+    static func isHelperReachable() async -> Bool {
+        await pingHelper().reachable
     }
 
     /// Returns whether `yg-mihomo` is currently running under the helper daemon.
@@ -162,7 +194,10 @@ enum YGTunHelper {
         ].joined(separator: " && ")
 
         log.notice("installing privileged TUN helper via administrator authorization")
-        try await runPrivilegedShell(shellCommand)
+        try await runPrivilegedShell(
+            shellCommand,
+            prompt: "意构加速需要安装一次性后台服务，此后切换系统代理与 TUN 模式无需重复输入密码。"
+        )
 
         let deadline = ContinuousClock.now + .seconds(5)
         while ContinuousClock.now < deadline {
@@ -174,6 +209,35 @@ enum YGTunHelper {
         }
 
         throw YGTunHelperError.helperUnreachable("TUN 后台服务已安装，但未在 5 秒内响应，请重试。")
+    }
+
+    /// Stops, unloads, and removes the root LaunchDaemon helper and its runtime artifacts
+    /// using a single macOS administrator prompt.
+    static func uninstallHelper() async throws {
+        let filesToRemove = ([helperInstallPath, plistPath, socketPath] + proxySnapshotPaths)
+            .map(shellQuote)
+            .joined(separator: " ")
+
+        let shellCommand = [
+            "set -e",
+            "/bin/launchctl bootout system/\(label) >/dev/null 2>&1 || true",
+            "i=0; while /bin/launchctl print system/\(label) >/dev/null 2>&1 && [ \"$i\" -lt 15 ]; do /bin/sleep 0.2; i=$((i+1)); done",
+            "/bin/rm -f \(filesToRemove)"
+        ].joined(separator: " && ")
+
+        log.notice("uninstalling privileged TUN helper via administrator authorization")
+        try await runPrivilegedShell(
+            shellCommand,
+            prompt: "意构加速需要管理员权限以卸载后台服务并清理系统启动项。",
+            isUninstall: true
+        )
+
+        guard !isHelperInstalled,
+              !FileManager.default.fileExists(atPath: helperInstallPath),
+              !FileManager.default.fileExists(atPath: plistPath) else {
+            throw YGTunHelperError.uninstallFailed("后台服务文件未能完全清理，请重试。")
+        }
+        log.notice("privileged TUN helper uninstalled")
     }
 
     /// Asks the helper daemon to launch `yg-mihomo` as root for TUN mode.
@@ -289,12 +353,14 @@ enum YGTunHelper {
         return "\"\(escaped)\""
     }
 
-    private static func runPrivilegedShell(_ command: String) async throws {
-        let prompt = "意构加速需要安装一次性后台服务，此后切换系统代理与 TUN 模式无需重复输入密码。"
+    private static func runPrivilegedShell(_ command: String, prompt: String, isUninstall: Bool = false) async throws {
         let source = "do shell script \(appleScriptQuote(command)) with prompt \(appleScriptQuote(prompt)) with administrator privileges"
         try await Task.detached(priority: .userInitiated) {
+            let makeError: (String) -> YGTunHelperError = { detail in
+                isUninstall ? .uninstallFailed(detail) : .installFailed(detail)
+            }
             guard let script = NSAppleScript(source: source) else {
-                throw YGTunHelperError.installFailed("无法创建系统授权脚本。")
+                throw makeError("无法创建系统授权脚本。")
             }
             var errorInfo: NSDictionary?
             _ = script.executeAndReturnError(&errorInfo)
@@ -306,7 +372,7 @@ enum YGTunHelper {
                 let brief = (errorInfo[NSAppleScript.errorBriefMessage] as? String)
                     ?? (errorInfo[NSAppleScript.errorMessage] as? String)
                     ?? "错误代码 \(code)"
-                throw YGTunHelperError.installFailed(brief)
+                throw makeError(brief)
             }
         }.value
     }
