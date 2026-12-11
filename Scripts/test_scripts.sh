@@ -532,32 +532,49 @@ SWIFT
     "${WG_SHIM_DIR}/WireGuardKit.swift" \
     || fail "离线测试 WireGuardKit shim 编译失败"
 
+  SWIFT_COMMON_SOURCES=(
+    "${REPO_ROOT}/App/ClashPolicy.swift"
+    "${REPO_ROOT}/App/YGRuleEngine.swift"
+    "${REPO_ROOT}/App/YGTunnel.swift"
+    "${REPO_ROOT}/App/ClashControl.swift"
+    "${REPO_ROOT}/App/YGTunHelper.swift"
+    "${REPO_ROOT}/Shared/String+ArrayConversion.swift"
+    "${REPO_ROOT}/Shared/YGNodeBundle.swift"
+    "${REPO_ROOT}/Shared/VPNProfile.swift"
+    "${REPO_ROOT}/Shared/TunnelConfiguration+WgQuickConfig.swift"
+    "${REPO_ROOT}/App/YGYAMLImporter.swift"
+    "${REPO_ROOT}/App/YGAuthClient.swift"
+    "${REPO_ROOT}/App/YGSubscriptions.swift"
+    "${REPO_ROOT}/App/VPNNodes.swift"
+    "${REPO_ROOT}/App/YGMihomoEngine.swift"
+    "${REPO_ROOT}/App/YGConnectionStateMachine.swift"
+  )
+
   SUB_TEST_BIN="${TMP_ROOT}/test_subscriptions"
   swiftc -swift-version 5 -parse-as-library \
     -I "${WG_SHIM_DIR}" -L "${WG_SHIM_DIR}" -lWireGuardKit \
     -Xlinker -rpath -Xlinker "${WG_SHIM_DIR}" \
     -o "${SUB_TEST_BIN}" \
-    "${REPO_ROOT}/App/ClashPolicy.swift" \
-    "${REPO_ROOT}/App/YGRuleEngine.swift" \
-    "${REPO_ROOT}/App/YGTunnel.swift" \
-    "${REPO_ROOT}/App/ClashControl.swift" \
-    "${REPO_ROOT}/App/YGTunHelper.swift" \
-    "${REPO_ROOT}/Shared/String+ArrayConversion.swift" \
-    "${REPO_ROOT}/Shared/YGNodeBundle.swift" \
-    "${REPO_ROOT}/Shared/VPNProfile.swift" \
-    "${REPO_ROOT}/Shared/TunnelConfiguration+WgQuickConfig.swift" \
-    "${REPO_ROOT}/App/YGYAMLImporter.swift" \
-    "${REPO_ROOT}/App/YGAuthClient.swift" \
-    "${REPO_ROOT}/App/YGSubscriptions.swift" \
-    "${REPO_ROOT}/App/VPNNodes.swift" \
-    "${REPO_ROOT}/App/YGMihomoEngine.swift" \
+    "${SWIFT_COMMON_SOURCES[@]}" \
     "${SCRIPT_DIR}/test_subscriptions.swift" \
     || fail "Scripts/test_subscriptions.swift 编译失败"
 
   (cd "${REPO_ROOT}" && "${SUB_TEST_BIN}") || fail "Scripts/test_subscriptions.swift 运行失败"
   pass "Scripts/test_subscriptions.swift（解析器/订阅存储/云同步/选点保护/引擎配置离线测试）"
+
+  PROP_TEST_BIN="${TMP_ROOT}/test_properties"
+  swiftc -swift-version 5 -parse-as-library \
+    -I "${WG_SHIM_DIR}" -L "${WG_SHIM_DIR}" -lWireGuardKit \
+    -Xlinker -rpath -Xlinker "${WG_SHIM_DIR}" \
+    -o "${PROP_TEST_BIN}" \
+    "${SWIFT_COMMON_SOURCES[@]}" \
+    "${SCRIPT_DIR}/test_properties.swift" \
+    || fail "Scripts/test_properties.swift 编译失败"
+
+  (cd "${REPO_ROOT}" && "${PROP_TEST_BIN}") || fail "Scripts/test_properties.swift 运行失败"
+  pass "Scripts/test_properties.swift（规则/节点包/单飞刷新/快照缓存/连接状态机属性测试）"
 else
-  fail "未找到 swiftc，无法运行 Scripts/test_subscriptions.swift"
+  fail "未找到 swiftc，无法运行离线 Swift 测试"
 fi
 
 printf '\n=== 全部 %d 项离线测试 PASS ===\n' "${PASS_COUNT}"

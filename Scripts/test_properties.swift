@@ -133,7 +133,19 @@ struct YGPropertyTestRunner {
             try await propDMGDownloadDelegateCancellationRace()
             print("[PASS] [Prop R8] YGDMGDownloadDelegate cancel/setContinuation race never deadlocks or double-resumes across 120 interleaved rounds")
 
-            print("\n=== ALL 15 SWIFT PROPERTY TEST SUITES PASSED ===")
+            try propWatchdogSleepWakeAndStaleRecovery()
+            print("[PASS] [Prop SM1] YGConnectionStateMachine watchdog handles >195s sleep/wake grace, fallback timeout & no-reconnect stale stop")
+
+            try propNetworkPathSignatureInvariants()
+            print("[PASS] [Prop SM2] YGConnectionStateMachine networkPathSignature detects interface-order & gateway changes while ignoring utun*")
+
+            try propProxyGuardGenerationInterleaving()
+            print("[PASS] [Prop SM3] ProxyGuardState 200-step randomized generation interleaving protects active tunnels & prevents dead-proxy leaks")
+
+            try propShouldKeepProxyForSwitch()
+            print("[PASS] [Prop SM4] ProxyGuardState shouldKeepProxyForSwitch preserves same-port switch/restart and drops cross-port/unsafe transitions")
+
+            print("\n=== ALL 19 SWIFT PROPERTY TEST SUITES PASSED ===")
         } catch {
             fputs("[FAIL] \(error)\n", stderr)
             exit(1)
@@ -913,6 +925,690 @@ struct YGPropertyTestRunner {
             // Post-completion duplicate cancel must remain a no-op.
             delegate.cancel()
             try check(delegate.totalResumes() == 1, "round \(round): expected exactly 1 resume, got \(delegate.totalResumes())")
+        }
+    }
+
+    // SM1: Sleep >195s wake + 25s wakeGraceInterval + reconnectEnabled==false stale stop (never stuck in .recovering)
+    static func propWatchdogSleepWakeAndStaleRecovery() throws {
+        func makeMeasurement(handshake: Date?, consecutiveProbeFailures: Int? = nil) -> YGMeasurement {
+            var m = YGMeasurement()
+            m.handshake = handshake.map { Int64($0.timeIntervalSince1970) }
+            m.consecutiveProbeFailures = consecutiveProbeFailures
+            return m
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let staleAfterSleep = makeMeasurement(handshake: t0)
+        let grace: TimeInterval = 25
+
+        // 1. While sleeping (>195s elapsed since last handshake), watchdog must always suspend (.noop).
+        let sleepNow = t0.addingTimeInterval(260)
+        for reconnect in [false, true] {
+            for hasFallback in [false, true] {
+                let d = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                    now: sleepNow,
+                    startedAt: t0,
+                    isSystemSleeping: true,
+                    lastWakeAt: nil,
+                    wakeGraceInterval: grace,
+                    hasFallbackNode: hasFallback,
+                    established: true,
+                    reconnectEnabled: reconnect,
+                    staleDisconnectedSince: nil,
+                    measurement: staleAfterSleep
+                ))
+                try check(d == .noop, "sleeping watchdog must be .noop, got \(d)")
+            }
+        }
+
+        // 2. Wake after >195s sleep: inside 25s wakeGraceInterval, neither reconnect nor non-reconnect stops early.
+        let wakeAt = t0.addingTimeInterval(260)
+        for offset in [0.0, 10.0, 24.9] {
+            let now = wakeAt.addingTimeInterval(offset)
+            let dNoReconnect = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                now: now,
+                startedAt: t0,
+                isSystemSleeping: false,
+                lastWakeAt: wakeAt,
+                wakeGraceInterval: grace,
+                hasFallbackNode: false,
+                established: true,
+                reconnectEnabled: false,
+                staleDisconnectedSince: nil,
+                measurement: staleAfterSleep
+            ))
+            try check(dNoReconnect == .noop, "wake grace offset \(offset)s (reconnect=false) must be .noop, got \(dNoReconnect)")
+
+            let dReconnect = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                now: now,
+                startedAt: t0,
+                isSystemSleeping: false,
+                lastWakeAt: wakeAt,
+                wakeGraceInterval: grace,
+                hasFallbackNode: false,
+                established: true,
+                reconnectEnabled: true,
+                staleDisconnectedSince: nil,
+                measurement: staleAfterSleep
+            ))
+            try check(dReconnect == .noop, "wake grace offset \(offset)s (reconnect=true) must be .noop, got \(dReconnect)")
+
+            let dFallback = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                now: now,
+                startedAt: t0,
+                isSystemSleeping: false,
+                lastWakeAt: wakeAt,
+                wakeGraceInterval: grace,
+                hasFallbackNode: true,
+                established: false,
+                reconnectEnabled: true,
+                staleDisconnectedSince: nil,
+                measurement: staleAfterSleep
+            ))
+            try check(dFallback == .noop, "wake grace offset \(offset)s (fallback) must defer timeout with .noop, got \(dFallback)")
+        }
+
+        // 3. Handshake recovers within wake grace -> clearWakeGrace, then noop once cleared.
+        let recoveredAt = wakeAt.addingTimeInterval(15)
+        let recoveredMeasurement = makeMeasurement(handshake: wakeAt.addingTimeInterval(12))
+        let dCleared = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: recoveredAt,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: wakeAt,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: false,
+            staleDisconnectedSince: nil,
+            measurement: recoveredMeasurement
+        ))
+        try check(dCleared == .clearWakeGrace, "fresh handshake with pending lastWakeAt must return .clearWakeGrace, got \(dCleared)")
+
+        let dHealthySteady = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: recoveredAt.addingTimeInterval(5),
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: false,
+            staleDisconnectedSince: nil,
+            measurement: recoveredMeasurement
+        ))
+        try check(dHealthySteady == .noop, "steady fresh handshake with no grace state must return .noop, got \(dHealthySteady)")
+
+        // 4. Wake grace expires while still stale and reconnectEnabled == false -> markStaleSince -> wait grace -> stopStaleWithoutReconnect.
+        let graceEndedAt = wakeAt.addingTimeInterval(grace)
+        let dMarkStale = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: graceEndedAt,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: wakeAt,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: false,
+            staleDisconnectedSince: nil,
+            measurement: staleAfterSleep
+        ))
+        try check(dMarkStale == .markStaleSince(graceEndedAt), "expected .markStaleSince(graceEndedAt), got \(dMarkStale)")
+
+        for staleOffset in [5.0, 20.0, 24.9] {
+            let dWaiting = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                now: graceEndedAt.addingTimeInterval(staleOffset),
+                startedAt: t0,
+                isSystemSleeping: false,
+                lastWakeAt: nil,
+                wakeGraceInterval: grace,
+                hasFallbackNode: false,
+                established: true,
+                reconnectEnabled: false,
+                staleDisconnectedSince: graceEndedAt,
+                measurement: staleAfterSleep
+            ))
+            try check(dWaiting == .noop, "stale countdown offset \(staleOffset)s must remain .noop, got \(dWaiting)")
+        }
+
+        // Fresh handshake during stale countdown cancels stale tracking cleanly.
+        let dStaleRecovered = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: graceEndedAt.addingTimeInterval(10),
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: false,
+            staleDisconnectedSince: graceEndedAt,
+            measurement: makeMeasurement(handshake: graceEndedAt.addingTimeInterval(9))
+        ))
+        try check(dStaleRecovered == .clearWakeGrace, "recovery during stale countdown must return .clearWakeGrace, got \(dStaleRecovered)")
+
+        // Reaching/exceeding grace while still stale with reconnectEnabled == false MUST stop tunnel (exits .recovering).
+        for stopOffset in [grace, grace + 5.0] {
+            let dStopStale = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                now: graceEndedAt.addingTimeInterval(stopOffset),
+                startedAt: t0,
+                isSystemSleeping: false,
+                lastWakeAt: nil,
+                wakeGraceInterval: grace,
+                hasFallbackNode: false,
+                established: true,
+                reconnectEnabled: false,
+                staleDisconnectedSince: graceEndedAt,
+                measurement: staleAfterSleep
+            ))
+            try check(dStopStale == .stopStaleWithoutReconnect, "stale >= grace without reconnect must return .stopStaleWithoutReconnect, got \(dStopStale)")
+        }
+
+        // 5. Wake grace expires with reconnectEnabled == true -> immediate .recover(.staleHandshake).
+        let dRecoverStale = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: graceEndedAt,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: wakeAt,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: true,
+            staleDisconnectedSince: nil,
+            measurement: staleAfterSleep
+        ))
+        try check(dRecoverStale == .recover(.staleHandshake), "expected .recover(.staleHandshake) after wake grace, got \(dRecoverStale)")
+
+        // 6. Fallback node 75s timeout vs normal initial handshake 75s timeout.
+        let beforeTimeout = t0.addingTimeInterval(74.9)
+        let atTimeout = t0.addingTimeInterval(75.0)
+        let emptyMeasurement = makeMeasurement(handshake: nil)
+        let dBeforeInit = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: beforeTimeout,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: false,
+            reconnectEnabled: true,
+            staleDisconnectedSince: nil,
+            measurement: emptyMeasurement
+        ))
+        try check(dBeforeInit == .noop, "initial handshake before 75s must be .noop, got \(dBeforeInit)")
+
+        let dInitTimeout = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: atTimeout,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: false,
+            reconnectEnabled: true,
+            staleDisconnectedSince: nil,
+            measurement: emptyMeasurement
+        ))
+        try check(dInitTimeout == .recover(.handshakeTimeout), "initial handshake at 75s must return .recover(.handshakeTimeout), got \(dInitTimeout)")
+
+        let dFallbackTimeout = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: atTimeout,
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: true,
+            established: false,
+            reconnectEnabled: true,
+            staleDisconnectedSince: nil,
+            measurement: emptyMeasurement
+        ))
+        try check(dFallbackTimeout == .stopHandshakeTimeout, "fallback node at 75s must return .stopHandshakeTimeout, got \(dFallbackTimeout)")
+
+        // 7. Consecutive probe failures >= 3 treat even a recent handshake as stale.
+        let recentButBroken = makeMeasurement(handshake: t0.addingTimeInterval(10), consecutiveProbeFailures: 3)
+        let dProbeFailRecover = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+            now: t0.addingTimeInterval(15),
+            startedAt: t0,
+            isSystemSleeping: false,
+            lastWakeAt: nil,
+            wakeGraceInterval: grace,
+            hasFallbackNode: false,
+            established: true,
+            reconnectEnabled: true,
+            staleDisconnectedSince: nil,
+            measurement: recentButBroken
+        ))
+        try check(dProbeFailRecover == .recover(.staleHandshake), "3 consecutive probe failures must trigger .recover(.staleHandshake), got \(dProbeFailRecover)")
+    }
+
+    // SM2: networkPathSignature detects primary/backup interface order swaps and gateway changes, while ignoring utun* churn.
+    static func propNetworkPathSignatureInvariants() throws {
+        typealias Desc = YGConnectionStateMachine.NetworkInterfaceDescriptor
+        var rng = SplitMix64(state: 0x51A70002)
+
+        let wifi = Desc(name: "en0", typeDescription: "wifi")
+        let eth = Desc(name: "en7", typeDescription: "wiredEthernet")
+        let baseGateways = ["192.168.1.1:0"]
+
+        // Deterministic dual-NIC order swap MUST change signature.
+        let sigWifiFirst = YGConnectionStateMachine.networkPathSignature(
+            statusLabel: "satisfied",
+            interfaces: [wifi, eth],
+            gateways: baseGateways
+        )
+        let sigEthFirst = YGConnectionStateMachine.networkPathSignature(
+            statusLabel: "satisfied",
+            interfaces: [eth, wifi],
+            gateways: baseGateways
+        )
+        try check(sigWifiFirst != sigEthFirst, "swapping primary/backup interfaces must change signature: \(sigWifiFirst)")
+
+        // Duplicate entries are deduplicated while preserving first-seen order.
+        let sigWithDupes = YGConnectionStateMachine.networkPathSignature(
+            statusLabel: "satisfied",
+            interfaces: [wifi, eth, wifi, eth],
+            gateways: baseGateways
+        )
+        try check(sigWithDupes == sigWifiFirst, "duplicate interfaces should deduplicate preserving order")
+
+        // Gateway change MUST change signature even when interfaces stay identical.
+        let sigOtherGW = YGConnectionStateMachine.networkPathSignature(
+            statusLabel: "satisfied",
+            interfaces: [wifi, eth],
+            gateways: ["10.0.0.1:0"]
+        )
+        try check(sigWifiFirst != sigOtherGW, "gateway change must change signature")
+
+        // Status change MUST change signature.
+        let sigUnsatisfied = YGConnectionStateMachine.networkPathSignature(
+            statusLabel: "unsatisfied",
+            interfaces: [wifi, eth],
+            gateways: baseGateways
+        )
+        try check(sigWifiFirst != sigUnsatisfied, "status change must change signature")
+
+        // Randomized 200 rounds: utun* additions/removals never mutate signature; interface order swap and gateway change always do.
+        let physicalPool: [Desc] = [
+            Desc(name: "en0", typeDescription: "wifi"),
+            Desc(name: "en1", typeDescription: "wiredEthernet"),
+            Desc(name: "en5", typeDescription: "wiredEthernet"),
+            Desc(name: "en7", typeDescription: "wiredEthernet"),
+            Desc(name: "pdp_ip0", typeDescription: "cellular"),
+            Desc(name: "bridge0", typeDescription: "other"),
+        ]
+        for round in 0..<200 {
+            let firstIdx = rng.int(0, physicalPool.count - 1)
+            var secondIdx = rng.int(0, physicalPool.count - 2)
+            if secondIdx >= firstIdx { secondIdx += 1 }
+            let primary = physicalPool[firstIdx]
+            let backup = physicalPool[secondIdx]
+            let gwA = "192.168.\(rng.int(0, 254)).\(rng.int(1, 254)):0"
+            let gwB = "10.\(rng.int(0, 254)).\(rng.int(0, 254)).\(rng.int(1, 254)):0"
+
+            let baseline = YGConnectionStateMachine.networkPathSignature(
+                statusLabel: "satisfied",
+                interfaces: [primary, backup],
+                gateways: [gwA]
+            )
+            let swapped = YGConnectionStateMachine.networkPathSignature(
+                statusLabel: "satisfied",
+                interfaces: [backup, primary],
+                gateways: [gwA]
+            )
+            try check(baseline != swapped, "round \(round): swapping \(primary.name)/\(backup.name) did not change signature")
+
+            let changedGW = YGConnectionStateMachine.networkPathSignature(
+                statusLabel: "satisfied",
+                interfaces: [primary, backup],
+                gateways: [gwB]
+            )
+            try check(baseline != changedGW, "round \(round): changing gateway \(gwA) -> \(gwB) did not change signature")
+
+            var withUtuns = [primary, backup]
+            let utunCount = rng.int(1, 5)
+            for _ in 0..<utunCount {
+                let utun = Desc(name: "utun\(rng.int(0, 16))", typeDescription: rng.bool() ? "other" : "wiredEthernet")
+                let insertPos = rng.int(0, withUtuns.count)
+                withUtuns.insert(utun, at: insertPos)
+            }
+            let sigUtuns = YGConnectionStateMachine.networkPathSignature(
+                statusLabel: "satisfied",
+                interfaces: withUtuns,
+                gateways: [gwA]
+            )
+            try check(sigUtuns == baseline, "round \(round): inserting utun* changed signature (\(sigUtuns) != \(baseline))")
+        }
+    }
+
+    // SM3: 200-step randomized ProxyGuardState generation interleaving.
+    // Invariant 1: stale generation callbacks NEVER clear a newer active tunnel's system proxy.
+    // Invariant 2: when disconnected / no newer active tunnel exists, stale applies/disables NEVER leave a dead system proxy blackhole.
+    static func propProxyGuardGenerationInterleaving() throws {
+        typealias Guard = YGConnectionStateMachine.ProxyGuardState
+        typealias Ports = YGConnectionStateMachine.ProxyPorts
+
+        // Explicit boundary check: logout/cancel-retry bumps generation while disconnected; old gen apply/disable MUST still clean up.
+        let loggedOutState = Guard(
+            hasLocalTunnel: false,
+            connectionGeneration: 4,
+            wantsConnection: false,
+            isDisconnecting: false,
+            didPerformShutdownCleanup: false,
+            proxyApplied: true,
+            proxySuspendedForSwitch: false,
+            systemProxyEnabled: true
+        )
+        try check(!loggedOutState.hasNewerActiveTunnel(than: 3), "disconnected bumped generation must not look like a newer active tunnel")
+        try check(loggedOutState.shouldClearStaleApply(expectedGeneration: 3), "stale apply after logout must clear dead proxy")
+        try check(!loggedOutState.shouldSkipDisable(expectedGeneration: 3), "disable after logout must not skip cleanup")
+
+        var rng = SplitMix64(state: 0x6E4E200)
+        var state = Guard(
+            hasLocalTunnel: false,
+            connectionGeneration: 0,
+            wantsConnection: false,
+            isDisconnecting: false,
+            didPerformShutdownCleanup: false,
+            proxyApplied: false,
+            proxySuspendedForSwitch: false,
+            systemProxyEnabled: true
+        )
+        var configuredPorts = Ports(socks: 7897, http: 7897)
+        var appliedPorts: Ports? = nil
+        var osProxyEnabled = false
+        var osProxyOwnerGen: UInt64? = nil
+        var inFlightApplies: [(gen: UInt64, ports: Ports)] = []
+        var inFlightDisables: [UInt64] = []
+
+        func processApply(_ item: (gen: UInt64, ports: Ports), stepLabel: String) throws {
+            let activeNewer = state.hasLocalTunnel
+                && state.wantsConnection
+                && !state.isDisconnecting
+                && !state.didPerformShutdownCleanup
+                && state.connectionGeneration != item.gen
+            if state.isSessionValid(expectedGeneration: item.gen) {
+                osProxyEnabled = true
+                osProxyOwnerGen = item.gen
+                state.proxyApplied = true
+                state.proxySuspendedForSwitch = false
+                appliedPorts = item.ports
+                return
+            }
+            // Simulate a late-arriving apply that raced with generation change / disconnect right after writing OS proxy.
+            let shouldClear = state.shouldClearStaleApply(expectedGeneration: item.gen)
+            if activeNewer {
+                try check(state.hasNewerActiveTunnel(than: item.gen), "\(stepLabel): newer active tunnel not detected for old apply gen \(item.gen)")
+                try check(!shouldClear, "\(stepLabel): stale apply gen \(item.gen) tried to clear active newer tunnel gen \(state.connectionGeneration)")
+            } else if !state.hasLocalTunnel && !state.wantsConnection {
+                try check(!state.hasNewerActiveTunnel(than: item.gen), "\(stepLabel): disconnected state falsely reported newer active tunnel")
+                try check(shouldClear, "\(stepLabel): stale apply gen \(item.gen) while disconnected failed to clear dead proxy blackhole")
+                osProxyEnabled = false
+                osProxyOwnerGen = nil
+                state.proxySuspendedForSwitch = false
+                state.proxyApplied = false
+                appliedPorts = nil
+            } else if shouldClear {
+                osProxyEnabled = false
+                osProxyOwnerGen = nil
+                state.proxySuspendedForSwitch = false
+                state.proxyApplied = false
+                appliedPorts = nil
+            }
+        }
+
+        func processDisable(_ oldGen: UInt64, stepLabel: String) throws {
+            let activeNewer = state.hasLocalTunnel
+                && state.wantsConnection
+                && !state.isDisconnecting
+                && !state.didPerformShutdownCleanup
+                && state.connectionGeneration != oldGen
+            let shouldSkip = state.shouldSkipDisable(expectedGeneration: oldGen)
+            if activeNewer {
+                try check(shouldSkip, "\(stepLabel): stale disable gen \(oldGen) did NOT skip active newer tunnel gen \(state.connectionGeneration)")
+                return
+            }
+            try check(!shouldSkip, "\(stepLabel): disable gen \(oldGen) skipped when no active newer tunnel exists")
+            osProxyEnabled = false
+            osProxyOwnerGen = nil
+            state.proxySuspendedForSwitch = false
+            state.proxyApplied = false
+            appliedPorts = nil
+        }
+
+        for step in 0..<200 {
+            let action = rng.int(0, 7)
+            switch action {
+            case 0: // Connect
+                state.connectionGeneration &+= 1
+                state.hasLocalTunnel = true
+                state.wantsConnection = true
+                state.isDisconnecting = false
+                state.proxySuspendedForSwitch = false
+                inFlightApplies.append((state.connectionGeneration, configuredPorts))
+
+            case 1: // Node switch (same-port or cross-port)
+                if state.hasLocalTunnel {
+                    let targetPorts = rng.int(0, 2) == 0
+                        ? Ports(socks: 7898, http: 7898)
+                        : configuredPorts
+                    let stopGen = state.connectionGeneration
+                    let keep = state.shouldKeepProxyForSwitch(
+                        isManualSwitch: true,
+                        isRestartRequested: false,
+                        currentPorts: appliedPorts,
+                        targetPorts: targetPorts
+                    )
+                    if keep {
+                        state.proxySuspendedForSwitch = true
+                    } else if state.proxyApplied || osProxyEnabled {
+                        inFlightDisables.append(stopGen)
+                    }
+                    configuredPorts = targetPorts
+                    state.connectionGeneration &+= 1
+                    state.hasLocalTunnel = true
+                    state.wantsConnection = true
+                    state.isDisconnecting = false
+                    inFlightApplies.append((state.connectionGeneration, targetPorts))
+                } else {
+                    state.connectionGeneration &+= 1
+                    state.hasLocalTunnel = true
+                    state.wantsConnection = true
+                    state.isDisconnecting = false
+                    inFlightApplies.append((state.connectionGeneration, configuredPorts))
+                }
+
+            case 2: // Manual reconnect (restartRequested)
+                let targetPorts = rng.int(0, 3) == 0
+                    ? Ports(socks: 7897, http: 7897)
+                    : configuredPorts
+                let stopGen = state.connectionGeneration
+                let keep = state.shouldKeepProxyForSwitch(
+                    isManualSwitch: false,
+                    isRestartRequested: true,
+                    currentPorts: appliedPorts,
+                    targetPorts: targetPorts
+                )
+                if keep {
+                    state.proxySuspendedForSwitch = true
+                } else if state.proxyApplied || osProxyEnabled {
+                    inFlightDisables.append(stopGen)
+                }
+                configuredPorts = targetPorts
+                state.connectionGeneration &+= 1
+                state.hasLocalTunnel = true
+                state.wantsConnection = true
+                state.isDisconnecting = false
+                inFlightApplies.append((state.connectionGeneration, targetPorts))
+
+            case 3: // Wake / network-change reconcile
+                if state.hasLocalTunnel && state.proxyApplied && !state.isDisconnecting {
+                    inFlightApplies.append((state.connectionGeneration, appliedPorts ?? configuredPorts))
+                }
+
+            case 4: // Concurrent disconnect
+                state.connectionGeneration &+= 1
+                let gen = state.connectionGeneration
+                state.wantsConnection = false
+                state.isDisconnecting = true
+                state.proxySuspendedForSwitch = false
+                inFlightDisables.append(gen)
+                state.hasLocalTunnel = false
+                state.isDisconnecting = false
+
+            case 5: // Logout & cancel retry (bumps generation while leaving tunnel idle)
+                state.connectionGeneration &+= 1
+                let gen = state.connectionGeneration
+                state.wantsConnection = false
+                state.hasLocalTunnel = false
+                state.isDisconnecting = false
+                state.proxySuspendedForSwitch = false
+                if state.proxyApplied || osProxyEnabled {
+                    inFlightDisables.append(gen)
+                }
+
+            case 6: // Complete a random out-of-order in-flight apply
+                if !inFlightApplies.isEmpty {
+                    let idx = rng.int(0, inFlightApplies.count - 1)
+                    let item = inFlightApplies.remove(at: idx)
+                    let ownedBefore = osProxyEnabled && osProxyOwnerGen == state.connectionGeneration
+                        && state.hasLocalTunnel && state.wantsConnection && !state.isDisconnecting
+                    try processApply(item, stepLabel: "step \(step)")
+                    if ownedBefore && item.gen != state.connectionGeneration {
+                        try check(osProxyEnabled && osProxyOwnerGen == state.connectionGeneration,
+                                  "step \(step): stale apply gen \(item.gen) clobbered active tunnel gen \(state.connectionGeneration)")
+                    }
+                }
+
+            default: // Complete a random out-of-order in-flight disable
+                if !inFlightDisables.isEmpty {
+                    let idx = rng.int(0, inFlightDisables.count - 1)
+                    let oldGen = inFlightDisables.remove(at: idx)
+                    let ownedBefore = osProxyEnabled && osProxyOwnerGen == state.connectionGeneration
+                        && state.hasLocalTunnel && state.wantsConnection && !state.isDisconnecting
+                    try processDisable(oldGen, stepLabel: "step \(step)")
+                    if ownedBefore && oldGen != state.connectionGeneration {
+                        try check(osProxyEnabled && osProxyOwnerGen == state.connectionGeneration,
+                                  "step \(step): stale disable gen \(oldGen) clobbered active tunnel gen \(state.connectionGeneration)")
+                    }
+                }
+            }
+        }
+
+        // Final disconnect + randomized drain of all remaining in-flight callbacks must leave zero dead-proxy residue.
+        state.connectionGeneration &+= 1
+        let finalGen = state.connectionGeneration
+        state.wantsConnection = false
+        state.hasLocalTunnel = false
+        state.isDisconnecting = false
+        state.proxySuspendedForSwitch = false
+        inFlightDisables.append(finalGen)
+
+        while !inFlightApplies.isEmpty || !inFlightDisables.isEmpty {
+            if !inFlightApplies.isEmpty && (inFlightDisables.isEmpty || rng.bool()) {
+                let idx = rng.int(0, inFlightApplies.count - 1)
+                try processApply(inFlightApplies.remove(at: idx), stepLabel: "drain")
+            } else {
+                let idx = rng.int(0, inFlightDisables.count - 1)
+                try processDisable(inFlightDisables.remove(at: idx), stepLabel: "drain")
+            }
+        }
+
+        try check(!osProxyEnabled && !state.proxyApplied && appliedPorts == nil,
+                  "dead system proxy blackhole remained after final disconnect & drain")
+    }
+
+    // SM4: shouldKeepProxyForSwitch preserves same-port manual switches & restartRequested, rejects cross-port or unsafe states.
+    static func propShouldKeepProxyForSwitch() throws {
+        typealias Guard = YGConnectionStateMachine.ProxyGuardState
+        typealias Ports = YGConnectionStateMachine.ProxyPorts
+
+        let active = Guard(
+            hasLocalTunnel: true,
+            connectionGeneration: 7,
+            wantsConnection: true,
+            isDisconnecting: false,
+            didPerformShutdownCleanup: false,
+            proxyApplied: true,
+            proxySuspendedForSwitch: false,
+            systemProxyEnabled: true
+        )
+        let mixed7897 = Ports(socks: 7897, http: 7897)
+        let mixed7898 = Ports(socks: 7898, http: 7898)
+        let splitSame = Ports(socks: 1080, http: 8080)
+        let splitDiffHTTP = Ports(socks: 1080, http: 8081)
+        let splitDiffSOCKS = Ports(socks: 1081, http: 8080)
+
+        // Manual switch on identical ports -> keep proxy.
+        try check(
+            active.shouldKeepProxyForSwitch(isManualSwitch: true, isRestartRequested: false, currentPorts: mixed7897, targetPorts: mixed7897),
+            "manual switch on same mixed port must keep proxy"
+        )
+        try check(
+            active.shouldKeepProxyForSwitch(isManualSwitch: true, isRestartRequested: false, currentPorts: splitSame, targetPorts: splitSame),
+            "manual switch on same split ports must keep proxy"
+        )
+
+        // restartRequested on identical ports -> keep proxy.
+        try check(
+            active.shouldKeepProxyForSwitch(isManualSwitch: false, isRestartRequested: true, currentPorts: mixed7897, targetPorts: mixed7897),
+            "restartRequested on same mixed port must keep proxy"
+        )
+        try check(
+            active.shouldKeepProxyForSwitch(isManualSwitch: false, isRestartRequested: true, currentPorts: splitSame, targetPorts: splitSame),
+            "restartRequested on same split ports must keep proxy"
+        )
+
+        // Cross-port transitions MUST NOT keep proxy.
+        for (manual, restart) in [(true, false), (false, true), (true, true)] {
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: mixed7897, targetPorts: mixed7898),
+                "cross-port mixed switch must not keep proxy"
+            )
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: splitSame, targetPorts: splitDiffHTTP),
+                "cross-HTTP-port switch must not keep proxy"
+            )
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: splitSame, targetPorts: splitDiffSOCKS),
+                "cross-SOCKS-port switch must not keep proxy"
+            )
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: nil, targetPorts: mixed7897),
+                "missing currentPorts must not keep proxy"
+            )
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: mixed7897, targetPorts: nil),
+                "missing targetPorts must not keep proxy"
+            )
+            try check(
+                !active.shouldKeepProxyForSwitch(isManualSwitch: manual, isRestartRequested: restart, currentPorts: nil, targetPorts: nil),
+                "both nil ports must not keep proxy"
+            )
+        }
+
+        // Unplanned drop (neither manual switch nor restartRequested) MUST NOT keep proxy even on same ports.
+        try check(
+            !active.shouldKeepProxyForSwitch(isManualSwitch: false, isRestartRequested: false, currentPorts: mixed7897, targetPorts: mixed7897),
+            "unplanned drop must not keep proxy"
+        )
+
+        // Any disabled/teardown precondition MUST NOT keep proxy.
+        var noWants = active; noWants.wantsConnection = false
+        var noApplied = active; noApplied.proxyApplied = false
+        var noSysProxy = active; noSysProxy.systemProxyEnabled = false
+        var disconnecting = active; disconnecting.isDisconnecting = true
+        var shuttingDown = active; shuttingDown.didPerformShutdownCleanup = true
+        for (label, badState) in [
+            ("wantsConnection=false", noWants),
+            ("proxyApplied=false", noApplied),
+            ("systemProxyEnabled=false", noSysProxy),
+            ("isDisconnecting=true", disconnecting),
+            ("didPerformShutdownCleanup=true", shuttingDown),
+        ] {
+            try check(
+                !badState.shouldKeepProxyForSwitch(isManualSwitch: true, isRestartRequested: true, currentPorts: mixed7897, targetPorts: mixed7897),
+                "\(label) must not keep proxy"
+            )
         }
     }
 }

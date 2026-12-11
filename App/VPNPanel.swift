@@ -928,15 +928,24 @@ extension YGDisplay {
 struct YGTelemetryDurationView: View {
     let isConnected: Bool
     @ObservedObject var telemetry: YGTelemetryModel
+    @Environment(\.ygAnimationsPaused) private var ygAnimationsPaused
 
     var body: some View {
         if isConnected, let since = telemetry.connectedSince {
-            TimelineView(.periodic(from: .now, by: 1)) { tick in
-                let seconds = Int(max(0, tick.date.timeIntervalSince(since)))
-                Text(String(format: "%02ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60))
-                    .monospacedDigit()
+            if ygAnimationsPaused == true {
+                durationText(since: since, now: Date())
+            } else {
+                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                    durationText(since: since, now: tick.date)
+                }
             }
         }
+    }
+
+    private func durationText(since: Date, now: Date) -> some View {
+        let seconds = Int(max(0, now.timeIntervalSince(since)))
+        return Text(String(format: "%02ld:%02ld:%02ld", seconds / 3600, seconds / 60 % 60, seconds % 60))
+            .monospacedDigit()
     }
 }
 

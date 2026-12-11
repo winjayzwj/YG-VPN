@@ -1726,20 +1726,17 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         YGAuthClient.setPreferSystemProxyForPrimaryControlPlane(proxyApplied && !proxySuspendedForSwitch)
     }
 
-    private func isSystemProxySessionValid(expectedGeneration: UInt64) -> Bool {
-        localTunnel != nil
-            && connectionGeneration == expectedGeneration
-            && !isDisconnecting
-            && !didPerformShutdownCleanup
-    }
-
-    private func hasNewerActiveTunnel(than expectedGeneration: UInt64?) -> Bool {
-        guard let expectedGeneration else { return false }
-        return localTunnel != nil
-            && wantsConnection
-            && !isDisconnecting
-            && !didPerformShutdownCleanup
-            && connectionGeneration != expectedGeneration
+    private var proxyGuardState: YGConnectionStateMachine.ProxyGuardState {
+        YGConnectionStateMachine.ProxyGuardState(
+            hasLocalTunnel: localTunnel != nil,
+            connectionGeneration: connectionGeneration,
+            wantsConnection: wantsConnection,
+            isDisconnecting: isDisconnecting,
+            didPerformShutdownCleanup: didPerformShutdownCleanup,
+            proxyApplied: proxyApplied,
+            proxySuspendedForSwitch: proxySuspendedForSwitch,
+            systemProxyEnabled: panelModel.settings.systemProxyEnabled
+        )
     }
 
     private func enableSystemProxy(
@@ -1750,7 +1747,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         forceReapply: Bool = false
     ) async throws {
         let expectedGen = expectedGeneration ?? connectionGeneration
-        guard isSystemProxySessionValid(expectedGeneration: expectedGen) else { return }
+        guard proxyGuardState.isSessionValid(expectedGeneration: expectedGen) else { return }
         if userInitiated {
             helperInstallDeclined = false
             systemProxyRetryAfter = nil
@@ -1771,7 +1768,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         var target = (socks: socks, http: http, generation: expectedGen, forceReapply: forceReapply)
         while true {
             pendingSystemProxyRequest = nil
-            guard isSystemProxySessionValid(expectedGeneration: target.generation) else { break }
+            guard proxyGuardState.isSessionValid(expectedGeneration: target.generation) else { break }
             try await applySystemProxyOnce(
                 socks: target.socks,
                 http: target.http,
@@ -1779,7 +1776,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 expectedGeneration: target.generation
             )
             guard let pending = pendingSystemProxyRequest,
-                  isSystemProxySessionValid(expectedGeneration: pending.generation),
+                  proxyGuardState.isSessionValid(expectedGeneration: pending.generation),
                   pending.forceReapply || (
                       panelModel.settings.systemProxyEnabled
                           && (pending.socks != appliedSystemProxyPorts?.socks || pending.http != appliedSystemProxyPorts?.http)
@@ -1798,12 +1795,12 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     ) async throws {
         do {
             if try await ensureHelperInstalled(allowPrompt: true) {
-                guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else { return }
+                guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else { return }
                 try await YGTunHelper.setSystemProxy(httpPort: http, socksPort: socks)
-                guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else {
-                    if !hasNewerActiveTunnel(than: expectedGeneration) && !(proxySuspendedForSwitch && wantsConnection) {
+                guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else {
+                    if proxyGuardState.shouldClearStaleApply(expectedGeneration: expectedGeneration) {
                         try? await YGTunHelper.clearSystemProxy()
-                        if !hasNewerActiveTunnel(than: expectedGeneration) && !(proxySuspendedForSwitch && wantsConnection) {
+                        if proxyGuardState.shouldClearStaleApply(expectedGeneration: expectedGeneration) {
                             proxySuspendedForSwitch = false
                             proxyAppliedViaHelper = false
                             proxyApplied = false
@@ -1820,7 +1817,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 return
             }
         } catch YGTunHelperError.authorizationCancelled {
-            guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else { return }
+            guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else { return }
             if systemProxy.isAlreadyApplied(socksPort: socks, httpPort: http) {
                 proxySuspendedForSwitch = false
                 proxyApplied = true
@@ -1832,7 +1829,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             throw YGTunHelperError.authorizationCancelled
         } catch {
             YGTunHelper.log.error("one-time helper install failed, falling back to SCPreferences: \(error.localizedDescription, privacy: .public)")
-            guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else { return }
+            guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else { return }
             if !userInitiated && systemProxy.isAlreadyApplied(socksPort: socks, httpPort: http) {
                 proxySuspendedForSwitch = false
                 proxyApplied = true
@@ -1843,10 +1840,10 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             }
         }
 
-        guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else { return }
+        guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else { return }
         try systemProxy.enable(socksPort: socks, httpPort: http)
-        guard isSystemProxySessionValid(expectedGeneration: expectedGeneration) else {
-            if !hasNewerActiveTunnel(than: expectedGeneration) && !(proxySuspendedForSwitch && wantsConnection) {
+        guard proxyGuardState.isSessionValid(expectedGeneration: expectedGeneration) else {
+            if proxyGuardState.shouldClearStaleApply(expectedGeneration: expectedGeneration) {
                 try? systemProxy.disable(matchingPorts: (socks: socks, http: http))
                 proxySuspendedForSwitch = false
                 proxyAppliedViaHelper = false
@@ -1880,18 +1877,18 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
     }
 
     private func disableSystemProxy(expectedGeneration: UInt64? = nil) async throws {
-        guard !hasNewerActiveTunnel(than: expectedGeneration) else { return }
+        guard !proxyGuardState.shouldSkipDisable(expectedGeneration: expectedGeneration) else { return }
         pendingSystemProxyRequest = nil
         let portsToClear = appliedSystemProxyPorts
         var helperError: Error?
         if proxyAppliedViaHelper {
             do {
                 try await YGTunHelper.clearSystemProxy()
-                guard !hasNewerActiveTunnel(than: expectedGeneration) else { return }
+                guard !proxyGuardState.shouldSkipDisable(expectedGeneration: expectedGeneration) else { return }
                 proxyAppliedViaHelper = false
             } catch {
                 helperError = error
-                guard !hasNewerActiveTunnel(than: expectedGeneration) else { return }
+                guard !proxyGuardState.shouldSkipDisable(expectedGeneration: expectedGeneration) else { return }
                 do {
                     try systemProxy.disable(matchingPorts: portsToClear)
                     proxyAppliedViaHelper = false
@@ -1901,7 +1898,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
                 }
             }
         }
-        guard !hasNewerActiveTunnel(than: expectedGeneration) else { return }
+        guard !proxyGuardState.shouldSkipDisable(expectedGeneration: expectedGeneration) else { return }
         if systemProxy.refreshOwnsSettings() {
             try systemProxy.disable()
         }
@@ -3213,11 +3210,13 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
 
     @objc private func handleWillSleep() {
         isSystemSleeping = true
+        staleDisconnectedSince = nil
     }
 
     @objc private func handleWake() {
         isSystemSleeping = false
         lastWakeAt = Date()
+        staleDisconnectedSince = nil
         localTunnel?.handleSystemWake()
         reconcileSystemProxyAfterWakeOrNetworkChange(reason: "system wake")
         triggerAutoSyncIfNeeded(minInterval: 10)
@@ -3228,7 +3227,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let isSatisfied = path.status == .satisfied
-            let signature = MenuApp.networkPathSignature(for: path)
+            let signature = YGConnectionStateMachine.networkPathSignature(for: path)
             Task { @MainActor [weak self] in
                 self?.handleNetworkPathUpdate(isSatisfied: isSatisfied, signature: signature)
             }
@@ -3244,26 +3243,6 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         pathMonitor?.cancel()
         pathMonitor = nil
         lastNetworkPathSignature = nil
-    }
-
-    private nonisolated static func networkPathSignature(for path: Network.NWPath) -> String {
-        let statusLabel: String
-        switch path.status {
-        case .satisfied: statusLabel = "satisfied"
-        case .unsatisfied: statusLabel = "unsatisfied"
-        case .requiresConnection: statusLabel = "requiresConnection"
-        @unknown default: statusLabel = "unknown"
-        }
-        var seenInterfaces = Set<String>()
-        var orderedInterfaces: [String] = []
-        for iface in path.availableInterfaces where !iface.name.hasPrefix("utun") {
-            let entry = "\(iface.name):\(iface.type)"
-            if seenInterfaces.insert(entry).inserted {
-                orderedInterfaces.append(entry)
-            }
-        }
-        let gateways = path.gateways.map { String(describing: $0) }.joined(separator: ",")
-        return "\(statusLabel)|\(orderedInterfaces.joined(separator: ","))|\(gateways)"
     }
 
     private func handleNetworkPathUpdate(isSatisfied: Bool, signature: String) {
@@ -3290,6 +3269,7 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
         guard let tunnel = localTunnel else { return }
         YGTunnel.log.notice("network path changed; refreshing active tunnel and proxy state")
         lastWakeAt = Date()
+        staleDisconnectedSince = nil
         tunnel.handleSystemWake()
         reconcileSystemProxyAfterWakeOrNetworkChange(reason: "network change")
     }
@@ -3806,15 +3786,24 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             guard let self, let tunnel, self.localTunnel === tunnel else { return }
             self.flushCloudTrafficInBackground(minimumTotalBytes: 1)
             self.resetTrafficTracking(for: nil)
-            let switching = self.wantsConnection && (self.switchingID != nil || self.pendingSubscriptionID != nil)
-            let reconnectingSamePorts = self.wantsConnection && self.restartRequested
+            let isManualSwitch = self.switchingID != nil || self.pendingSubscriptionID != nil
+            let switching = self.wantsConnection && isManualSwitch
+            let currentPorts = self.appliedSystemProxyPorts.map {
+                YGConnectionStateMachine.ProxyPorts(socks: $0.socks, http: $0.http)
+            }
+            let targetPorts: YGConnectionStateMachine.ProxyPorts? = {
+                guard let socks = self.panelModel.settings.effectiveSOCKSPort,
+                      let http = self.panelModel.settings.effectiveHTTPPort else { return nil }
+                return YGConnectionStateMachine.ProxyPorts(socks: socks, http: http)
+            }()
             // Keep the system proxy across a node/subscription switch or same-port reconnect on unchanged ports:
             // tearing it down only opens a fail-open direct window and the next engine re-applies on any port change.
-            let keepProxyForSwitch = (switching || reconnectingSamePorts)
-                && self.proxyApplied
-                && self.panelModel.settings.systemProxyEnabled
-                && self.appliedSystemProxyPorts?.socks == self.panelModel.settings.effectiveSOCKSPort
-                && self.appliedSystemProxyPorts?.http == self.panelModel.settings.effectiveHTTPPort
+            let keepProxyForSwitch = self.proxyGuardState.shouldKeepProxyForSwitch(
+                isManualSwitch: isManualSwitch,
+                isRestartRequested: self.restartRequested,
+                currentPorts: currentPorts,
+                targetPorts: targetPorts
+            )
             if keepProxyForSwitch {
                 self.proxySuspendedForSwitch = true
             }
@@ -3875,77 +3864,79 @@ final class MenuApp: NSObject, NSApplicationDelegate, @preconcurrency OSSystemEx
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self, let tunnel, self.localTunnel === tunnel else { return }
-                if self.isSystemSleeping {
-                    self.staleDisconnectedSince = nil
-                    continue
-                }
                 let now = Date()
-                let grace = self.wakeGraceInterval
-                let inWakeGrace = self.lastWakeAt.map { now.timeIntervalSince($0) < grace } ?? false
-                if self.fallbackNodeID != nil && now.timeIntervalSince(requestedAt) >= 75 {
-                    if inWakeGrace { continue }
-                    tunnel.stop(.handshakeTimeout)
-                    return
-                }
+                let decision = YGConnectionStateMachine.evaluateWatchdog(input: .init(
+                    now: now,
+                    startedAt: requestedAt,
+                    isSystemSleeping: self.isSystemSleeping,
+                    lastWakeAt: self.lastWakeAt,
+                    wakeGraceInterval: self.wakeGraceInterval,
+                    hasFallbackNode: self.fallbackNodeID != nil,
+                    established: self.connectedSince != nil,
+                    reconnectEnabled: self.reconnectEnabled,
+                    staleDisconnectedSince: self.staleDisconnectedSince,
+                    measurement: self.latest
+                ))
                 let fresh = self.latest.hasFreshHandshake(at: now)
-                if fresh {
-                    self.lastWakeAt = nil
-                    self.staleDisconnectedSince = nil
-                } else if !inWakeGrace {
-                    self.lastWakeAt = nil
-                }
-                if !fresh, self.connectedSince != nil, !self.reconnectEnabled {
-                    if inWakeGrace {
+                switch decision {
+                case .noop:
+                    if self.isSystemSleeping {
                         self.staleDisconnectedSince = nil
-                    } else if let since = self.staleDisconnectedSince {
-                        if now.timeIntervalSince(since) >= grace {
-                            self.staleDisconnectedSince = nil
-                            self.wantsConnection = false
-                            self.subscriptionStore.setWasConnected(false)
-                            self.pendingStopProblem = "连接已中断，节点无响应，请重新连接"
-                            tunnel.stop(.staleHandshake)
-                            return
-                        }
-                    } else {
-                        self.staleDisconnectedSince = now
-                    }
-                }
-                if let reason = self.latest.watchdogReason(at: now, started: requestedAt,
-                                                           established: self.connectedSince != nil, reconnect: self.reconnectEnabled) {
-                    if reason == .staleHandshake && inWakeGrace {
-                        let nextPhase = self.resolveConnectionPhase(fresh: fresh).phase
-                        if nextPhase != self.panelModel.state.phase {
-                            self.render()
-                        }
                         continue
                     }
-                    let foreignTun: String? = (reason == .handshakeTimeout && !panelModel.settings.tunEnabled)
+                    if !fresh && self.connectedSince != nil && !self.reconnectEnabled && self.lastWakeAt != nil {
+                        self.staleDisconnectedSince = nil
+                    }
+                case .clearWakeGrace:
+                    self.lastWakeAt = nil
+                    if fresh {
+                        self.staleDisconnectedSince = nil
+                    }
+                case .stopHandshakeTimeout:
+                    self.lastWakeAt = nil
+                    tunnel.stop(.handshakeTimeout)
+                    return
+                case .stopStaleWithoutReconnect:
+                    self.lastWakeAt = nil
+                    self.staleDisconnectedSince = nil
+                    self.wantsConnection = false
+                    self.subscriptionStore.setWasConnected(false)
+                    self.pendingStopProblem = "连接已中断，节点无响应，请重新连接"
+                    tunnel.stop(.staleHandshake)
+                    return
+                case .markStaleSince(let since):
+                    self.lastWakeAt = nil
+                    self.staleDisconnectedSince = since
+                case .recover(let reason):
+                    self.lastWakeAt = nil
+                    let foreignTun: String? = (reason == .handshakeTimeout && !self.panelModel.settings.tunEnabled)
                         ? await YGMihomoEngine.detectForeignTunConflict()
                         : nil
                     guard !Task.isCancelled, self.localTunnel === tunnel else { return }
-                    if latest.hasFreshHandshake(at: Date()) {
-                        lastWakeAt = nil
-                        render()
+                    if self.latest.hasFreshHandshake(at: Date()) {
+                        self.lastWakeAt = nil
+                        self.staleDisconnectedSince = nil
+                        self.render()
                         continue
                     }
                     let isTerminalTimeout = reason == .handshakeTimeout
-                        && (!reconnectEnabled || (!confirmedThisSession && retryCount >= 3))
+                        && (!self.reconnectEnabled || (!self.confirmedThisSession && self.retryCount >= 3))
                     tunnel.stop(reason)
                     if let iface = foreignTun {
                         let conflictMessage = YGMihomoEngine.foreignTunConflictMessage(for: iface)
                         self.nodeNotice = conflictMessage
-                        render()
+                        self.render()
                         if isTerminalTimeout {
-                            showError("连接超时", YGTunnelError(conflictMessage))
+                            self.showError("连接超时", YGTunnelError(conflictMessage))
                         }
                     } else if isTerminalTimeout {
-                        showError("连接超时", YGTunnelError("无法连接节点，请检查网络或更换节点。"))
+                        self.showError("连接超时", YGTunnelError("无法连接节点，请检查网络或更换节点。"))
                     }
                     return
                 }
-                let nextPhase = resolveConnectionPhase(fresh: fresh).phase
-                if nextPhase != panelModel.state.phase {
-                    render()
+                let nextPhase = self.resolveConnectionPhase(fresh: fresh).phase
+                if nextPhase != self.panelModel.state.phase {
+                    self.render()
                 }
             }
         }

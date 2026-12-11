@@ -85,6 +85,8 @@
 				"000000000000000000000040",
 				"D93EF0B721E4470F8FB6E101",
 				"D93EF0B721E4470F8FB6E103",
+				"D93EF0B721E4470F8FB6E105",
+				"D93EF0B721E4470F8FB6E107",
 				"000000000000000000000038",
 				"000000000000000000000008",
 				"000000000000000000000009",
@@ -409,6 +411,8 @@
 				"000000000000000000000041",
 				"D93EF0B721E4470F8FB6E102",
 				"D93EF0B721E4470F8FB6E104",
+				"D93EF0B721E4470F8FB6E106",
+				"D93EF0B721E4470F8FB6E108",
 				"000000000000000000000039",
 				"00000000000000000000002B",
 				"00000000000000000000002C",
@@ -455,10 +459,10 @@
 			"buildSettings" = {
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
-				"CURRENT_PROJECT_VERSION" = "13";
+				"CURRENT_PROJECT_VERSION" = "14";
 				"ENABLE_HARDENED_RUNTIME" = "YES";
 				"MACOSX_DEPLOYMENT_TARGET" = "13.0";
-				"MARKETING_VERSION" = "1.0.13";
+				"MARKETING_VERSION" = "1.0.14";
 				"SDKROOT" = "macosx";
 				"SWIFT_VERSION" = "5.0";
 				"VPN_BUNDLE_ID" = "com.winjay.personalvpn";
@@ -474,10 +478,10 @@
 			"buildSettings" = {
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Automatic";
-				"CURRENT_PROJECT_VERSION" = "13";
+				"CURRENT_PROJECT_VERSION" = "14";
 				"ENABLE_HARDENED_RUNTIME" = "YES";
 				"MACOSX_DEPLOYMENT_TARGET" = "13.0";
-				"MARKETING_VERSION" = "1.0.13";
+				"MARKETING_VERSION" = "1.0.14";
 				"SDKROOT" = "macosx";
 				"SWIFT_VERSION" = "5.0";
 				"VPN_BUNDLE_ID" = "com.winjay.personalvpn";
@@ -546,6 +550,10 @@
 		"D93EF0B721E4470F8FB6E102" = { "isa" = "PBXBuildFile"; "fileRef" = "D93EF0B721E4470F8FB6E101"; };
 		"D93EF0B721E4470F8FB6E103" = { "isa" = "PBXFileReference"; "path" = "YGStatusPanel.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
 		"D93EF0B721E4470F8FB6E104" = { "isa" = "PBXBuildFile"; "fileRef" = "D93EF0B721E4470F8FB6E103"; };
+		"D93EF0B721E4470F8FB6E105" = { "isa" = "PBXFileReference"; "path" = "YGAuroraEffects.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"D93EF0B721E4470F8FB6E106" = { "isa" = "PBXBuildFile"; "fileRef" = "D93EF0B721E4470F8FB6E105"; };
+		"D93EF0B721E4470F8FB6E107" = { "isa" = "PBXFileReference"; "path" = "YGConnectionStateMachine.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
+		"D93EF0B721E4470F8FB6E108" = { "isa" = "PBXBuildFile"; "fileRef" = "D93EF0B721E4470F8FB6E107"; };
 		"000000000000000000000041" = { "isa" = "PBXBuildFile"; "fileRef" = "000000000000000000000040"; };
 		"000000000000000000000042" = { "isa" = "PBXFileReference"; "path" = "YGTunnel.swift"; "sourceTree" = "<group>"; "lastKnownFileType" = "sourcecode.swift"; };
 		"000000000000000000000043" = { "isa" = "PBXBuildFile"; "fileRef" = "000000000000000000000042"; };

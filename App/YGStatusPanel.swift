@@ -6,10 +6,26 @@ private struct MenuContentSize: PreferenceKey {
     static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
 }
 
+@MainActor
+private final class YGStatusPanelVisibility: ObservableObject {
+    @Published var isVisible = false
+}
+
+private struct YGStatusPanelRoot<Content: View>: View {
+    @ObservedObject var visibility: YGStatusPanelVisibility
+    let content: Content
+
+    var body: some View {
+        content
+            .environment(\.ygAnimationsPaused, !visibility.isVisible)
+    }
+}
+
 /// A menu-bar panel with a clear window between the independently frosted groups.
 @MainActor
 final class YGStatusPanel: NSPanel {
     private var fittedSize = NSSize(width: 226, height: 240)
+    private let visibilityState = YGStatusPanelVisibility()
     /// Called with true after the panel is shown and false after it is dismissed.
     var onVisibilityChange: ((Bool) -> Void)?
     private weak var anchor: NSStatusBarButton?
@@ -36,9 +52,15 @@ final class YGStatusPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { dismiss() }
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        if visibilityState.isVisible {
+            visibilityState.isVisible = false
+        }
+    }
 
     func install<Content: View>(_ content: Content) {
-        let view = content
+        let view = YGStatusPanelRoot(visibility: visibilityState, content: content)
             .fixedSize()
             .background(GeometryReader { p in Color.clear.preference(key: MenuContentSize.self, value: p.size) })
             .onPreferenceChange(MenuContentSize.self) { [weak self] size in
@@ -60,6 +82,7 @@ final class YGStatusPanel: NSPanel {
         YGThemeStore.applyAppearance(YGThemeStore.currentAppearance, to: self)
         positionAtAnchor()
         animationBehavior = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? .none : .utilityWindow
+        visibilityState.isVisible = true
         makeKeyAndOrderFront(nil)
         defer { onVisibilityChange?(true) }
         guard localMouse == nil else { return }

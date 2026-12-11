@@ -34,6 +34,8 @@ struct YGAuroraConnectOrb: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.ygTheme) private var ygTheme
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.ygAnimationsPaused) private var ygAnimationsPaused
     @State private var hovering = false
     @State private var confirming = false
     @State private var burstPhase1 = false
@@ -169,28 +171,32 @@ struct YGAuroraConnectOrb: View {
                     )
                     .opacity(busy ? 0.92 : 0.72)
             } else {
-                TimelineView(.animation(minimumInterval: busy ? 1.0 / 60.0 : 1.0 / 30.0)) { tick in
+                TimelineView(.animation(
+                    minimumInterval: busy ? 1.0 / 60.0 : 1.0 / 24.0,
+                    paused: ygAnimationsPaused ?? (controlActiveState == .inactive)
+                )) { tick in
                     let t = tick.date.timeIntervalSinceReferenceDate
                     let period: Double = busy ? 1.15 : 4.6
                     let spin = Angle.degrees((t / period).truncatingRemainder(dividingBy: 1.0) * 360.0)
                     let breathe = busy ? 0.95 : (0.64 + 0.22 * sin(t * 2.2))
+                    let haloGradient = AngularGradient(colors: ygTheme.electricHaloColors, center: .center, angle: spin)
 
                     ZStack {
-                        // Ambient electric bloom
+                        // Outer wide ambient electric bloom (layered translucent strokes, zero offscreen blur)
                         Circle()
-                            .strokeBorder(
-                                AngularGradient(colors: ygTheme.electricHaloColors, center: .center, angle: spin),
-                                lineWidth: busy ? 4.5 : 3.4
-                            )
-                            .blur(radius: busy ? 6.5 : 5.0)
-                            .opacity(colorScheme == .dark ? breathe * 0.85 : breathe * 0.52)
+                            .stroke(haloGradient, lineWidth: busy ? 10.0 : 7.8)
+                            .padding(1.3)
+                            .opacity(colorScheme == .dark ? breathe * 0.16 : breathe * 0.10)
+
+                        // Mid soft electric halo
+                        Circle()
+                            .stroke(haloGradient, lineWidth: busy ? 5.8 : 4.5)
+                            .padding(1.3)
+                            .opacity(colorScheme == .dark ? breathe * 0.34 : breathe * 0.22)
 
                         // Primary continuous electric blue-violet ring
                         Circle()
-                            .strokeBorder(
-                                AngularGradient(colors: ygTheme.electricHaloColors, center: .center, angle: spin),
-                                lineWidth: busy ? 2.6 : 2.1
-                            )
+                            .strokeBorder(haloGradient, lineWidth: busy ? 2.6 : 2.1)
                             .opacity(busy ? 0.98 : (colorScheme == .dark ? 0.88 : 0.76))
 
                         // Fast comet arc when handshaking/connecting
@@ -563,13 +569,18 @@ private struct ConnectionOrbit: View {
     let reversing: Bool
     let theme: YGThemeColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.ygAnimationsPaused) private var ygAnimationsPaused
 
     var body: some View {
         Group {
             if reduceMotion {
                 arcs
             } else {
-                TimelineView(.animation) { tick in
+                TimelineView(.animation(
+                    minimumInterval: 1.0 / 60.0,
+                    paused: ygAnimationsPaused ?? (controlActiveState == .inactive)
+                )) { tick in
                     let turns = tick.date.timeIntervalSinceReferenceDate / 1.0
                     arcs.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
                 }
