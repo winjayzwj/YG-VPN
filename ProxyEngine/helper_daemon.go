@@ -40,9 +40,10 @@ const (
 )
 
 var (
-	macNetworkSetupBinary    = "/usr/sbin/networksetup"
-	macNetworkSetupTimeout   = 3 * time.Second
-	platformProcessStartTime func(pid int) (sec int64, usec int64, ok bool)
+	macNetworkSetupBinary       = "/usr/sbin/networksetup"
+	macNetworkSetupTimeout      = 3 * time.Second
+	platformProcessStartTime    func(pid int) (sec int64, usec int64, ok bool)
+	errSCPreferencesUnavailable = errors.New("SCPreferences backend unavailable")
 )
 
 type peerCredentials struct {
@@ -92,6 +93,8 @@ type helperOptions struct {
 	SkipChown           bool
 	ChownPath           func(path string, uid, gid int) error
 	RunNetworkSetup     func(args ...string) ([]byte, error)
+	SCPrefRead          func() ([]scPrefServiceSnapshot, error)
+	SCPrefApply         func([]scPrefServiceUpdate) error
 	LoopbackPortAlive   func(port int) bool
 	FlushDNSCache       func()
 }
@@ -125,6 +128,40 @@ type macServiceProxyState struct {
 	AutoProxyURL     string           `json:"autoProxyUrl,omitempty"`
 	AutoDiscoveryOn  bool             `json:"autoDiscoveryOn,omitempty"`
 	BypassDomains    []string         `json:"bypassDomains,omitempty"`
+}
+
+type scPrefServiceSnapshot struct {
+	Name    string               `json:"name"`
+	Enabled bool                 `json:"enabled"`
+	State   macServiceProxyState `json:"state"`
+}
+
+type scPrefEndpointPatch struct {
+	SetServer bool   `json:"setServer,omitempty"`
+	Server    string `json:"server,omitempty"`
+	Port      int    `json:"port,omitempty"`
+	SetEnable bool   `json:"setEnable,omitempty"`
+	Enabled   bool   `json:"enabled,omitempty"`
+}
+
+type scPrefServiceUpdate struct {
+	Service          string               `json:"service"`
+	Web              *scPrefEndpointPatch `json:"web,omitempty"`
+	SecureWeb        *scPrefEndpointPatch `json:"secureWeb,omitempty"`
+	SOCKS            *scPrefEndpointPatch `json:"socks,omitempty"`
+	SetAutoProxyURL  bool                 `json:"setAutoProxyUrl,omitempty"`
+	AutoProxyURL     string               `json:"autoProxyUrl,omitempty"`
+	SetAutoProxyOn   bool                 `json:"setAutoProxyOn,omitempty"`
+	AutoProxyOn      bool                 `json:"autoProxyOn,omitempty"`
+	SetAutoDiscovery bool                 `json:"setAutoDiscovery,omitempty"`
+	AutoDiscoveryOn  bool                 `json:"autoDiscoveryOn,omitempty"`
+	SetBypassDomains bool                 `json:"setBypassDomains,omitempty"`
+	BypassDomains    []string             `json:"bypassDomains,omitempty"`
+}
+
+func (u scPrefServiceUpdate) hasChanges() bool {
+	return u.Web != nil || u.SecureWeb != nil || u.SOCKS != nil ||
+		u.SetAutoProxyURL || u.SetAutoProxyOn || u.SetAutoDiscovery || u.SetBypassDomains
 }
 
 type managedServiceProxy struct {
@@ -233,6 +270,8 @@ func defaultHelperOptions() helperOptions {
 		StopTimeout:         5 * time.Second,
 		ControlReadyTimeout: 5 * time.Second,
 		RunNetworkSetup:     runMacNetworkSetup,
+		SCPrefRead:          scPrefReadAllProxies,
+		SCPrefApply:         scPrefApplyBatch,
 		LoopbackPortAlive:   defaultLoopbackPortAlive,
 		FlushDNSCache:       flushMacDNSCache,
 	}
@@ -323,6 +362,12 @@ func newHelperServer(ctx context.Context, opts helperOptions) *helperServer {
 	}
 	if opts.RunNetworkSetup == nil {
 		opts.RunNetworkSetup = def.RunNetworkSetup
+		if opts.SCPrefRead == nil {
+			opts.SCPrefRead = def.SCPrefRead
+		}
+		if opts.SCPrefApply == nil {
+			opts.SCPrefApply = def.SCPrefApply
+		}
 	}
 	if opts.LoopbackPortAlive == nil {
 		opts.LoopbackPortAlive = def.LoopbackPortAlive
@@ -881,22 +926,182 @@ func (s *helperServer) stopByGeneration(gen uint64) {
 	_ = s.clearSystemProxyLocked()
 }
 
+func defaultMacProxyBypassDomains() []string {
+	return []string{
+		"127.0.0.1", "localhost", "*.local",
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+		"::1", "fe80::/10", "fc00::/7",
+		"<local>",
+	}
+}
+
+func (s *helperServer) useSCPref() bool {
+	return s.opts.SCPrefRead != nil && s.opts.SCPrefApply != nil
+}
+
+func buildSetEndpointPatch(live macProxyEndpoint, port int) *scPrefEndpointPatch {
+	needServer := live.Server != "127.0.0.1" || live.Port != port
+	needEnable := !live.Enabled
+	if !needServer && !needEnable {
+		return nil
+	}
+	patch := &scPrefEndpointPatch{}
+	if needServer {
+		patch.SetServer = true
+		patch.Server = "127.0.0.1"
+		patch.Port = port
+	}
+	if needEnable {
+		patch.SetEnable = true
+		patch.Enabled = true
+	}
+	return patch
+}
+
+func buildSetProxyUpdate(svc string, live macServiceProxyState, httpPort, socksPort int, bypass []string) scPrefServiceUpdate {
+	upd := scPrefServiceUpdate{Service: svc}
+	if live.AutoProxyEnabled {
+		upd.SetAutoProxyOn = true
+		upd.AutoProxyOn = false
+	}
+	if live.AutoDiscoveryOn {
+		upd.SetAutoDiscovery = true
+		upd.AutoDiscoveryOn = false
+	}
+	if patch := buildSetEndpointPatch(live.Web, httpPort); patch != nil {
+		upd.Web = patch
+	}
+	if patch := buildSetEndpointPatch(live.SecureWeb, httpPort); patch != nil {
+		upd.SecureWeb = patch
+	}
+	if patch := buildSetEndpointPatch(live.SOCKS, socksPort); patch != nil {
+		upd.SOCKS = patch
+	}
+	if !slices.Equal(live.BypassDomains, bypass) {
+		upd.SetBypassDomains = true
+		upd.BypassDomains = append([]string(nil), bypass...)
+	}
+	return upd
+}
+
+func (s *helperServer) buildRestoreEndpointPatch(orig macProxyEndpoint) *scPrefEndpointPatch {
+	enable := orig.Enabled && orig.Server != "" && orig.Port > 0
+	if enable && isLoopbackHost(orig.Server) && !s.isLoopbackPortAlive(orig.Port) {
+		// Original loopback proxy (e.g., Clash 7890) is no longer listening:
+		// force the endpoint off instead of stranding traffic on a dead port.
+		enable = false
+	}
+	if enable {
+		return &scPrefEndpointPatch{
+			SetServer: true,
+			Server:    orig.Server,
+			Port:      orig.Port,
+			SetEnable: true,
+			Enabled:   true,
+		}
+	}
+	patch := &scPrefEndpointPatch{
+		SetServer: true,
+		SetEnable: true,
+		Enabled:   false,
+	}
+	// A disabled endpoint may still have a saved address that the user will re-enable later.
+	if orig.Server != "" && orig.Port > 0 && (!orig.Enabled || !isLoopbackHost(orig.Server)) {
+		patch.Server = orig.Server
+		patch.Port = orig.Port
+	}
+	return patch
+}
+
 func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredentials) error {
 	if httpPort < 1 || httpPort > 65535 || socksPort < 1 || socksPort > 65535 {
 		return errors.New("system proxy ports must be in 1..65535")
 	}
 	s.proxyMu.Lock()
 	defer s.proxyMu.Unlock()
+	if s.useSCPref() {
+		if handled, err := s.setSystemProxyViaSCPrefLocked(httpPort, socksPort, creds); handled {
+			return err
+		}
+	}
+	return s.setSystemProxyViaNetworkSetupLocked(httpPort, socksPort, creds)
+}
+
+func (s *helperServer) setSystemProxyViaSCPrefLocked(httpPort, socksPort int, creds peerCredentials) (bool, error) {
+	allSnaps, err := s.opts.SCPrefRead()
+	if err != nil {
+		return false, nil
+	}
+	active := make([]scPrefServiceSnapshot, 0, len(allSnaps))
+	for _, snap := range allSnaps {
+		if !snap.Enabled || strings.TrimSpace(snap.Name) == "" || isExcludedMacNetworkService(snap.Name) {
+			continue
+		}
+		active = append(active, snap)
+	}
+	if len(active) == 0 {
+		return true, errors.New("no active network service found")
+	}
+
+	bypass := defaultMacProxyBypassDomains()
+	nextSnapshots := make(map[string]managedServiceProxy, len(active)+len(s.proxySnapshots))
+	for svc, prev := range s.proxySnapshots {
+		nextSnapshots[svc] = prev
+	}
+	updates := make([]scPrefServiceUpdate, 0, len(active))
+	for _, item := range active {
+		svc := item.Name
+		live := item.State
+		prev, hadPrev := s.proxySnapshots[svc]
+		var orig macServiceProxyState
+		if hadPrev && (serviceOwnedByYG(live, prev.WrittenHTTPPort, prev.WrittenSOCKSPort) || (prev.Partial && !serviceTakenOverByThirdParty(live, prev))) {
+			orig = prev.Original
+		} else {
+			orig = s.sanitizeServiceProxyState(live)
+		}
+		if upd := buildSetProxyUpdate(svc, live, httpPort, socksPort, bypass); upd.hasChanges() {
+			updates = append(updates, upd)
+		}
+		nextSnapshots[svc] = managedServiceProxy{
+			Original:         orig,
+			WrittenHTTPPort:  httpPort,
+			WrittenSOCKSPort: socksPort,
+			Partial:          true,
+		}
+	}
+
+	if len(updates) > 0 {
+		s.saveProxySnapshotsLocked(nextSnapshots, creds.PID, creds.ExecPath)
+		if err := s.opts.SCPrefApply(updates); err != nil {
+			if len(s.proxySnapshots) == 0 {
+				s.removeProxySnapshotFileLocked()
+			} else {
+				s.saveProxySnapshotsLocked(s.proxySnapshots, s.proxyOwnerPid, s.proxyOwnerExecPath)
+			}
+			return false, nil
+		}
+	}
+
+	for _, item := range active {
+		snap := nextSnapshots[item.Name]
+		snap.Partial = false
+		nextSnapshots[item.Name] = snap
+	}
+	s.proxySnapshots = nextSnapshots
+	s.proxyOwnerPid = creds.PID
+	s.proxyOwnerExecPath = creds.ExecPath
+	s.proxyLoadedFromLegacy = false
+	s.saveProxySnapshotsLocked(nextSnapshots, creds.PID, creds.ExecPath)
+	s.startProxyWatchdogLocked(creds.PID, creds.ExecPath)
+	return true, nil
+}
+
+func (s *helperServer) setSystemProxyViaNetworkSetupLocked(httpPort, socksPort int, creds peerCredentials) error {
 	services := s.activeMacNetworkServices()
 	if len(services) == 0 {
 		return errors.New("no active network service found")
 	}
-	bypass := []string{
-		"127.0.0.1", "localhost", "*.local",
-		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-		"::1", "fe80::/10", "fc00::/7",
-		"<local>",
-	}
+	bypass := defaultMacProxyBypassDomains()
 	nextSnapshots := make(map[string]managedServiceProxy, len(services)+len(s.proxySnapshots))
 	for svc, prev := range s.proxySnapshots {
 		nextSnapshots[svc] = prev
@@ -1036,6 +1241,96 @@ func (s *helperServer) clearSystemProxyLocked() error {
 		s.removeProxySnapshotFileLocked()
 		return nil
 	}
+	if s.useSCPref() {
+		if s.clearSystemProxyViaSCPrefLocked() {
+			return nil
+		}
+	}
+	return s.clearSystemProxyViaNetworkSetupLocked()
+}
+
+func (s *helperServer) clearSystemProxyViaSCPrefLocked() bool {
+	allSnaps, err := s.opts.SCPrefRead()
+	if err != nil {
+		return false
+	}
+	liveByName := make(map[string]macServiceProxyState, len(allSnaps))
+	for _, snap := range allSnaps {
+		if snap.Name != "" {
+			liveByName[snap.Name] = snap.State
+		}
+	}
+
+	services := make([]string, 0, len(s.proxySnapshots))
+	for svc := range s.proxySnapshots {
+		services = append(services, svc)
+	}
+	sort.Strings(services)
+
+	updates := make([]scPrefServiceUpdate, 0, len(services))
+	for _, svc := range services {
+		live, exists := liveByName[svc]
+		if !exists {
+			// Skip services that no longer exist (e.g. removed USB/Thunderbolt interface)
+			// so they are dropped cleanly and never block disconnect permanently.
+			continue
+		}
+		snap := s.proxySnapshots[svc]
+		takenOver := serviceTakenOverByThirdParty(live, snap)
+		upd := scPrefServiceUpdate{Service: svc}
+		ownedAny := false
+
+		if endpointOwnedByYG(live.Web, snap.WrittenHTTPPort, snap.Partial) {
+			ownedAny = true
+			upd.Web = s.buildRestoreEndpointPatch(snap.Original.Web)
+		}
+		if endpointOwnedByYG(live.SecureWeb, snap.WrittenHTTPPort, snap.Partial) {
+			ownedAny = true
+			upd.SecureWeb = s.buildRestoreEndpointPatch(snap.Original.SecureWeb)
+		}
+		if endpointOwnedByYG(live.SOCKS, snap.WrittenSOCKSPort, snap.Partial) {
+			ownedAny = true
+			upd.SOCKS = s.buildRestoreEndpointPatch(snap.Original.SOCKS)
+		}
+
+		// Only restore shared PAC / AutoDiscovery / BypassDomains when no scheme on this
+		// service was taken over by a third party (e.g., Clash Party).
+		if (ownedAny || snap.Partial) && !takenOver {
+			if snap.Original.AutoProxyEnabled && snap.Original.AutoProxyURL != "" {
+				upd.SetAutoProxyURL = true
+				upd.AutoProxyURL = snap.Original.AutoProxyURL
+				upd.SetAutoProxyOn = true
+				upd.AutoProxyOn = true
+			}
+			if snap.Original.AutoDiscoveryOn {
+				upd.SetAutoDiscovery = true
+				upd.AutoDiscoveryOn = true
+			}
+			upd.SetBypassDomains = true
+			upd.BypassDomains = append([]string(nil), snap.Original.BypassDomains...)
+		}
+
+		if upd.hasChanges() {
+			updates = append(updates, upd)
+		}
+	}
+
+	if len(updates) > 0 {
+		if err := s.opts.SCPrefApply(updates); err != nil {
+			return false
+		}
+	}
+
+	s.proxySnapshots = nil
+	s.proxyOwnerPid = 0
+	s.proxyOwnerExecPath = ""
+	s.proxyLoadedFromLegacy = false
+	s.removeProxySnapshotFileLocked()
+	s.flushDNSCache()
+	return true
+}
+
+func (s *helperServer) clearSystemProxyViaNetworkSetupLocked() error {
 	services := make([]string, 0, len(s.proxySnapshots))
 	for svc := range s.proxySnapshots {
 		services = append(services, svc)
@@ -1383,8 +1678,7 @@ func removeRegularFileIfSafe(path string) {
 	_ = os.Remove(path)
 }
 
-// networkSetupReadSlots bounds concurrent read-only networksetup spawns.
-// shortcut: networksetup subprocesses remain under CGO_ENABLED=0, upgrade to CGO SCPreferences if sub-15ms single-tx needed
+// networkSetupReadSlots bounds concurrent read-only networksetup spawns on the fallback path.
 var networkSetupReadSlots = make(chan struct{}, 8)
 
 func (s *helperServer) readServicesProxy(services []string, flags ...string) ([]macServiceProxyState, []error) {
@@ -1562,6 +1856,11 @@ func (s *helperServer) existingMacNetworkServices() (map[string]struct{}, bool) 
 	return existing, true
 }
 
+func isExcludedMacNetworkService(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.Contains(lower, "vpn") || strings.Contains(lower, "bridge")
+}
+
 func (s *helperServer) activeMacNetworkServices() []string {
 	out, err := s.opts.RunNetworkSetup("-listallnetworkservices")
 	if err != nil {
@@ -1573,8 +1872,7 @@ func (s *helperServer) activeMacNetworkServices() []string {
 		if line == "" || strings.HasPrefix(line, "An asterisk") || strings.HasPrefix(line, "*") {
 			continue
 		}
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "vpn") || strings.Contains(lower, "bridge") {
+		if isExcludedMacNetworkService(line) {
 			continue
 		}
 		services = append(services, line)

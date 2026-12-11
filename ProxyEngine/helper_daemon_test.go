@@ -2811,3 +2811,439 @@ func TestHelperMihomoStatePersistenceAndOrphanReclaim(t *testing.T) {
 		}
 	})
 }
+
+func TestSCPreferencesReadAllProxiesReadOnly(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("SCPreferences read test requires macOS")
+	}
+	snaps, err := scPrefReadAllProxies()
+	if errors.Is(err, errSCPreferencesUnavailable) {
+		t.Skip("SCPreferences unavailable (built without cgo)")
+	}
+	if err != nil {
+		t.Fatalf("scPrefReadAllProxies failed: %v", err)
+	}
+	for _, svc := range snaps {
+		if strings.TrimSpace(svc.Name) == "" {
+			t.Fatalf("expected non-empty service name in snapshot: %+v", svc)
+		}
+		for _, ep := range []macProxyEndpoint{svc.State.Web, svc.State.SecureWeb, svc.State.SOCKS} {
+			if ep.Port < 0 || ep.Port > 65535 {
+				t.Fatalf("service %q returned out-of-range port: %+v", svc.Name, ep)
+			}
+		}
+	}
+	// Repeat read to confirm zero memory/CF handle corruption across calls.
+	if _, err := scPrefReadAllProxies(); err != nil {
+		t.Fatalf("second scPrefReadAllProxies call failed: %v", err)
+	}
+}
+
+type fakeSCPrefBackend struct {
+	mu          sync.Mutex
+	order       []string
+	services    map[string]*scPrefServiceSnapshot
+	readCalls   int
+	applyCalls  int
+	lastUpdates []scPrefServiceUpdate
+	readErr     error
+	applyErr    error
+}
+
+func newFakeSCPrefBackend(initial []scPrefServiceSnapshot) *fakeSCPrefBackend {
+	b := &fakeSCPrefBackend{
+		order:    make([]string, 0, len(initial)),
+		services: make(map[string]*scPrefServiceSnapshot, len(initial)),
+	}
+	for _, item := range initial {
+		cp := item
+		if len(item.State.BypassDomains) > 0 {
+			cp.State.BypassDomains = append([]string(nil), item.State.BypassDomains...)
+		}
+		b.order = append(b.order, item.Name)
+		b.services[item.Name] = &cp
+	}
+	return b
+}
+
+func (b *fakeSCPrefBackend) state(name string) macServiceProxyState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := b.services[name].State
+	if len(st.BypassDomains) > 0 {
+		st.BypassDomains = append([]string(nil), st.BypassDomains...)
+	}
+	return st
+}
+
+func (b *fakeSCPrefBackend) read() ([]scPrefServiceSnapshot, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.readCalls++
+	if b.readErr != nil {
+		return nil, b.readErr
+	}
+	out := make([]scPrefServiceSnapshot, 0, len(b.order))
+	for _, name := range b.order {
+		item, ok := b.services[name]
+		if !ok {
+			continue
+		}
+		cp := *item
+		if len(item.State.BypassDomains) > 0 {
+			cp.State.BypassDomains = append([]string(nil), item.State.BypassDomains...)
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+func applyFakeEndpointPatch(dst *macProxyEndpoint, patch *scPrefEndpointPatch) {
+	if patch == nil {
+		return
+	}
+	if patch.SetServer {
+		dst.Server = patch.Server
+		dst.Port = patch.Port
+	}
+	if patch.SetEnable {
+		dst.Enabled = patch.Enabled
+	}
+}
+
+func (b *fakeSCPrefBackend) apply(updates []scPrefServiceUpdate) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.applyCalls++
+	b.lastUpdates = append([]scPrefServiceUpdate(nil), updates...)
+	if b.applyErr != nil {
+		return b.applyErr
+	}
+	for _, upd := range updates {
+		item, ok := b.services[upd.Service]
+		if !ok {
+			// Deleted services are skipped automatically in SCPreferences batch apply.
+			continue
+		}
+		applyFakeEndpointPatch(&item.State.Web, upd.Web)
+		applyFakeEndpointPatch(&item.State.SecureWeb, upd.SecureWeb)
+		applyFakeEndpointPatch(&item.State.SOCKS, upd.SOCKS)
+		if upd.SetAutoProxyURL {
+			item.State.AutoProxyURL = upd.AutoProxyURL
+		}
+		if upd.SetAutoProxyOn {
+			item.State.AutoProxyEnabled = upd.AutoProxyOn
+		}
+		if upd.SetAutoDiscovery {
+			item.State.AutoDiscoveryOn = upd.AutoDiscoveryOn
+		}
+		if upd.SetBypassDomains {
+			if len(upd.BypassDomains) == 0 {
+				item.State.BypassDomains = nil
+			} else {
+				item.State.BypassDomains = append([]string(nil), upd.BypassDomains...)
+			}
+		}
+	}
+	return nil
+}
+
+func TestHelperSystemProxySCPreferencesSingleTxAndProtections(t *testing.T) {
+	creds := peerCredentials{PID: 51515, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	t.Run("single_tx_set_diff_skip_and_restore_clash", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		clashInitial := macServiceProxyState{
+			Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			BypassDomains: []string{"127.0.0.1", "localhost", "*.crashlytics.com", "<local>"},
+		}
+		wifiInitial := macServiceProxyState{
+			AutoProxyEnabled: true,
+			AutoProxyURL:     "http://127.0.0.1:7890/pac",
+			AutoDiscoveryOn:  true,
+		}
+		disabledInitial := macServiceProxyState{
+			Web: macProxyEndpoint{Enabled: true, Server: "10.0.0.2", Port: 8080},
+		}
+		vpnInitial := macServiceProxyState{
+			Web: macProxyEndpoint{Enabled: true, Server: "10.0.0.3", Port: 8081},
+		}
+		bridgeInitial := macServiceProxyState{
+			Web: macProxyEndpoint{Enabled: true, Server: "10.0.0.4", Port: 8082},
+		}
+
+		sc := newFakeSCPrefBackend([]scPrefServiceSnapshot{
+			{Name: "Ethernet", Enabled: true, State: clashInitial},
+			{Name: "Wi-Fi", Enabled: true, State: wifiInitial},
+			{Name: "Disabled USB", Enabled: false, State: disabledInitial},
+			{Name: "Corp VPN", Enabled: true, State: vpnInitial},
+			{Name: "Thunderbolt Bridge", Enabled: true, State: bridgeInitial},
+		})
+		snapPath := filepath.Join(t.TempDir(), "scpref-proxy.json")
+		var dnsFlushes atomic.Int32
+		srv := newHelperServer(ctx, helperOptions{
+			ProxySnapshotPath: snapPath,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() { dnsFlushes.Add(1) },
+			SCPrefRead:        sc.read,
+			SCPrefApply:       sc.apply,
+			RunNetworkSetup: func(args ...string) ([]byte, error) {
+				t.Fatalf("unexpected networksetup fallback call: %v", args)
+				return nil, nil
+			},
+		})
+
+		// Empty clear must be a strict no-op.
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("empty clearSystemProxy failed: %v", err)
+		}
+		if sc.readCalls != 0 || sc.applyCalls != 0 || dnsFlushes.Load() != 0 {
+			t.Fatalf("empty clear touched backend: reads=%d applies=%d flushes=%d", sc.readCalls, sc.applyCalls, dnsFlushes.Load())
+		}
+
+		// Single-transaction set across both active services.
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy 7894 failed: %v", err)
+		}
+		if sc.readCalls != 1 || sc.applyCalls != 1 || len(sc.lastUpdates) != 2 {
+			t.Fatalf("expected 1 read & 1 batch apply of 2 services, got reads=%d applies=%d updates=%d",
+				sc.readCalls, sc.applyCalls, len(sc.lastUpdates))
+		}
+		if got := sc.state("Ethernet").Web; got != (macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894}) {
+			t.Fatalf("Ethernet web not set to 7894: %+v", got)
+		}
+		if got := sc.state("Wi-Fi"); got.AutoProxyEnabled || got.AutoProxyURL != wifiInitial.AutoProxyURL || got.AutoDiscoveryOn {
+			t.Fatalf("Wi-Fi PAC URL should be preserved while disabled: %+v", got)
+		}
+		if !reflect.DeepEqual(sc.state("Disabled USB"), disabledInitial) ||
+			!reflect.DeepEqual(sc.state("Corp VPN"), vpnInitial) ||
+			!reflect.DeepEqual(sc.state("Thunderbolt Bridge"), bridgeInitial) {
+			t.Fatal("disabled/VPN/bridge services must not be modified")
+		}
+
+		// Repeating same ports must diff-skip with zero SCPreferences writes.
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("repeat setSystemProxy 7894 failed: %v", err)
+		}
+		if sc.applyCalls != 1 {
+			t.Fatalf("expected repeat setSystemProxy to issue 0 extra applies, got %d", sc.applyCalls)
+		}
+
+		// Updating ports must preserve original Clash 7890 & Wi-Fi PAC snapshot.
+		if err := srv.setSystemProxy(7895, 7896, creds); err != nil {
+			t.Fatalf("setSystemProxy 7895/7896 failed: %v", err)
+		}
+		if sc.applyCalls != 2 {
+			t.Fatalf("expected 2 total applies after port update, got %d", sc.applyCalls)
+		}
+
+		// Single-transaction restore.
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		if sc.applyCalls != 3 {
+			t.Fatalf("expected 1 single-tx apply for clear, got total applies=%d", sc.applyCalls)
+		}
+		if got := sc.state("Ethernet"); !reflect.DeepEqual(got, clashInitial) {
+			t.Fatalf("Ethernet not restored to Clash:\n got=%+v\nwant=%+v", got, clashInitial)
+		}
+		if got := sc.state("Wi-Fi"); !reflect.DeepEqual(got, wifiInitial) {
+			t.Fatalf("Wi-Fi not restored to original PAC:\n got=%+v\nwant=%+v", got, wifiInitial)
+		}
+		if dnsFlushes.Load() != 1 {
+			t.Fatalf("expected 1 DNS flush, got %d", dnsFlushes.Load())
+		}
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("expected snapshot file removed after clear, err=%v", err)
+		}
+	})
+
+	t.Run("partial_takeover_and_dead_loopback_protection", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		clashInitial := macServiceProxyState{
+			Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			BypassDomains: []string{"127.0.0.1", "localhost"},
+		}
+		sc := newFakeSCPrefBackend([]scPrefServiceSnapshot{
+			{Name: "Ethernet", Enabled: true, State: clashInitial},
+		})
+		var clashAlive atomic.Bool
+		clashAlive.Store(true)
+
+		srv := newHelperServer(ctx, helperOptions{
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 && clashAlive.Load() },
+			FlushDNSCache:     func() {},
+			SCPrefRead:        sc.read,
+			SCPrefApply:       sc.apply,
+			RunNetworkSetup: func(args ...string) ([]byte, error) {
+				t.Fatalf("unexpected networksetup fallback: %v", args)
+				return nil, nil
+			},
+		})
+		if err := srv.setSystemProxy(7894, 7895, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+
+		// Third party takes over ONLY HTTP and updates BypassDomains while original 7890 dies.
+		sc.mu.Lock()
+		sc.services["Ethernet"].State.Web = macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 9090}
+		sc.services["Ethernet"].State.BypassDomains = []string{"custom.thirdparty.local"}
+		sc.mu.Unlock()
+		clashAlive.Store(false)
+
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		got := sc.state("Ethernet")
+		if got.Web != (macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 9090}) {
+			t.Fatalf("third-party HTTP takeover was clobbered: %+v", got.Web)
+		}
+		if got.SecureWeb.Enabled || got.SOCKS.Enabled {
+			t.Fatalf("YG-owned schemes with dead original loopback must be forced off: %+v", got)
+		}
+		if !reflect.DeepEqual(got.BypassDomains, []string{"custom.thirdparty.local"}) {
+			t.Fatalf("third-party BypassDomains must not be overwritten during partial takeover: %v", got.BypassDomains)
+		}
+	})
+
+	t.Run("skips_deleted_services_and_cleans_disabled_service", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		ethInitial := macServiceProxyState{
+			Web:       macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SecureWeb: macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			SOCKS:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		}
+		sc := newFakeSCPrefBackend([]scPrefServiceSnapshot{
+			{Name: "Ethernet", Enabled: true, State: ethInitial},
+			{Name: "USB LAN", Enabled: true, State: macServiceProxyState{}},
+			{Name: "Thunderbolt Ethernet", Enabled: true, State: macServiceProxyState{}},
+		})
+		snapPath := filepath.Join(t.TempDir(), "scpref-deleted.json")
+		srv := newHelperServer(ctx, helperOptions{
+			ProxySnapshotPath: snapPath,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() {},
+			SCPrefRead:        sc.read,
+			SCPrefApply:       sc.apply,
+			RunNetworkSetup: func(args ...string) ([]byte, error) {
+				t.Fatalf("unexpected networksetup fallback: %v", args)
+				return nil, nil
+			},
+		})
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+
+		// Delete USB LAN and disable Thunderbolt Ethernet before disconnecting.
+		sc.mu.Lock()
+		delete(sc.services, "USB LAN")
+		sc.order = []string{"Ethernet", "Thunderbolt Ethernet"}
+		sc.services["Thunderbolt Ethernet"].Enabled = false
+		sc.mu.Unlock()
+
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy failed: %v", err)
+		}
+		if got := sc.state("Ethernet"); !reflect.DeepEqual(got, ethInitial) {
+			t.Fatalf("Ethernet not restored: got=%+v want=%+v", got, ethInitial)
+		}
+		if got := sc.state("Thunderbolt Ethernet"); got.Web.Enabled || got.SecureWeb.Enabled || got.SOCKS.Enabled {
+			t.Fatalf("disabled Thunderbolt Ethernet still had YG proxy enabled: %+v", got)
+		}
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("expected snapshot removed after clear, err=%v", err)
+		}
+	})
+
+	t.Run("fallback_to_networksetup_when_scpref_unavailable_or_fails", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			readErr  error
+			applyErr error
+		}{
+			{
+				name:    "scpref_unavailable",
+				readErr: errSCPreferencesUnavailable,
+			},
+			{
+				name:     "scpref_apply_permission_denied",
+				applyErr: errors.New("SCPreferencesLock failed: Permission denied"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				clashInitial := macServiceProxyState{
+					Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+					SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+					SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+					BypassDomains: []string{"127.0.0.1", "localhost"},
+				}
+				fakeNS := newFakeNetworkSetup(map[string]macServiceProxyState{
+					"Wi-Fi": clashInitial,
+				}, []string{"Wi-Fi"})
+				sc := newFakeSCPrefBackend([]scPrefServiceSnapshot{
+					{Name: "Wi-Fi", Enabled: true, State: clashInitial},
+				})
+				sc.readErr = tc.readErr
+				sc.applyErr = tc.applyErr
+
+				snapPath := filepath.Join(t.TempDir(), "fallback-proxy.json")
+				var dnsFlushes atomic.Int32
+				srv := newHelperServer(ctx, helperOptions{
+					ProxySnapshotPath: snapPath,
+					ProcessAlive:      func(int) bool { return true },
+					LoopbackPortAlive: func(port int) bool { return port == 7890 },
+					FlushDNSCache:     func() { dnsFlushes.Add(1) },
+					SCPrefRead:        sc.read,
+					SCPrefApply:       sc.apply,
+					RunNetworkSetup:   fakeNS.run,
+				})
+
+				if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+					t.Fatalf("setSystemProxy fallback failed: %v", err)
+				}
+				if fakeNS.calls == 0 {
+					t.Fatal("expected networksetup fallback to be invoked on SCPreferences failure")
+				}
+				if got := fakeNS.state("Wi-Fi").Web; got != (macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7894}) {
+					t.Fatalf("fallback setSystemProxy did not update Wi-Fi: %+v", got)
+				}
+
+				// Mirror YG live state into SCPreferences mock so clear's read sees YG ownership
+				// before its apply fails (for the applyErr case).
+				sc.mu.Lock()
+				sc.services["Wi-Fi"].State = fakeNS.state("Wi-Fi")
+				sc.mu.Unlock()
+
+				if err := srv.clearSystemProxy(); err != nil {
+					t.Fatalf("clearSystemProxy fallback failed: %v", err)
+				}
+				if got := fakeNS.state("Wi-Fi"); !reflect.DeepEqual(got, clashInitial) {
+					t.Fatalf("fallback clearSystemProxy did not restore Wi-Fi:\n got=%+v\nwant=%+v", got, clashInitial)
+				}
+				if dnsFlushes.Load() != 1 {
+					t.Fatalf("expected 1 DNS flush on fallback clear, got %d", dnsFlushes.Load())
+				}
+				if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+					t.Fatalf("expected snapshot file removed after fallback clear, err=%v", err)
+				}
+			})
+		}
+	})
+}

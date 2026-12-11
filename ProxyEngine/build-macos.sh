@@ -10,7 +10,7 @@ parts=()
 for arch in $ARCHS; do
     case "$arch" in arm64) goarch=arm64;; x86_64) goarch=amd64;; *) exit 2;; esac
     part="$TARGET_TEMP_DIR/yg-proxy/$arch"
-    GOWORK=off CGO_ENABLED=0 GOOS=darwin GOARCH="$goarch" go build -mod=readonly -p 2 -trimpath -ldflags="-s -w" -o "$part" .
+    GOWORK=off CGO_ENABLED=1 GOOS=darwin GOARCH="$goarch" CC="clang -arch $arch" CGO_CFLAGS="-arch $arch" CGO_LDFLAGS="-arch $arch" go build -mod=readonly -p 2 -trimpath -ldflags="-s -w" -o "$part" .
     parts+=("$part")
 done
 binary="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/yg-tunnel"
