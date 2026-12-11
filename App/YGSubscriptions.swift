@@ -1138,30 +1138,76 @@ final class YGSubscriptionStore {
                 if oldGroup.hasIncludeAll && providersChanged {
                     return true
                 }
-                if oldType != "relay",
-                   let liveNow = liveGroupSelections[groupName]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !liveNow.isEmpty {
-                    if isBuiltin(liveNow) {
-                        if !groupContainsMember(newGroup, member: liveNow) {
+                if oldType != "relay" {
+                    let activeNow = (liveGroupSelections[groupName] ?? savedSelections[groupName])?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let activeNow, !activeNow.isEmpty {
+                        if isBuiltin(activeNow) {
+                            if !groupContainsMember(newGroup, member: activeNow) {
+                                return true
+                            }
+                        } else if oldGroupsByName[activeNow] != nil {
+                            if !groupContainsMember(newGroup, member: activeNow) {
+                                return true
+                            }
+                            enqueueGroup(activeNow)
+                        } else if oldProxiesByName[activeNow] != nil {
+                            guard groupContainsMember(newGroup, member: activeNow),
+                                  isStaticProxyUnchanged(activeNow) else {
+                                return true
+                            }
+                        } else if providersChanged {
                             return true
                         }
-                    } else if oldGroupsByName[liveNow] != nil {
-                        if !groupContainsMember(newGroup, member: liveNow) {
-                            return true
+                        continue
+                    }
+
+                    // No live selection yet (e.g. load-balance or sync arriving before first live probe):
+                    // avoid false-positive full reconnects when idle/unselected nodes are renamed, added, or removed.
+                    // Only require reconnect if none of the previous real members survived intact.
+                    let realMembers = oldGroup.proxies.filter { member in
+                        oldGroupNames.contains(member) || isBuiltin(member) || !YGMihomoEngine.isAirportInfoProxyName(member)
+                    }
+                    guard !realMembers.isEmpty else {
+                        continue
+                    }
+                    let hasNonBuiltinRealMember = realMembers.contains { member in
+                        !isBuiltin(member) && (oldProxiesByName[member] != nil || oldGroupsByName[member] != nil)
+                    }
+                    var hasSurvivingProxy = false
+                    var hasSurvivingBuiltin = false
+                    var survivingSubgroups: [String] = []
+                    for member in realMembers {
+                        if isBuiltin(member) {
+                            if groupContainsMember(newGroup, member: member) {
+                                hasSurvivingBuiltin = true
+                            }
+                        } else if oldProxiesByName[member] != nil {
+                            if groupContainsMember(newGroup, member: member) && isStaticProxyUnchanged(member) {
+                                hasSurvivingProxy = true
+                            }
+                        } else if oldGroupsByName[member] != nil {
+                            if groupContainsMember(newGroup, member: member) && newGroupsByName[member] != nil {
+                                survivingSubgroups.append(member)
+                            }
                         }
-                        enqueueGroup(liveNow)
-                    } else if oldProxiesByName[liveNow] != nil {
-                        guard groupContainsMember(newGroup, member: liveNow),
-                              isStaticProxyUnchanged(liveNow) else {
-                            return true
+                    }
+                    if hasSurvivingProxy || (!hasNonBuiltinRealMember && hasSurvivingBuiltin) {
+                        continue
+                    }
+                    if !survivingSubgroups.isEmpty {
+                        for subgroup in survivingSubgroups {
+                            enqueueGroup(subgroup)
                         }
-                    } else if providersChanged {
+                        continue
+                    }
+                    if !oldGroup.hasIncludeAll {
                         return true
                     }
                     continue
                 }
 
-                // Without a live selection (or for relay chains), ensure every real member of the strategy group still exists unchanged.
+                // Relay chains require every real hop to remain present and unchanged.
                 let realMembers = oldGroup.proxies.filter { member in
                     oldGroupNames.contains(member) || isBuiltin(member) || !YGMihomoEngine.isAirportInfoProxyName(member)
                 }
@@ -1591,23 +1637,20 @@ final class YGSubscriptionStore {
         return url
     }
 
-    private struct RemoteFetchResult: Sendable {
+    struct RemoteFetchResult: Sendable {
         let data: Data
         let usage: YGSubscriptionUsage?
         let suggestedName: String?
     }
 
-    private nonisolated static func fetchRemoteSubscription(
-        url: URL,
-        viaProxyPort: Int?
-    ) async throws -> RemoteFetchResult {
+    nonisolated static func makeSubscriptionSessionConfiguration(proxyPort: Int?) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
         config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 2
 
-        if let port = viaProxyPort, (1...65535).contains(port) {
+        if let port = proxyPort, (1...65535).contains(port) {
             config.connectionProxyDictionary = [
                 "HTTPEnable": 1,
                 "HTTPProxy": "127.0.0.1",
@@ -1619,9 +1662,90 @@ final class YGSubscriptionStore {
         } else {
             config.connectionProxyDictionary = [:]
         }
+        return config
+    }
 
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+    private nonisolated static func shouldFallbackRemoteFetch(for error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return false
+        }
+        if let subError = error as? YGSubscriptionError {
+            switch subError {
+            case .httpError(let status):
+                return !(400...499).contains(status)
+            case .networkFailure:
+                return true
+            case .fileTooLarge, .invalidURL, .emptyName, .subscriptionNotFound,
+                 .notRefreshable, .cannotModifyCompanySubscription, .storageFailure:
+                return false
+            }
+        }
+        if error is YGYAMLImportError {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func fetchRemoteSubscription(
+        url: URL,
+        viaProxyPort: Int?,
+        preferProxy: Bool = true,
+        maxBytes: Int = YGYAMLImporter.maxInputBytes,
+        sessionFactory: (@Sendable (Int?) -> URLSession)? = nil
+    ) async throws -> RemoteFetchResult {
+        let validPort = viaProxyPort.flatMap { (1...65535).contains($0) ? $0 : nil }
+        let attempts: [Int?]
+        if let port = validPort {
+            attempts = preferProxy ? [port, nil] : [nil, port]
+        } else {
+            attempts = [nil]
+        }
+
+        var lastError: Error?
+        for (index, proxyPort) in attempts.enumerated() {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            do {
+                return try await fetchRemoteSubscriptionOnce(
+                    url: url,
+                    proxyPort: proxyPort,
+                    maxBytes: maxBytes,
+                    sessionFactory: sessionFactory
+                )
+            } catch {
+                if error is CancellationError {
+                    throw error
+                }
+                lastError = error
+                let hasNextAttempt = index + 1 < attempts.count
+                if hasNextAttempt && shouldFallbackRemoteFetch(for: error) {
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastError ?? YGSubscriptionError.networkFailure("无法连接订阅服务器，请检查网络或尝试通过代理拉取。")
+    }
+
+    private nonisolated static func fetchRemoteSubscriptionOnce(
+        url: URL,
+        proxyPort: Int?,
+        maxBytes: Int,
+        sessionFactory: (@Sendable (Int?) -> URLSession)?
+    ) async throws -> RemoteFetchResult {
+        let session = sessionFactory?(proxyPort) ?? URLSession(configuration: makeSubscriptionSessionConfiguration(proxyPort: proxyPort))
+        var didSucceed = false
+        defer {
+            if didSucceed {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -1630,11 +1754,16 @@ final class YGSubscriptionStore {
         request.setValue("clash-verge/v2.0.0 mihomo/1.19", forHTTPHeaderField: "User-Agent")
         request.setValue("application/yaml, text/yaml, text/plain, */*", forHTTPHeaderField: "Accept")
 
-        let data: Data
+        let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (bytes, response) = try await session.bytes(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let urlError as URLError {
+            if urlError.code == .cancelled || Task.isCancelled {
+                throw CancellationError()
+            }
             if urlError.code == .timedOut {
                 throw YGSubscriptionError.networkFailure("拉取远程订阅超时，可尝试开启「通过代理拉取」后重试。")
             }
@@ -1644,18 +1773,67 @@ final class YGSubscriptionStore {
         }
 
         guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
             throw YGSubscriptionError.networkFailure("订阅服务器返回了无效响应。")
         }
         guard (200...299).contains(http.statusCode) else {
+            bytes.task.cancel()
             throw YGSubscriptionError.httpError(http.statusCode)
         }
-        guard data.count <= YGYAMLImporter.maxInputBytes else {
+        if http.expectedContentLength > Int64(maxBytes) {
+            bytes.task.cancel()
             throw YGSubscriptionError.fileTooLarge
         }
+
+        var data = Data()
+        if http.expectedContentLength > 0 && http.expectedContentLength <= Int64(maxBytes) {
+            data.reserveCapacity(Int(http.expectedContentLength))
+        } else {
+            data.reserveCapacity(min(maxBytes, 64 * 1024))
+        }
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(16 * 1024)
+
+        do {
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    bytes.task.cancel()
+                    throw CancellationError()
+                }
+                if data.count + chunk.count >= maxBytes {
+                    bytes.task.cancel()
+                    throw YGSubscriptionError.fileTooLarge
+                }
+                chunk.append(byte)
+                if chunk.count >= 16 * 1024 {
+                    data.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            if !chunk.isEmpty {
+                data.append(contentsOf: chunk)
+            }
+        } catch let subError as YGSubscriptionError {
+            throw subError
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            if urlError.code == .cancelled || Task.isCancelled {
+                throw CancellationError()
+            }
+            if urlError.code == .timedOut {
+                throw YGSubscriptionError.networkFailure("拉取远程订阅超时，可尝试开启「通过代理拉取」后重试。")
+            }
+            throw YGSubscriptionError.networkFailure("无法连接订阅服务器，请检查网络或尝试通过代理拉取。")
+        } catch {
+            throw YGSubscriptionError.networkFailure("拉取远程订阅失败：\(error.localizedDescription)")
+        }
+
         guard !data.isEmpty else {
             throw YGYAMLImportError.emptyContent
         }
 
+        didSucceed = true
         let userInfoHeader = http.value(forHTTPHeaderField: "Subscription-Userinfo")
         let usage = YGSubscriptionUsage.parse(headerValue: userInfoHeader)
         let contentDisposition = http.value(forHTTPHeaderField: "Content-Disposition")

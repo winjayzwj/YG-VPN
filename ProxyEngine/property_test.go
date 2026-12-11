@@ -707,15 +707,27 @@ func TestPropertyUDPPinEndpointAndErrorClassificationInvariants(t *testing.T) {
 
 	// Property 1: isNetworkChangeUDPError(e) => isTransientUDPError(e) for all syscall errors
 	errnos := []syscall.Errno{
-		syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.EADDRNOTAVAIL,
-		syscall.ECONNREFUSED, syscall.ENOBUFS, syscall.EAGAIN, syscall.EPERM, syscall.EINVAL,
-		syscall.EPIPE, syscall.EBADF,
+		syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EHOSTDOWN,
+		syscall.ENETDOWN, syscall.ENETRESET, syscall.EADDRNOTAVAIL,
+		syscall.ECONNREFUSED, syscall.ENOBUFS, syscall.EAGAIN, syscall.EMSGSIZE,
+		syscall.EPERM, syscall.EINVAL, syscall.EPIPE, syscall.EBADF,
 	}
 	for _, en := range errnos {
 		wrapped := &net.OpError{Op: "write", Net: "udp", Err: &os.SyscallError{Syscall: "write", Err: en}}
 		if isNetworkChangeUDPError(wrapped) && !isTransientUDPError(wrapped) {
 			t.Fatalf("invariant violated: network-change error %v is not classified as transient", en)
 		}
+	}
+	for _, en := range []syscall.Errno{syscall.EHOSTDOWN, syscall.ENETRESET} {
+		wrapped := &net.OpError{Op: "write", Net: "udp", Err: &os.SyscallError{Syscall: "write", Err: en}}
+		if !isNetworkChangeUDPError(wrapped) || !isTransientUDPError(wrapped) {
+			t.Fatalf("expected %v classified as both network-change and transient", en)
+		}
+	}
+	msgSizeErr := &net.OpError{Op: "write", Net: "udp", Err: &os.SyscallError{Syscall: "write", Err: syscall.EMSGSIZE}}
+	if isNetworkChangeUDPError(msgSizeErr) || !isTransientUDPError(msgSizeErr) {
+		t.Fatalf("expected EMSGSIZE classified as transient-only, got netChange=%v transient=%v",
+			isNetworkChangeUDPError(msgSizeErr), isTransientUDPError(msgSizeErr))
 	}
 	if isNetworkChangeUDPError(errors.New("plain error")) || isTransientUDPError(errors.New("plain error")) {
 		t.Fatalf("plain non-syscall error misclassified as UDP transient/network error")
@@ -749,6 +761,81 @@ func TestPropertyUDPPinEndpointAndErrorClassificationInvariants(t *testing.T) {
 		}
 		if addr.Port != port {
 			t.Fatalf("endpoint %q port = %d, want %d", raw, addr.Port, port)
+		}
+	}
+}
+
+func TestPropertySystemProxyClearSkipsArbitraryDeletedServices(t *testing.T) {
+	rng := rand.New(rand.NewSource(0xde1e7e))
+	for trial := 0; trial < 40; trial++ {
+		numSvcs := 1 + rng.Intn(4)
+		order := make([]string, 0, numSvcs)
+		initial := make(map[string]macServiceProxyState, numSvcs)
+		for i := 0; i < numSvcs; i++ {
+			name := fmt.Sprintf("Svc-%d", i)
+			order = append(order, name)
+			var st macServiceProxyState
+			if rng.Intn(2) == 0 {
+				ep := macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890}
+				st.Web, st.SecureWeb, st.SOCKS = ep, ep, ep
+				st.BypassDomains = []string{"127.0.0.1", "localhost"}
+			}
+			initial[name] = st
+		}
+
+		fakeNet := newFakeNetworkSetup(initial, order)
+		dir := shortTempDir(t, "ygdel-")
+		snapPath := filepath.Join(dir, "proxy-snapshot.json")
+		ctx, cancel := context.WithCancel(context.Background())
+		deleted := make(map[string]bool)
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:        filepath.Join(dir, "helper.sock"),
+			ProxySnapshotPath: snapPath,
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() {},
+			RunNetworkSetup: func(args ...string) ([]byte, error) {
+				if len(args) > 1 && deleted[args[1]] {
+					return nil, fmt.Errorf("deleted service %s queried", args[1])
+				}
+				return fakeNet.run(args...)
+			},
+		})
+		if err := srv.setSystemProxy(17894, 17895, peerCredentials{}); err != nil {
+			cancel()
+			t.Fatalf("trial %d: setSystemProxy failed: %v", trial, err)
+		}
+
+		// Delete a random non-empty subset of services before clearing.
+		kept := make([]string, 0, numSvcs)
+		for _, name := range order {
+			if rng.Intn(2) == 0 {
+				deleted[name] = true
+			} else {
+				kept = append(kept, name)
+			}
+		}
+		if len(deleted) == 0 {
+			deleted[order[0]] = true
+			kept = order[1:]
+		}
+		fakeNet.mu.Lock()
+		fakeNet.order = kept
+		for name := range deleted {
+			delete(fakeNet.services, name)
+		}
+		fakeNet.mu.Unlock()
+
+		if err := srv.clearSystemProxy(); err != nil {
+			cancel()
+			t.Fatalf("trial %d: clearSystemProxy failed with deleted services %v: %v", trial, deleted, err)
+		}
+		cancel()
+
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("trial %d: snapshot not removed after clear, err=%v", trial, err)
+		}
+		for _, name := range kept {
+			assertProxyStateRestored(t, fmt.Sprintf("trial %d svc %s", trial, name), fakeNet.state(name), initial[name])
 		}
 	}
 }

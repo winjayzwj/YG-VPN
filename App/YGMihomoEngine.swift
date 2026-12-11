@@ -112,31 +112,57 @@ final class YGMihomoEngine {
         let body: Data
     }
 
-    private final class RelayBridgeHandle {
+    private final class RelayBridgeHandle: @unchecked Sendable {
         let process: Process
         let stdinHandle: FileHandle
         let localServer: String
         let localPort: Int
         let mode: String
         let remoteHost: String?
+        let pinnedIP: String?
+        private let lock = NSLock()
         private var closed = false
 
-        init(process: Process, stdinHandle: FileHandle, localServer: String, localPort: Int, mode: String, remoteHost: String? = nil) {
+        init(
+            process: Process,
+            stdinHandle: FileHandle,
+            localServer: String,
+            localPort: Int,
+            mode: String,
+            remoteHost: String? = nil,
+            pinnedIP: String? = nil
+        ) {
             self.process = process
             self.stdinHandle = stdinHandle
             self.localServer = localServer
             self.localPort = localPort
             self.mode = mode
             self.remoteHost = remoteHost
+            self.pinnedIP = pinnedIP
+        }
+
+        func requestRedial() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closed, process.isRunning else { return }
+            if let payload = "redial\n".data(using: .utf8) {
+                try? stdinHandle.write(contentsOf: payload)
+            }
         }
 
         func stopSync() {
-            guard !closed else { return }
+            lock.lock()
+            if closed {
+                lock.unlock()
+                return
+            }
             closed = true
             if let stopPayload = "{\"type\":\"stop\"}\n".data(using: .utf8) {
                 try? stdinHandle.write(contentsOf: stopPayload)
             }
             try? stdinHandle.close()
+            lock.unlock()
+
             if process.isRunning {
                 let deadline = ProcessInfo.processInfo.systemUptime + 1.2
                 while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
@@ -144,6 +170,13 @@ final class YGMihomoEngine {
                 }
                 if process.isRunning {
                     process.terminate()
+                    let killDeadline = ProcessInfo.processInfo.systemUptime + 0.4
+                    while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                        Thread.sleep(forTimeInterval: 0.02)
+                    }
+                    if process.isRunning {
+                        Darwin.kill(process.processIdentifier, SIGKILL)
+                    }
                 }
             }
         }
@@ -165,6 +198,7 @@ final class YGMihomoEngine {
     private var activeSubscriptionID: String?
     private var activeSubscriptionParsed: YGYAMLSubscriptionParseResult?
     private var activeSubscriptionGroupSelections: [String: String] = [:]
+    private var lastLiveProxyGroups: [String: YGLiveProxyGroupState] = [:]
     private var selectGeneration: UInt64 = 0
     private var configSyncTask: Task<Void, Never>?
     private var resolvedRelayExcludeCIDRs: [String] = []
@@ -181,6 +215,7 @@ final class YGMihomoEngine {
     }
 
     private var lastSample = YGMeasurement()
+    private var consecutiveProbeFailures = 0
     private var baseRxBytes: UInt64 = 0
     private var baseTxBytes: UInt64 = 0
     private var currentProcessRxBytes: UInt64 = 0
@@ -190,6 +225,7 @@ final class YGMihomoEngine {
     private var latencyTask: Task<Void, Never>?
     private var exitIPTask: Task<Void, Never>?
     private var manualProbeTask: Task<Void, Never>?
+    private var wakeTask: Task<Void, Never>?
 
     private var isStarting = false
     private var changing = false
@@ -213,6 +249,9 @@ final class YGMihomoEngine {
         defer { isStarting = false }
         selectGeneration &+= 1
         resolvedRelayExcludeCIDRs = []
+        consecutiveProbeFailures = 0
+        lastSample.consecutiveProbeFailures = 0
+        lastLiveProxyGroups = [:]
 
         try validateSettings(settings)
         do {
@@ -324,7 +363,8 @@ final class YGMihomoEngine {
                     nodeID: nodeID,
                     tunnelConfig: tunnelConfig,
                     peer: peer,
-                    peerEndpoint: peerEndpoint
+                    peerEndpoint: peerEndpoint,
+                    tunEnabled: launchSettings.tunEnabled
                 )
                 guard !stopping else { throw CancellationError() }
                 resolvedServer = endpoint.server
@@ -340,12 +380,16 @@ final class YGMihomoEngine {
                 ? (relayBridge?.remoteHost ?? profile.relay?.host)
                 : profile.relay?.host
             if launchSettings.tunEnabled,
+               resolvedRelayExcludeCIDRs.isEmpty,
                let rawRelayHost = activeRelayHost?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawRelayHost.isEmpty {
                 let cleanRelayHost = Self.stripIPv6Brackets(rawRelayHost)
                 if !Self.isValidIP(cleanRelayHost) {
-                    resolvedRelayExcludeCIDRs = await Self.resolveHostCIDRs(cleanRelayHost)
+                    resolvedRelayExcludeCIDRs = await Self.resolveHostCIDRs(cleanRelayHost, timeout: 3.0)
                     guard !stopping else { throw CancellationError() }
+                    if resolvedRelayExcludeCIDRs.isEmpty {
+                        throw YGTunnelError("TUN 模式下无法解析 SSH 中继域名「\(cleanRelayHost)」，已阻止启动以防路由自环，请检查网络或 DNS 后重试。")
+                    }
                 }
             }
 
@@ -413,6 +457,9 @@ final class YGMihomoEngine {
         defer { isStarting = false }
         selectGeneration &+= 1
         resolvedRelayExcludeCIDRs = []
+        consecutiveProbeFailures = 0
+        lastSample.consecutiveProbeFailures = 0
+        lastLiveProxyGroups = [:]
 
         try validateSettings(settings)
         guard !parsed.proxies.isEmpty || (parsed.proxyProvidersYAML != nil && !parsed.proxyGroups.isEmpty) else {
@@ -562,7 +609,7 @@ final class YGMihomoEngine {
         }
     }
 
-    func apply(_ settings: YGSettings) async throws {
+    func apply(_ settings: YGSettings, forceReload: Bool = false) async throws {
         guard !stopping else { throw YGTunnelError("连接已关闭。") }
         guard !changing,
               let previous = routing,
@@ -579,7 +626,8 @@ final class YGMihomoEngine {
                 previous: previous,
                 runtimeDir: runtimeDir,
                 configURL: configURL,
-                socketPath: socketPath
+                socketPath: socketPath,
+                forceReload: forceReload
             )
             return
         }
@@ -590,8 +638,8 @@ final class YGMihomoEngine {
 
         let tunnelConfig: TunnelConfiguration?
         let peer: PeerConfiguration?
-        let server: String?
-        let port: Int?
+        var server: String?
+        var port: Int?
         if profile.hasWireGuardConfig {
             guard let activeTunnel = currentTunnelConfig,
                   let activePeer = activeTunnel.peers.first,
@@ -614,7 +662,7 @@ final class YGMihomoEngine {
 
         var previousComparable = previous
         previousComparable.systemProxyEnabled = settings.systemProxyEnabled
-        if previousComparable == settings {
+        if !forceReload && previousComparable == settings {
             routing = settings
             return
         }
@@ -623,6 +671,47 @@ final class YGMihomoEngine {
         let newRules = try YGRuleEngine.buildMihomoRules(settings: settings)
         let newPreview = YGRuleEngine.previewSnapshot(settings: settings)
 
+        // Fast path: mode-only change uses PATCH /configs {"mode": ...} without dropping active connections.
+        var previousModeAdjusted = previous
+        previousModeAdjusted.systemProxyEnabled = settings.systemProxyEnabled
+        previousModeAdjusted.mode = settings.mode
+        if !forceReload && previousModeAdjusted == settings {
+            changing = true
+            defer {
+                changing = false
+                publish()
+            }
+            try await Self.patchMihomoMode(socketPath: socketPath, mode: settings.mode)
+            if settings.mode == "all" {
+                do {
+                    try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: "YG")
+                } catch {
+                    try? await Self.patchMihomoMode(socketPath: socketPath, mode: previous.mode)
+                    throw error
+                }
+            }
+            var updatedEffective = effectiveRuntimeSettings ?? settings
+            updatedEffective.mode = settings.mode
+            updatedEffective.systemProxyEnabled = settings.systemProxyEnabled
+            if let syncedYAML = try? buildMihomoConfigYAML(
+                tunnelConfig: tunnelConfig,
+                peer: peer,
+                server: server,
+                port: port,
+                settings: updatedEffective,
+                rules: newRules,
+                runtimeDir: runtimeDir
+            ) {
+                try? writeConfigFile(syncedYAML, to: configURL)
+            }
+            routing = settings
+            effectiveRuntimeSettings = updatedEffective
+            ruleSnapshot = newPreview
+            scheduleExitRefresh()
+            Self.log.notice("mihomo patched mode=\(settings.mode, privacy: .public)")
+            return
+        }
+
         if settings.tunEnabled && !previous.tunEnabled {
             guard await YGTunHelper.isHelperReachable() else {
                 if YGTunHelper.isHelperInstalled {
@@ -630,6 +719,8 @@ final class YGMihomoEngine {
                 }
                 throw YGTunHelperError.helperNotInstalled
             }
+            await reclaimStaleHelperMihomoIfNeeded()
+            guard !stopping else { throw CancellationError() }
             let ownTunActive = self.isTunActive
             let foreignIface = await Task.detached(priority: .userInitiated) {
                 Self.detectForeignTunConflict(tunEnabled: true, ownTunActive: ownTunActive)
@@ -657,7 +748,8 @@ final class YGMihomoEngine {
         }
         let newPorts = listeningPorts(for: effectiveNewSettings)
 
-        if effectiveNewSettings.tunEnabled && resolvedRelayExcludeCIDRs.isEmpty {
+        var replacementRelayBridge: RelayBridgeHandle?
+        if effectiveNewSettings.tunEnabled {
             let activeRelayHost = relayBridge?.mode == "ssh"
                 ? (relayBridge?.remoteHost ?? profile.relay?.host)
                 : profile.relay?.host
@@ -665,22 +757,73 @@ final class YGMihomoEngine {
                !rawRelayHost.isEmpty {
                 let cleanRelayHost = Self.stripIPv6Brackets(rawRelayHost)
                 if !Self.isValidIP(cleanRelayHost) {
-                    resolvedRelayExcludeCIDRs = await Self.resolveHostCIDRs(cleanRelayHost)
-                    guard !stopping else { throw CancellationError() }
+                    if resolvedRelayExcludeCIDRs.isEmpty {
+                        resolvedRelayExcludeCIDRs = await Self.resolveHostCIDRs(cleanRelayHost, timeout: 3.0)
+                        guard !stopping else { throw CancellationError() }
+                        if resolvedRelayExcludeCIDRs.isEmpty {
+                            throw YGTunnelError("TUN 模式下无法解析 SSH 中继域名「\(cleanRelayHost)」，已阻止开启 TUN 以防路由自环，请检查网络或 DNS 后重试。")
+                        }
+                    }
+                    if relayBridge?.mode == "ssh",
+                       relayBridge?.pinnedIP == nil,
+                       let pinnedIP = Self.selectPinnedIP(from: resolvedRelayExcludeCIDRs),
+                       let nodeID = currentNodeID,
+                       let activePeer = peer,
+                       let relay = try resolveRelayConfig(nodeID: nodeID, peer: activePeer) {
+                        var payload: [String: Any] = [
+                            "mode": "ssh",
+                            "host": pinnedIP,
+                            "hostKeyAlias": cleanRelayHost,
+                            "user": relay.user,
+                            "identityFile": relay.identityFile,
+                            "knownHostsFile": relay.knownHostsFile
+                        ]
+                        if let sshPort = relay.port {
+                            payload["port"] = sshPort
+                        }
+                        let pinnedHandle = try await startRelayBridge(
+                            payload: payload,
+                            mode: "ssh",
+                            remoteHost: relay.host,
+                            pinnedIP: pinnedIP
+                        )
+                        replacementRelayBridge = pinnedHandle
+                        server = pinnedHandle.localServer
+                        port = pinnedHandle.localPort
+                    }
                 }
             }
         }
 
+        let isHotReloadPath = settings.tunEnabled == previous.tunEnabled && (runningUnderHelper == settings.tunEnabled || runningUnderHelper)
+        let previousProbePort = exitProbePort
+        if !isHotReloadPath {
+            var excluded = Set(newPorts + Array(oldPorts))
+            if let previousProbePort {
+                excluded.insert(previousProbePort)
+            }
+            exitProbePort = Self.allocateLoopbackPort(excluding: excluded) ?? previousProbePort
+        }
+
         let previousYAML = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
-        let newYAML = try buildMihomoConfigYAML(
-            tunnelConfig: tunnelConfig,
-            peer: peer,
-            server: server,
-            port: port,
-            settings: effectiveNewSettings,
-            rules: newRules,
-            runtimeDir: runtimeDir
-        )
+        let newYAML: String
+        do {
+            newYAML = try buildMihomoConfigYAML(
+                tunnelConfig: tunnelConfig,
+                peer: peer,
+                server: server,
+                port: port,
+                settings: effectiveNewSettings,
+                rules: newRules,
+                runtimeDir: runtimeDir
+            )
+        } catch {
+            exitProbePort = previousProbePort
+            if let replacementRelayBridge {
+                await Task.detached(priority: .utility) { replacementRelayBridge.stopSync() }.value
+            }
+            throw error
+        }
 
         changing = true
         defer {
@@ -688,7 +831,7 @@ final class YGMihomoEngine {
             publish()
         }
 
-        if settings.tunEnabled == previous.tunEnabled && (runningUnderHelper == settings.tunEnabled || runningUnderHelper) {
+        if isHotReloadPath {
             // Hot reload in place via controller socket; fall back to clean restart if listener ports did not rebind.
             let portsChanged = Set(newPorts) != oldPorts || settings.proxyEnabled != previous.proxyEnabled
             let wasUsingHelper = runningUnderHelper
@@ -718,6 +861,18 @@ final class YGMihomoEngine {
                 } else if settings.mode == "all" {
                     try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: "YG")
                 }
+                if effectiveNewSettings.tunEnabled {
+                    await YGTunHelper.flushDNSCache()
+                }
+                if let replacementRelayBridge {
+                    let oldBridge = relayBridge
+                    relayBridge = replacementRelayBridge
+                    effectiveServer = replacementRelayBridge.localServer
+                    effectivePort = replacementRelayBridge.localPort
+                    if let oldBridge {
+                        await Task.detached(priority: .utility) { oldBridge.stopSync() }.value
+                    }
+                }
                 routing = settings
                 effectiveRuntimeSettings = effectiveNewSettings
                 ruleSnapshot = newPreview
@@ -725,6 +880,9 @@ final class YGMihomoEngine {
                 scheduleExitRefresh()
                 Self.log.notice("mihomo hot-reloaded mode=\(settings.mode, privacy: .public)")
             } catch {
+                if let replacementRelayBridge {
+                    await Task.detached(priority: .utility) { replacementRelayBridge.stopSync() }.value
+                }
                 guard !stopping else { throw error }
                 let original = error
                 Self.log.error("hot reload failed, rolling back: \(original.localizedDescription, privacy: .public)")
@@ -767,9 +925,9 @@ final class YGMihomoEngine {
         currentProcessTxBytes = 0
 
         await stopMihomoInstance()
-        try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
 
         do {
+            try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
             try writeConfigFile(newYAML, to: configURL)
             try await launchMihomo(
                 settings: effectiveNewSettings,
@@ -778,6 +936,18 @@ final class YGMihomoEngine {
                 configURL: configURL,
                 controlSocket: socketPath
             )
+            if effectiveNewSettings.tunEnabled {
+                await YGTunHelper.flushDNSCache()
+            }
+            if let replacementRelayBridge {
+                let oldBridge = relayBridge
+                relayBridge = replacementRelayBridge
+                effectiveServer = replacementRelayBridge.localServer
+                effectivePort = replacementRelayBridge.localPort
+                if let oldBridge {
+                    await Task.detached(priority: .utility) { oldBridge.stopSync() }.value
+                }
+            }
             routing = settings
             effectiveRuntimeSettings = effectiveNewSettings
             ruleSnapshot = newPreview
@@ -785,6 +955,10 @@ final class YGMihomoEngine {
             startMonitors()
             Self.log.notice("mihomo switched runtime mode tun=\(settings.tunEnabled)")
         } catch {
+            exitProbePort = previousProbePort
+            if let replacementRelayBridge {
+                await Task.detached(priority: .utility) { replacementRelayBridge.stopSync() }.value
+            }
             guard !stopping else { throw error }
             let original = error
             Self.log.error("runtime switch failed, attempting rollback: \(original.localizedDescription, privacy: .public)")
@@ -817,7 +991,8 @@ final class YGMihomoEngine {
         previous: YGSettings,
         runtimeDir: URL,
         configURL: URL,
-        socketPath: String
+        socketPath: String,
+        forceReload: Bool = false
     ) async throws {
         configSyncTask?.cancel()
         configSyncTask = nil
@@ -825,7 +1000,7 @@ final class YGMihomoEngine {
 
         var previousComparable = previous
         previousComparable.systemProxyEnabled = settings.systemProxyEnabled
-        if previousComparable == settings {
+        if !forceReload && previousComparable == settings {
             routing = settings
             return
         }
@@ -838,7 +1013,7 @@ final class YGMihomoEngine {
         var previousModeAdjusted = previous
         previousModeAdjusted.systemProxyEnabled = settings.systemProxyEnabled
         previousModeAdjusted.mode = settings.mode
-        if previousModeAdjusted == settings {
+        if !forceReload && previousModeAdjusted == settings {
             changing = true
             defer {
                 changing = false
@@ -885,6 +1060,8 @@ final class YGMihomoEngine {
                 }
                 throw YGTunHelperError.helperNotInstalled
             }
+            await reclaimStaleHelperMihomoIfNeeded()
+            guard !stopping else { throw CancellationError() }
             let ownTunActive = self.isTunActive
             let foreignIface = await Task.detached(priority: .userInitiated) {
                 Self.detectForeignTunConflict(tunEnabled: true, ownTunActive: ownTunActive)
@@ -912,6 +1089,16 @@ final class YGMihomoEngine {
         }
         let newPorts = listeningPorts(for: effectiveNewSettings)
 
+        let isHotReloadPath = settings.tunEnabled == previous.tunEnabled && (runningUnderHelper == settings.tunEnabled || runningUnderHelper)
+        let previousProbePort = exitProbePort
+        if !isHotReloadPath {
+            var excluded = Set(newPorts + Array(oldPorts))
+            if let previousProbePort {
+                excluded.insert(previousProbePort)
+            }
+            exitProbePort = Self.allocateLoopbackPort(excluding: excluded) ?? previousProbePort
+        }
+
         let previousYAML = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
         let targetUseHelper = (settings.tunEnabled == previous.tunEnabled)
             ? (runningUnderHelper || settings.tunEnabled)
@@ -921,14 +1108,20 @@ final class YGMihomoEngine {
             in: runtimeDir,
             useHelper: targetUseHelper
         )
-        let newYAML = try buildSubscriptionConfigYAML(
-            subscriptionID: subID,
-            parsed: parsed,
-            settings: effectiveNewSettings,
-            customRules: customRules,
-            runtimeDir: runtimeDir,
-            providerSubdir: providerSubdir
-        )
+        let newYAML: String
+        do {
+            newYAML = try buildSubscriptionConfigYAML(
+                subscriptionID: subID,
+                parsed: parsed,
+                settings: effectiveNewSettings,
+                customRules: customRules,
+                runtimeDir: runtimeDir,
+                providerSubdir: providerSubdir
+            )
+        } catch {
+            exitProbePort = previousProbePort
+            throw error
+        }
         let savedSelections = activeSubscriptionGroupSelections
 
         changing = true
@@ -937,7 +1130,7 @@ final class YGMihomoEngine {
             publish()
         }
 
-        if settings.tunEnabled == previous.tunEnabled && (runningUnderHelper == settings.tunEnabled || runningUnderHelper) {
+        if isHotReloadPath {
             let portsChanged = Set(newPorts) != oldPorts || settings.proxyEnabled != previous.proxyEnabled
             let wasUsingHelper = runningUnderHelper
             var stoppedForRestart = false
@@ -977,6 +1170,9 @@ final class YGMihomoEngine {
                         parsed: parsed,
                         selections: savedSelections
                     )
+                }
+                if effectiveNewSettings.tunEnabled {
+                    await YGTunHelper.flushDNSCache()
                 }
                 routing = settings
                 effectiveRuntimeSettings = effectiveNewSettings
@@ -1041,12 +1237,12 @@ final class YGMihomoEngine {
         currentProcessTxBytes = 0
 
         await stopMihomoInstance()
-        try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
-        if !settings.tunEnabled {
-            Self.removeUnwritableCacheDBIfNeeded(in: runtimeDir)
-        }
 
         do {
+            try await waitForPortsRelease(Array(oldPorts), timeout: 3.0)
+            if !settings.tunEnabled {
+                Self.removeUnwritableCacheDBIfNeeded(in: runtimeDir)
+            }
             try writeConfigFile(newYAML, to: configURL)
             try await launchMihomo(
                 settings: effectiveNewSettings,
@@ -1055,6 +1251,9 @@ final class YGMihomoEngine {
                 configURL: configURL,
                 controlSocket: socketPath
             )
+            if effectiveNewSettings.tunEnabled {
+                await YGTunHelper.flushDNSCache()
+            }
             await Self.replaySavedGroupSelections(
                 socketPath: socketPath,
                 parsed: parsed,
@@ -1071,6 +1270,7 @@ final class YGMihomoEngine {
             startMonitors()
             Self.log.notice("mihomo subscription switched runtime mode tun=\(settings.tunEnabled)")
         } catch {
+            exitProbePort = previousProbePort
             guard !stopping else { throw error }
             let original = error
             Self.log.error("subscription runtime switch failed, attempting rollback: \(original.localizedDescription, privacy: .public)")
@@ -1105,12 +1305,18 @@ final class YGMihomoEngine {
     // MARK: - Live Proxy Group Control API
 
     /// Queries Mihomo `GET /proxies` and returns all live proxy groups with their active selection and member delays.
+    /// Preserves the last known snapshot when a transient controller read fails while connected.
     func fetchLiveProxyGroups() async -> [String: YGLiveProxyGroupState] {
         guard !stopping, let socketPath = controlSocketPath,
               (mihomoProcess?.isRunning == true || runningUnderHelper) else {
             return [:]
         }
-        return await Self.fetchLiveProxyGroups(socketPath: socketPath)
+        if let fetched = await Self.fetchLiveProxyGroups(socketPath: socketPath) {
+            lastLiveProxyGroups = fetched
+            return fetched
+        }
+        Self.log.warning("GET /proxies failed; preserving previous live proxy groups snapshot")
+        return lastLiveProxyGroups
     }
 
     /// Hot-switches a `select` proxy group via `PUT /proxies/{group}`.
@@ -1135,8 +1341,12 @@ final class YGMihomoEngine {
         if let warning = await closeWarning {
             Self.log.warning("\(warning, privacy: .public)")
         }
-        let liveGroups = await fetchedGroups
+        let fetched = await fetchedGroups
         guard gen == selectGeneration, !stopping else { return nil }
+        if let fetched {
+            lastLiveProxyGroups = fetched
+        }
+        let liveGroups = fetched ?? lastLiveProxyGroups
 
         var affectsPrimaryExit = (group == primaryProbeProxyName)
         if !affectsPrimaryExit {
@@ -1175,7 +1385,7 @@ final class YGMihomoEngine {
                 _ = await self.performLatencyProbe(socketPath: socketPath)
             }
         }
-        return liveGroups
+        return fetched ?? (lastLiveProxyGroups.isEmpty ? nil : lastLiveProxyGroups)
     }
 
     /// Replays saved `select` group selections to the live controller (e.g. after async `proxy-providers` load).
@@ -1258,45 +1468,109 @@ final class YGMihomoEngine {
 
     /// Re-probes after system sleep/wake and hot-reloads mihomo if network interfaces changed and the tunnel stalled.
     func handleSystemWake() {
-        guard !stopping, !changing, let socketPath = controlSocketPath,
+        guard !stopping, !changing, wakeTask == nil, let socketPath = controlSocketPath,
               (mihomoProcess?.isRunning == true || runningUnderHelper) else { return }
         manualProbeTask?.cancel()
-        manualProbeTask = Task { [weak self] in
-            for delay in [1, 2, 4] {
-                try? await Task.sleep(for: .seconds(delay))
-                guard let self, !Task.isCancelled, !self.stopping, !self.changing else { return }
-                if await self.performLatencyProbe(socketPath: socketPath) {
-                    guard !Task.isCancelled, !self.stopping, !self.changing else { return }
-                    await self.performExitIPProbe()
-                    return
-                }
-            }
-            guard let self, !Task.isCancelled, !self.stopping, !self.changing,
-                  let configPath = self.configFileURL?.path else { return }
-            Self.log.notice("post-wake tunnel stalled; forcing mihomo reload to refresh sockets")
-            self.syncLiveSubscriptionConfigFile()
-            do {
-                try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configPath)
+        wakeTask = Task { [weak self] in
+            defer { self?.wakeTask = nil }
+            guard let self, !Task.isCancelled, !self.stopping else { return }
+
+            // Actively drop half-open sockets and bounce relay bridge before probing so wake recovery
+            // completes within a few seconds instead of hanging on dead TCP/UDP bindings.
+            await Self.closeAllConnections(socketPath: socketPath)
+            self.relayBridge?.requestRedial()
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, !self.stopping, !self.changing else { return }
+
+            if await self.performLatencyProbe(socketPath: socketPath, timeoutMS: 2500, singleURL: true) {
                 guard !Task.isCancelled, !self.stopping, !self.changing else { return }
-                let targetGroup = self.primaryProbeProxyName
-                if self.routing?.mode == "all" && targetGroup != "GLOBAL" {
-                    try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: targetGroup)
-                }
-            } catch {
-                Self.log.error("post-wake mihomo reload failed: \(error.localizedDescription, privacy: .public)")
+                await self.performExitIPProbe()
+                return
             }
+
+            guard !Task.isCancelled, !self.stopping, !self.changing,
+                  let configURL = self.configFileURL else { return }
+            await self.performWakeReload(socketPath: socketPath, configURL: configURL)
+
             guard !Task.isCancelled, !self.stopping, !self.changing else { return }
-            if let parsed = self.activeSubscriptionParsed {
-                await Self.replaySavedGroupSelections(
-                    socketPath: socketPath,
-                    parsed: parsed,
-                    selections: self.activeSubscriptionGroupSelections
-                )
-            }
-            guard !Task.isCancelled, !self.stopping, !self.changing else { return }
-            _ = await self.performLatencyProbe(socketPath: socketPath)
+            _ = await self.performLatencyProbe(socketPath: socketPath, timeoutMS: 3000, singleURL: true)
             guard !Task.isCancelled, !self.stopping, !self.changing else { return }
             await self.performExitIPProbe()
+        }
+    }
+
+    private func performWakeReload(socketPath: String, configURL: URL) async {
+        guard !Task.isCancelled, !stopping, !changing else { return }
+        changing = true
+        defer {
+            changing = false
+            publish()
+        }
+
+        Self.log.notice("post-wake tunnel stalled; forcing mihomo reload to refresh sockets")
+        if activeSubscriptionParsed != nil {
+            syncLiveSubscriptionConfigFile()
+        } else if routing?.tunEnabled == true,
+                  let runtimeDir = workDirURL,
+                  let runtimeSettings = effectiveRuntimeSettings ?? routing {
+            let activeRelayHost = relayBridge?.mode == "ssh"
+                ? (relayBridge?.remoteHost ?? currentProfile?.relay?.host)
+                : currentProfile?.relay?.host
+            if let rawRelayHost = activeRelayHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawRelayHost.isEmpty {
+                let cleanRelayHost = Self.stripIPv6Brackets(rawRelayHost)
+                if !Self.isValidIP(cleanRelayHost) {
+                    let freshCIDRs = await Self.resolveHostCIDRs(cleanRelayHost, timeout: 3.0)
+                    guard !Task.isCancelled, !stopping else { return }
+                    var mergedCIDRs: [String] = []
+                    var seen = Set<String>()
+                    if let pinnedIP = relayBridge?.pinnedIP, let pinnedCIDR = Self.cidrString(forIP: pinnedIP), seen.insert(pinnedCIDR).inserted {
+                        mergedCIDRs.append(pinnedCIDR)
+                    }
+                    for cidr in freshCIDRs where seen.insert(cidr).inserted {
+                        mergedCIDRs.append(cidr)
+                    }
+                    if !mergedCIDRs.isEmpty {
+                        resolvedRelayExcludeCIDRs = mergedCIDRs
+                        let peer = currentTunnelConfig?.peers.first
+                        if let rules = try? YGRuleEngine.buildMihomoRules(settings: runtimeSettings),
+                           let refreshedYAML = try? buildMihomoConfigYAML(
+                               tunnelConfig: currentTunnelConfig,
+                               peer: peer,
+                               server: effectiveServer,
+                               port: effectivePort,
+                               settings: runtimeSettings,
+                               rules: rules,
+                               runtimeDir: runtimeDir
+                           ) {
+                            try? writeConfigFile(refreshedYAML, to: configURL)
+                        }
+                    }
+                }
+            }
+        }
+
+        do {
+            try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
+            guard !Task.isCancelled, !stopping else { return }
+            if routing?.tunEnabled == true {
+                await YGTunHelper.flushDNSCache()
+            }
+            let targetGroup = primaryProbeProxyName
+            if routing?.mode == "all" && targetGroup != "GLOBAL" {
+                try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: targetGroup)
+            }
+        } catch {
+            Self.log.error("post-wake mihomo reload failed: \(error.localizedDescription, privacy: .public)")
+        }
+
+        guard !Task.isCancelled, !stopping else { return }
+        if let parsed = activeSubscriptionParsed {
+            await Self.replaySavedGroupSelections(
+                socketPath: socketPath,
+                parsed: parsed,
+                selections: activeSubscriptionGroupSelections
+            )
         }
     }
 
@@ -1311,6 +1585,7 @@ final class YGMihomoEngine {
         if stopping { return }
         Self.log.notice("stop requested reason=\(reason.rawValue, privacy: .public) tun=\(self.runningUnderHelper)")
         stopping = true
+        lastLiveProxyGroups = [:]
         cancelMonitors()
 
         if reason == .appQuit {
@@ -1360,7 +1635,21 @@ final class YGMihomoEngine {
             .appendingPathComponent("Runtime", isDirectory: true)
     }
 
+    private func reclaimStaleHelperMihomoIfNeeded() async {
+        guard !runningUnderHelper,
+              (YGTunHelper.isHelperInstalled || FileManager.default.fileExists(atPath: YGTunHelper.socketPath)) else {
+            return
+        }
+        if await YGTunHelper.helperStatus() {
+            Self.log.notice("reclaiming stale helper-managed yg-mihomo before launch")
+            try? await YGTunHelper.stopMihomo()
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
     private func reclaimOrphanedYGMihomo() async {
+        await reclaimStaleHelperMihomoIfNeeded()
+        guard !stopping else { return }
         let runtimePath = defaultRuntimeDirectoryURL().path
         let currentPID = mihomoProcess?.processIdentifier
         let uid = getuid()
@@ -1539,6 +1828,9 @@ final class YGMihomoEngine {
         syncLiveSubscriptionConfigFile()
         do {
             try await Self.reloadMihomoConfig(socketPath: socketPath, configPath: configURL.path)
+            if routing?.tunEnabled == true {
+                await YGTunHelper.flushDNSCache()
+            }
             let targetGroup = primaryProbeProxyName
             if routing?.mode == "all" && targetGroup != "GLOBAL" {
                 try await Self.selectGlobalProxy(socketPath: socketPath, proxyName: targetGroup)
@@ -1694,6 +1986,7 @@ final class YGMihomoEngine {
         configSyncTask?.cancel()
         configSyncTask = nil
         resolvedRelayExcludeCIDRs = []
+        lastLiveProxyGroups = [:]
         let helperWasRunning = runningUnderHelper
         runningUnderHelper = false
         let process = mihomoProcess
@@ -1716,6 +2009,7 @@ final class YGMihomoEngine {
     private func cleanupSubprocessesAndFiles(syncHelperStop: Bool) {
         configSyncTask?.cancel()
         configSyncTask = nil
+        lastLiveProxyGroups = [:]
         let helperWasRunning = runningUnderHelper
         runningUnderHelper = false
         if helperWasRunning {
@@ -1790,22 +2084,44 @@ final class YGMihomoEngine {
         nodeID: String,
         tunnelConfig: TunnelConfiguration,
         peer: PeerConfiguration,
-        peerEndpoint: Endpoint
+        peerEndpoint: Endpoint,
+        tunEnabled: Bool
     ) async throws -> (server: String, port: Int) {
         if let relay = try resolveRelayConfig(nodeID: nodeID, peer: peer) {
+            let cleanHost = Self.stripIPv6Brackets(relay.host.trimmingCharacters(in: .whitespacesAndNewlines))
+            var connectHost = relay.host
+            var pinnedIP: String?
+            if tunEnabled && !Self.isValidIP(cleanHost) {
+                let cidrs = await Self.resolveHostCIDRs(cleanHost, timeout: 3.0)
+                guard !stopping else { throw CancellationError() }
+                guard let resolvedIP = Self.selectPinnedIP(from: cidrs) else {
+                    throw YGTunnelError("TUN 模式下无法解析 SSH 中继域名「\(cleanHost)」，已阻止启动以防路由自环，请检查网络或 DNS 后重试。")
+                }
+                resolvedRelayExcludeCIDRs = cidrs
+                connectHost = resolvedIP
+                pinnedIP = resolvedIP
+            }
             var payload: [String: Any] = [
                 "mode": "ssh",
-                "host": relay.host,
+                "host": connectHost,
                 "user": relay.user,
                 "identityFile": relay.identityFile,
                 "knownHostsFile": relay.knownHostsFile
             ]
+            if pinnedIP != nil {
+                payload["hostKeyAlias"] = cleanHost
+            }
             if let sshPort = relay.port {
                 payload["port"] = sshPort
             }
-            let handle = try await startRelayBridge(payload: payload, mode: "ssh", remoteHost: relay.host)
+            let handle = try await startRelayBridge(
+                payload: payload,
+                mode: "ssh",
+                remoteHost: relay.host,
+                pinnedIP: pinnedIP
+            )
             relayBridge = handle
-            Self.log.notice("started SSH relay bridge for node=\(nodeID, privacy: .public) localPort=\(handle.localPort)")
+            Self.log.notice("started SSH relay bridge for node=\(nodeID, privacy: .public) localPort=\(handle.localPort) pinned=\(pinnedIP != nil)")
             return (handle.localServer, handle.localPort)
         }
 
@@ -1916,7 +2232,12 @@ final class YGMihomoEngine {
         }
     }
 
-    private func startRelayBridge(payload: [String: Any], mode: String, remoteHost: String? = nil) async throws -> RelayBridgeHandle {
+    private func startRelayBridge(
+        payload: [String: Any],
+        mode: String,
+        remoteHost: String? = nil,
+        pinnedIP: String? = nil
+    ) async throws -> RelayBridgeHandle {
         guard let binary = Bundle.main.url(forAuxiliaryExecutable: "yg-tunnel") else {
             throw YGTunnelError("缺少连接组件 yg-tunnel，请重新安装意构加速。")
         }
@@ -1974,8 +2295,32 @@ final class YGMihomoEngine {
             localServer: parsed.host,
             localPort: parsed.port,
             mode: mode,
-            remoteHost: remoteHost
+            remoteHost: remoteHost,
+            pinnedIP: pinnedIP
         )
+    }
+
+    private nonisolated static func selectPinnedIP(from cidrs: [String]) -> String? {
+        var firstV6: String?
+        for raw in cidrs {
+            let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let host = String(parts[0])
+            if IPv4Address(host) != nil {
+                return host
+            }
+            if firstV6 == nil, IPv6Address(host) != nil {
+                firstV6 = host
+            }
+        }
+        return firstV6
+    }
+
+    private nonisolated static func cidrString(forIP ip: String) -> String? {
+        let clean = stripIPv6Brackets(ip.trimmingCharacters(in: .whitespacesAndNewlines))
+        if IPv4Address(clean) != nil { return "\(clean)/32" }
+        if IPv6Address(clean) != nil { return "\(clean)/128" }
+        return nil
     }
 
     private nonisolated static func readSingleLineAsync(handle: FileHandle, timeout: TimeInterval) async throws -> Data {
@@ -2097,6 +2442,9 @@ final class YGMihomoEngine {
         var fakeIPFilters = [
             "*.lan",
             "*.local",
+            "*.internal",
+            "*.home.arpa",
+            "+.push.apple.com",
             "localhost.ptlogin2.qq.com",
             "+.stun.*.*",
             "+.stun.*.*.*",
@@ -2107,9 +2455,22 @@ final class YGMihomoEngine {
             "+.msftncsi.com"
         ]
         var fakeIPFilterSet = Set(fakeIPFilters)
+        var systemDNSPolicyDomains = [
+            "*.local",
+            "*.internal",
+            "*.home.arpa",
+            "captive.apple.com",
+            "connectivitycheck.gstatic.com"
+        ]
+        var systemDNSPolicySet = Set(systemDNSPolicyDomains)
         for entry in controlPlaneDirects {
-            if let cpHost = entry.fakeIPFilterHost, !cpHost.isEmpty, fakeIPFilterSet.insert(cpHost).inserted {
-                fakeIPFilters.append(cpHost)
+            if let cpHost = entry.fakeIPFilterHost, !cpHost.isEmpty {
+                if fakeIPFilterSet.insert(cpHost).inserted {
+                    fakeIPFilters.append(cpHost)
+                }
+                if systemDNSPolicySet.insert(cpHost).inserted {
+                    systemDNSPolicyDomains.append(cpHost)
+                }
             }
         }
         for host in extraFakeIPFilterHosts {
@@ -2183,12 +2544,22 @@ final class YGMihomoEngine {
         lines.append("  default-nameserver:")
         lines.append("    - 223.5.5.5")
         lines.append("    - 119.29.29.29")
+        lines.append("  nameserver-policy:")
+        for domain in systemDNSPolicyDomains {
+            lines.append("    \(try yamlQuote(domain)): system")
+        }
         lines.append("  proxy-server-nameserver:")
         lines.append("    - 223.5.5.5")
         lines.append("    - 119.29.29.29")
+        lines.append("    - system")
+        lines.append("    - https://223.5.5.5/dns-query")
+        lines.append("    - https://1.12.12.12/dns-query")
         lines.append("  direct-nameserver:")
         lines.append("    - 223.5.5.5")
         lines.append("    - 119.29.29.29")
+        lines.append("    - system")
+        lines.append("    - https://223.5.5.5/dns-query")
+        lines.append("    - https://1.12.12.12/dns-query")
         lines.append("  nameserver:")
         lines.append("    - 223.5.5.5")
         lines.append("    - 119.29.29.29")
@@ -2483,9 +2854,11 @@ final class YGMihomoEngine {
                 lines.append("  - name: \"YG\"")
                 lines.append("    type: url-test")
                 lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-                lines.append("    interval: 60")
+                lines.append("    interval: 30")
                 lines.append("    tolerance: 80")
                 lines.append("    timeout: 3000")
+                lines.append("    expected-status: \"204\"")
+                lines.append("    max-failed-times: 2")
                 lines.append("    lazy: false")
                 if !sanitizedExtra.names.isEmpty {
                     lines.append("    proxies:")
@@ -2513,9 +2886,11 @@ final class YGMihomoEngine {
             if sanitizedExtra.names.count > 1 {
                 lines.append("    type: url-test")
                 lines.append("    url: \"http://www.gstatic.com/generate_204\"")
-                lines.append("    interval: 60")
+                lines.append("    interval: 30")
                 lines.append("    tolerance: 80")
                 lines.append("    timeout: 3000")
+                lines.append("    expected-status: \"204\"")
+                lines.append("    max-failed-times: 2")
                 lines.append("    lazy: false")
             } else {
                 lines.append("    type: select")
@@ -3466,7 +3841,8 @@ final class YGMihomoEngine {
         guard let socketPath = controlSocketPath else { return }
 
         trafficTask = Task { [weak self] in
-            var consecutiveStreamFailures = 0
+            var consecutiveVersionFailures = 0
+            var lastSelfHealAt: TimeInterval = 0
             while !Task.isCancelled {
                 guard let self, !self.stopping else { return }
                 let failed = await Self.streamTraffic(socketPath: socketPath) { [weak self] tick in
@@ -3493,7 +3869,31 @@ final class YGMihomoEngine {
                 }
                 guard !Task.isCancelled, !self.stopping else { return }
                 if failed {
-                    consecutiveStreamFailures += 1
+                    if self.changing {
+                        try? await Task.sleep(for: .milliseconds(500))
+                        continue
+                    }
+                    let controllerAlive: Bool
+                    if let resp = try? await Self.unixHTTPRequest(
+                        socketPath: socketPath,
+                        method: "GET",
+                        path: "/version",
+                        body: nil,
+                        timeout: 2.0
+                    ), resp.statusCode == 200 {
+                        controllerAlive = true
+                    } else {
+                        controllerAlive = false
+                    }
+                    guard !Task.isCancelled, !self.stopping else { return }
+                    if controllerAlive {
+                        consecutiveVersionFailures = 0
+                        try? await Task.sleep(for: .milliseconds(500))
+                        continue
+                    }
+
+                    consecutiveVersionFailures += 1
+                    Self.log.warning("traffic stream stalled and /version probe failed count=\(consecutiveVersionFailures)")
                     if self.runningUnderHelper && !self.changing {
                         let alive = await YGTunHelper.helperStatus()
                         if !alive && !self.stopping && !self.changing {
@@ -3502,10 +3902,26 @@ final class YGMihomoEngine {
                             return
                         }
                     }
-                    let retryDelay: Duration = consecutiveStreamFailures == 1 ? .milliseconds(500) : .seconds(2)
+                    if consecutiveVersionFailures >= 3 && !self.stopping && !self.changing {
+                        let nowUptime = ProcessInfo.processInfo.systemUptime
+                        if nowUptime - lastSelfHealAt >= 120.0 {
+                            lastSelfHealAt = nowUptime
+                            let healed = await self.selfHealHungCore()
+                            guard !Task.isCancelled, !self.stopping else { return }
+                            if healed {
+                                consecutiveVersionFailures = 0
+                                try? await Task.sleep(for: .milliseconds(300))
+                                continue
+                            }
+                        }
+                        self.failure = "代理核心无响应，请重新连接。"
+                        self.stop(.policyExit)
+                        return
+                    }
+                    let retryDelay: Duration = consecutiveVersionFailures == 1 ? .milliseconds(500) : .seconds(2)
                     try? await Task.sleep(for: retryDelay)
                 } else {
-                    consecutiveStreamFailures = 0
+                    consecutiveVersionFailures = 0
                     try? await Task.sleep(for: .milliseconds(500))
                 }
             }
@@ -3551,6 +3967,59 @@ final class YGMihomoEngine {
         }
     }
 
+    private func selfHealHungCore() async -> Bool {
+        guard !stopping, !changing,
+              let runtimeDir = workDirURL,
+              let configURL = configFileURL,
+              let socketPath = controlSocketPath,
+              let runtimeSettings = effectiveRuntimeSettings ?? routing else {
+            return false
+        }
+        Self.log.error("mihomo controller unresponsive for 3 consecutive probes; attempting in-place core restart")
+        changing = true
+        defer {
+            changing = false
+            publish()
+        }
+        let useHelper = runningUnderHelper || runtimeSettings.tunEnabled
+        let oldPorts = listeningPorts(for: runtimeSettings)
+        baseRxBytes += currentProcessRxBytes
+        baseTxBytes += currentProcessTxBytes
+        currentProcessRxBytes = 0
+        currentProcessTxBytes = 0
+
+        await stopMihomoInstance()
+        try? await waitForPortsRelease(oldPorts, timeout: 3.0)
+        guard !stopping else { return false }
+
+        do {
+            try await launchMihomo(
+                settings: runtimeSettings,
+                useHelper: useHelper,
+                workDir: runtimeDir,
+                configURL: configURL,
+                controlSocket: socketPath
+            )
+            if runtimeSettings.tunEnabled {
+                await YGTunHelper.flushDNSCache()
+            }
+            if let parsed = activeSubscriptionParsed {
+                await Self.replaySavedGroupSelections(
+                    socketPath: socketPath,
+                    parsed: parsed,
+                    selections: activeSubscriptionGroupSelections
+                )
+            }
+            consecutiveProbeFailures = 0
+            lastSample.consecutiveProbeFailures = 0
+            Self.log.notice("in-place mihomo core self-heal succeeded")
+            return true
+        } catch {
+            Self.log.error("in-place mihomo core self-heal failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     private func cancelMonitors() {
         trafficTask?.cancel()
         trafficTask = nil
@@ -3560,6 +4029,8 @@ final class YGMihomoEngine {
         exitIPTask = nil
         manualProbeTask?.cancel()
         manualProbeTask = nil
+        wakeTask?.cancel()
+        wakeTask = nil
     }
 
     private func substituteTimeWaitPorts(in settings: YGSettings, preserving ownedPorts: Set<Int> = []) -> YGSettings {
@@ -3591,13 +4062,24 @@ final class YGMihomoEngine {
     }
 
     @discardableResult
-    private func performLatencyProbe(socketPath: String) async -> Bool {
+    private func performLatencyProbe(
+        socketPath: String,
+        timeoutMS: Int = 5000,
+        singleURL: Bool = false
+    ) async -> Bool {
         guard !stopping, !changing else { return false }
         let measuredAt = Int64(Date().timeIntervalSince1970 * 1000)
         let targetName = primaryProbeProxyName
         do {
-            let delayMS = try await Self.fetchProxyDelay(socketPath: socketPath, proxyName: targetName, timeoutMS: 5000)
+            let delayMS = try await Self.fetchProxyDelay(
+                socketPath: socketPath,
+                proxyName: targetName,
+                timeoutMS: timeoutMS,
+                singleURL: singleURL
+            )
             guard !stopping else { return false }
+            consecutiveProbeFailures = 0
+            lastSample.consecutiveProbeFailures = 0
             lastSample.latencyMS = Double(delayMS)
             lastSample.latencyMeasuredAt = measuredAt
             lastSample.handshake = Int64(Date().timeIntervalSince1970)
@@ -3608,6 +4090,11 @@ final class YGMihomoEngine {
             return true
         } catch {
             guard !stopping else { return false }
+            if error is CancellationError || Task.isCancelled {
+                return false
+            }
+            consecutiveProbeFailures += 1
+            lastSample.consecutiveProbeFailures = consecutiveProbeFailures
             lastSample.latencyMS = -1
             lastSample.latencyMeasuredAt = measuredAt
             lastSample.error = "gateway delay probe failed"
@@ -4009,16 +4496,27 @@ final class YGMihomoEngine {
         }
     }
 
-    private nonisolated static func fetchLiveProxyGroups(socketPath: String) async -> [String: YGLiveProxyGroupState] {
+    private nonisolated static func closeAllConnections(socketPath: String) async {
+        _ = try? await unixHTTPRequest(
+            socketPath: socketPath,
+            method: "DELETE",
+            path: "/connections",
+            body: nil,
+            timeout: 2.0
+        )
+    }
+
+    private nonisolated static func fetchLiveProxyGroups(socketPath: String) async -> [String: YGLiveProxyGroupState]? {
         guard let response = try? await unixHTTPRequest(
             socketPath: socketPath,
             method: "GET",
             path: "/proxies",
             body: nil,
-            timeout: 4.0
+            timeout: 4.0,
+            maxBytes: 16 * 1024 * 1024
         ), response.statusCode == 200,
               let envelope = try? JSONDecoder().decode(MihomoProxiesEnvelope.self, from: response.body) else {
-            return [:]
+            return nil
         }
 
         // Collect latest positive delay from each proxy's history.
@@ -4178,18 +4676,24 @@ final class YGMihomoEngine {
     }
 
     /// Streams lightweight ~60-byte JSON ticks from mihomo `GET /traffic` over a single Unix socket.
-    /// Returns true if the stream failed to connect or dropped unexpectedly.
+    /// Returns true if the stream failed to connect, stalled beyond the read timeout, or dropped unexpectedly.
     private nonisolated static func streamTraffic(
         socketPath: String,
         onTick: @escaping @Sendable (TrafficTick) -> Void
     ) async -> Bool {
-        await Task.detached(priority: .utility) {
+        let detached = Task.detached(priority: .utility) { () -> Bool in
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { return true }
             defer { Darwin.close(fd) }
 
             var noSigPipe: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            let idleTimeoutSeconds: TimeInterval = 9.0
+            var rcvTV = timeval(tv_sec: Int(idleTimeoutSeconds), tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+            var sndTV = timeval(tv_sec: 5, tv_usec: 0)
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
 
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
@@ -4214,13 +4718,15 @@ final class YGMihomoEngine {
             guard rc == 0 else { return true }
 
             let request = Data("GET /traffic HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n".utf8)
-            guard (try? writeAllBytes(fd: fd, data: request)) != nil else { return true }
+            let writeDeadline = ProcessInfo.processInfo.systemUptime + 5.0
+            guard (try? writeAllBytes(fd: fd, data: request, deadline: writeDeadline)) != nil else { return true }
 
             let decoder = JSONDecoder()
             var pending = Data()
             var readBuf = [UInt8](repeating: 0, count: 1024)
             var headersDone = false
             let headerSep = Data("\r\n\r\n".utf8)
+            var lastActivity = ProcessInfo.processInfo.systemUptime
 
             while !Task.isCancelled {
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -4229,7 +4735,12 @@ final class YGMihomoEngine {
                     if errno == EINTR { continue }
                     return !Task.isCancelled
                 }
-                if ready == 0 { continue }
+                if ready == 0 {
+                    if ProcessInfo.processInfo.systemUptime - lastActivity >= idleTimeoutSeconds {
+                        return !Task.isCancelled
+                    }
+                    continue
+                }
 
                 let count = readBuf.withUnsafeMutableBytes { ptr -> ssize_t in
                     guard let base = ptr.baseAddress else { return -1 }
@@ -4242,6 +4753,7 @@ final class YGMihomoEngine {
                 if count == 0 {
                     return !Task.isCancelled
                 }
+                lastActivity = ProcessInfo.processInfo.systemUptime
                 pending.append(contentsOf: readBuf.prefix(Int(count)))
                 if pending.count > 65536 {
                     pending.removeAll(keepingCapacity: true)
@@ -4265,17 +4777,31 @@ final class YGMihomoEngine {
                 }
             }
             return false
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
-    private nonisolated static func fetchProxyDelay(socketPath: String, proxyName: String, timeoutMS: Int) async throws -> Int {
+    private nonisolated static func fetchProxyDelay(
+        socketPath: String,
+        proxyName: String,
+        timeoutMS: Int,
+        singleURL: Bool = false
+    ) async throws -> Int {
         let encodedProxy = encodePathSegment(proxyName)
-        let probeURLs = [
-            "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
-            "http%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace"
-        ]
+        let probeURLs = singleURL
+            ? ["http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"]
+            : [
+                "http%3A%2F%2Fwww.gstatic.com%2Fgenerate_204",
+                "http%3A%2F%2F1.1.1.1%2Fcdn-cgi%2Ftrace"
+            ]
         var lastError: Error = YGTunnelError("节点测速失败。")
+        let requestTimeout = Double(timeoutMS) / 1000.0 + (singleURL ? 1.0 : 2.0)
         for probeURL in probeURLs {
+            try Task.checkCancellation()
             let path = "/proxies/\(encodedProxy)/delay?url=\(probeURL)&timeout=\(timeoutMS)"
             do {
                 let response = try await unixHTTPRequest(
@@ -4283,7 +4809,7 @@ final class YGMihomoEngine {
                     method: "GET",
                     path: path,
                     body: nil,
-                    timeout: Double(timeoutMS) / 1000.0 + 2.0
+                    timeout: requestTimeout
                 )
                 guard response.statusCode == 200 else {
                     lastError = YGTunnelError("节点测速失败（HTTP \(response.statusCode)）。")
@@ -4294,6 +4820,8 @@ final class YGMihomoEngine {
                     return delay
                 }
                 lastError = YGTunnelError("节点测速无有效结果。")
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastError = error
             }
@@ -4306,9 +4834,15 @@ final class YGMihomoEngine {
         method: String,
         path: String,
         body: Data?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxBytes: Int = 16 * 1024 * 1024
     ) async throws -> HTTPResponse {
-        try await Task.detached(priority: .userInitiated) {
+        try Task.checkCancellation()
+        let detached = Task.detached(priority: .userInitiated) { () throws -> HTTPResponse in
+            try Task.checkCancellation()
+            let clamped = max(0.5, timeout)
+            let deadline = ProcessInfo.processInfo.systemUptime + clamped
+
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else {
                 throw YGTunnelError("无法连接代理控制接口。")
@@ -4318,13 +4852,10 @@ final class YGMihomoEngine {
             var noSigPipe: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-            let clamped = max(0.5, timeout)
-            var tv = timeval(
-                tv_sec: Int(clamped),
-                tv_usec: __darwin_suseconds_t((clamped - floor(clamped)) * 1_000_000)
-            )
-            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
 
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
@@ -4348,8 +4879,17 @@ final class YGMihomoEngine {
                     Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
-            guard rc == 0 else {
-                throw YGTunnelError("无法连接代理控制接口（errno \(errno)）。")
+            if rc != 0 {
+                let err = errno
+                guard err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK else {
+                    throw YGTunnelError("无法连接代理控制接口（errno \(err)）。")
+                }
+                try waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, timeoutMessage: "连接代理控制接口超时。")
+                var socketError: Int32 = 0
+                var errorLength = socklen_t(MemoryLayout<Int32>.size)
+                guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLength) == 0, socketError == 0 else {
+                    throw YGTunnelError("无法连接代理控制接口（errno \(socketError)）。")
+                }
             }
 
             let bodyData = body ?? Data()
@@ -4365,20 +4905,54 @@ final class YGMihomoEngine {
             var requestBytes = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
             requestBytes.append(bodyData)
 
-            try writeAllBytes(fd: fd, data: requestBytes)
-            let rawResponse = try readAllBytes(fd: fd, maxBytes: 4 * 1024 * 1024)
+            try writeAllBytes(fd: fd, data: requestBytes, deadline: deadline)
+            let rawResponse = try readAllBytes(fd: fd, maxBytes: maxBytes, deadline: deadline)
             return try parseHTTPResponse(rawResponse)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
-    private nonisolated static func writeAllBytes(fd: Int32, data: Data) throws {
+    private nonisolated static func waitSocketReady(
+        fd: Int32,
+        events: Int16,
+        deadline: TimeInterval,
+        timeoutMessage: String
+    ) throws {
+        while true {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                throw YGTunnelError(timeoutMessage)
+            }
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let waitMS = Int32(min(100.0, max(1.0, remaining * 1000.0)))
+            let ready = Darwin.poll(&pfd, 1, waitMS)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw YGTunnelError("代理控制接口通信失败（errno \(errno)）。")
+            }
+            if ready > 0 {
+                return
+            }
+        }
+    }
+
+    private nonisolated static func writeAllBytes(fd: Int32, data: Data, deadline: TimeInterval) throws {
         try data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
             var offset = 0
             while offset < rawBuffer.count {
+                try waitSocketReady(fd: fd, events: Int16(POLLOUT), deadline: deadline, timeoutMessage: "发送代理控制请求超时。")
                 let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
                 if written < 0 {
-                    if errno == EINTR { continue }
+                    let err = errno
+                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
                     throw YGTunnelError("发送代理控制请求失败。")
                 }
                 if written == 0 {
@@ -4389,16 +4963,18 @@ final class YGMihomoEngine {
         }
     }
 
-    private nonisolated static func readAllBytes(fd: Int32, maxBytes: Int) throws -> Data {
+    private nonisolated static func readAllBytes(fd: Int32, maxBytes: Int, deadline: TimeInterval) throws -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         while result.count < maxBytes {
+            try waitSocketReady(fd: fd, events: Int16(POLLIN), deadline: deadline, timeoutMessage: "读取代理控制接口响应超时。")
             let count = buffer.withUnsafeMutableBytes { ptr -> ssize_t in
                 guard let base = ptr.baseAddress else { return -1 }
                 return Darwin.read(fd, base, min(ptr.count, maxBytes - result.count))
             }
             if count < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
                 throw YGTunnelError("读取代理控制接口响应失败。")
             }
             if count == 0 { break }
@@ -4576,13 +5152,19 @@ final class YGMihomoEngine {
         return (rewrittenLines, rewrittenNames)
     }
 
-    private nonisolated static func extractProxyServerHostnames(from lines: [String]) -> [String] {
+    nonisolated static func extractProxyServerHostnames(from lines: [String]) -> [String] {
         var hosts: [String] = []
         var seenHosts = Set<String>()
         for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard trimmed.hasPrefix("server:") else { continue }
-            let rawValue = trimmed.dropFirst("server:".count).trimmingCharacters(in: .whitespaces)
+            var body = line.trimmingCharacters(in: .whitespaces)
+            if body.hasPrefix("-") {
+                let afterDash = body.dropFirst()
+                if afterDash.first?.isWhitespace == true {
+                    body = afterDash.trimmingCharacters(in: .whitespaces)
+                }
+            }
+            guard body.hasPrefix("server:") else { continue }
+            let rawValue = body.dropFirst("server:".count).trimmingCharacters(in: .whitespaces)
             let unquoted = unquoteYAMLValue(rawValue)
             let host = stripIPv6Brackets(unquoted)
             guard !host.isEmpty,

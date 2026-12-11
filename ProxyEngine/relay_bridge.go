@@ -16,7 +16,17 @@ import (
 	"time"
 )
 
-const udpPinRedialMinInterval = 500 * time.Millisecond
+const (
+	udpPinRedialMinInterval     = 500 * time.Millisecond
+	udpPinAddrInUseRecoveryBase = 250 * time.Millisecond
+	udpPinAddrInUseRecoveryMax  = 1 * time.Second
+)
+
+var udpPinAddrInUseRetryDelays = []time.Duration{
+	30 * time.Millisecond,
+	60 * time.Millisecond,
+	100 * time.Millisecond,
+}
 
 type relayBridgeConfig struct {
 	Mode string `json:"mode"`
@@ -31,12 +41,33 @@ type relayBridgeReady struct {
 	Endpoint string `json:"endpoint"`
 }
 
+func parseRelayBridgeControlMessage(raw []byte) (string, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	switch trimmed {
+	case "stop", `"stop"`:
+		return "stop", true
+	case "redial", `"redial"`:
+		return "redial", true
+	}
+	var msg struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &msg); err == nil {
+		switch msg.Type {
+		case "stop", "redial":
+			return msg.Type, true
+		}
+	}
+	return "", false
+}
+
 func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) error {
 	defer input.Close()
 
 	var cfg relayBridgeConfig
 	configured := make(chan error, 1)
 	stdinEnd := make(chan error, 1)
+	redialCh := make(chan struct{}, 1)
 	go func() {
 		sc := bufio.NewScanner(input)
 		sc.Buffer(make([]byte, 4096), 1<<20)
@@ -58,18 +89,23 @@ func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) err
 		configured <- nil
 
 		for sc.Scan() {
-			var msg struct {
-				Type string `json:"type"`
-			}
 			raw := sc.Bytes()
-			parseErr := json.Unmarshal(raw, &msg)
+			cmdType, ok := parseRelayBridgeControlMessage(raw)
 			clear(raw)
-			if parseErr == nil && msg.Type == "stop" {
-				stdinEnd <- nil
+			if !ok {
+				stdinEnd <- errors.New("unexpected relay-bridge control message")
 				return
 			}
-			stdinEnd <- errors.New("unexpected relay-bridge control message")
-			return
+			switch cmdType {
+			case "stop":
+				stdinEnd <- nil
+				return
+			case "redial":
+				select {
+				case redialCh <- struct{}{}:
+				default:
+				}
+			}
 		}
 		if sc.Err() != nil {
 			stdinEnd <- errors.New("relay-bridge stdin failed")
@@ -93,10 +129,11 @@ func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) err
 	}
 
 	var (
-		endpoint   string
-		bridgeDone <-chan struct{}
-		stopBridge func()
-		err        error
+		endpoint     string
+		bridgeDone   <-chan struct{}
+		redialBridge func()
+		stopBridge   func()
+		err          error
 	)
 
 	switch mode {
@@ -105,12 +142,12 @@ func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) err
 		if sshCfg.Host == "" && cfg.Relay != nil {
 			sshCfg = *cfg.Relay
 		}
-		endpoint, bridgeDone, stopBridge, err = setupRelayWithOptions(ctx, sshCfg, relayOptions{})
+		endpoint, bridgeDone, redialBridge, stopBridge, err = setupRelayWithControl(ctx, sshCfg, relayOptions{})
 		if err != nil {
 			return err
 		}
 	case "udp-pin":
-		endpoint, bridgeDone, stopBridge, err = setupUDPPinBridge(ctx, cfg.RemoteEndpoint, cfg.ListenPort)
+		endpoint, bridgeDone, redialBridge, stopBridge, err = setupUDPPinBridgeWithControl(ctx, cfg.RemoteEndpoint, cfg.ListenPort)
 		if err != nil {
 			return err
 		}
@@ -126,16 +163,22 @@ func runRelayBridge(ctx context.Context, input io.ReadCloser, out io.Writer) err
 		return err
 	}
 
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-stdinEnd:
-		return err
-	case <-bridgeDone:
-		if ctx.Err() != nil {
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
+		case err := <-stdinEnd:
+			return err
+		case <-redialCh:
+			if redialBridge != nil {
+				redialBridge()
+			}
+		case <-bridgeDone:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return errors.New("relay-bridge backend stopped unexpectedly")
 		}
-		return errors.New("relay-bridge backend stopped unexpectedly")
 	}
 }
 
@@ -172,12 +215,17 @@ func resolveUDPPinEndpoint(raw string) (*net.UDPAddr, error) {
 }
 
 func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort int) (endpoint string, done <-chan struct{}, stop func(), err error) {
+	endpoint, done, _, stop, err = setupUDPPinBridgeWithControl(ctx, remoteEndpoint, listenPort)
+	return endpoint, done, stop, err
+}
+
+func setupUDPPinBridgeWithControl(ctx context.Context, remoteEndpoint string, listenPort int) (endpoint string, done <-chan struct{}, redial func(), stop func(), err error) {
 	if listenPort < 1 || listenPort > 65535 {
-		return "", nil, nil, errors.New("invalid udp-pin listenPort")
+		return "", nil, nil, nil, errors.New("invalid udp-pin listenPort")
 	}
 	remoteAddr, err := resolveUDPPinEndpoint(remoteEndpoint)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 
 	network := "udp6"
@@ -191,7 +239,7 @@ func setupUDPPinBridge(ctx context.Context, remoteEndpoint string, listenPort in
 	dialRemote := func() (io.ReadWriteCloser, error) {
 		return net.DialUDP(network, localBind, remoteAddr)
 	}
-	return setupUDPPinBridgeWithDialer(ctx, dialRemote, udpPinRedialMinInterval)
+	return setupUDPPinBridgeWithDialerControl(ctx, dialRemote, udpPinRedialMinInterval)
 }
 
 func setupUDPPinBridgeWithDialer(
@@ -199,14 +247,23 @@ func setupUDPPinBridgeWithDialer(
 	dialRemote func() (io.ReadWriteCloser, error),
 	minRedialInterval time.Duration,
 ) (endpoint string, done <-chan struct{}, stop func(), err error) {
+	endpoint, done, _, stop, err = setupUDPPinBridgeWithDialerControl(ctx, dialRemote, minRedialInterval)
+	return endpoint, done, stop, err
+}
+
+func setupUDPPinBridgeWithDialerControl(
+	ctx context.Context,
+	dialRemote func() (io.ReadWriteCloser, error),
+	minRedialInterval time.Duration,
+) (endpoint string, done <-chan struct{}, redial func(), stop func(), err error) {
 	localConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 	initialRemote, err := dialRemote()
 	if err != nil {
 		localConn.Close()
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
 
 	upstream := newUDPPinUpstream(initialRemote, dialRemote, minRedialInterval)
@@ -244,12 +301,16 @@ func setupUDPPinBridgeWithDialer(
 			if n == 0 || from.Addr() != localSelf.Addr() || from == localSelf {
 				continue
 			}
+			isInit := isWireGuardInitiation(buf[:n])
 			if !current.IsValid() {
+				if !isInit {
+					continue
+				}
 				current = from
 				cp := from
 				peer.Store(&cp)
 			} else if from != current {
-				if isWireGuardInitiation(buf[:n]) {
+				if isInit {
 					current = from
 					cp := from
 					peer.Store(&cp)
@@ -362,6 +423,10 @@ func setupUDPPinBridgeWithDialer(
 		close(finished)
 	}()
 
+	redial = func() {
+		_, _ = upstream.forceRedial()
+	}
+
 	var stopOnce sync.Once
 	stop = func() {
 		stopOnce.Do(func() {
@@ -370,18 +435,24 @@ func setupUDPPinBridgeWithDialer(
 		<-finished
 	}
 
-	return localConn.LocalAddr().String(), finished, stop, nil
+	return localConn.LocalAddr().String(), finished, redial, stop, nil
 }
 
 type udpPinUpstream struct {
-	redialMu    sync.Mutex
-	mu          sync.Mutex
-	conn        io.ReadWriteCloser
-	dial        func() (io.ReadWriteCloser, error)
-	minInterval time.Duration
-	lastAttempt time.Time
-	closed      bool
-	changed     chan struct{}
+	redialMu         sync.Mutex
+	mu               sync.Mutex
+	conn             io.ReadWriteCloser
+	dial             func() (io.ReadWriteCloser, error)
+	minInterval      time.Duration
+	retryDelays      []time.Duration
+	recoveryBase     time.Duration
+	recoveryMax      time.Duration
+	recoveryTimer    *time.Timer
+	recoveryAttempts int
+	lastAttempt      time.Time
+	closed           bool
+	closeCh          chan struct{}
+	changed          chan struct{}
 }
 
 func newUDPPinUpstream(
@@ -390,16 +461,52 @@ func newUDPPinUpstream(
 	minInterval time.Duration,
 ) *udpPinUpstream {
 	return &udpPinUpstream{
-		conn:        initial,
-		dial:        dial,
-		minInterval: minInterval,
-		changed:     make(chan struct{}),
+		conn:         initial,
+		dial:         dial,
+		minInterval:  minInterval,
+		retryDelays:  udpPinAddrInUseRetryDelays,
+		recoveryBase: udpPinAddrInUseRecoveryBase,
+		recoveryMax:  udpPinAddrInUseRecoveryMax,
+		closeCh:      make(chan struct{}),
+		changed:      make(chan struct{}),
 	}
 }
 
 func (u *udpPinUpstream) notifyLocked() {
 	close(u.changed)
 	u.changed = make(chan struct{})
+}
+
+func (u *udpPinUpstream) stopRecoveryTimerLocked() {
+	if u.recoveryTimer != nil {
+		u.recoveryTimer.Stop()
+		u.recoveryTimer = nil
+	}
+}
+
+func (u *udpPinUpstream) scheduleRecoveryLocked() {
+	if u.closed || u.conn != nil {
+		return
+	}
+	u.stopRecoveryTimerLocked()
+	delay := u.recoveryBase
+	if delay <= 0 {
+		delay = udpPinAddrInUseRecoveryBase
+	}
+	maxDelay := u.recoveryMax
+	if maxDelay < delay {
+		maxDelay = delay
+	}
+	for i := 0; i < u.recoveryAttempts && delay < maxDelay; i++ {
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	u.recoveryAttempts++
+	u.recoveryTimer = time.AfterFunc(delay, func() {
+		_, _ = u.recoverRedial()
+	})
 }
 
 func (u *udpPinUpstream) close() {
@@ -409,6 +516,8 @@ func (u *udpPinUpstream) close() {
 		return
 	}
 	u.closed = true
+	u.stopRecoveryTimerLocked()
+	close(u.closeCh)
 	conn := u.conn
 	u.conn = nil
 	u.notifyLocked()
@@ -447,7 +556,40 @@ func (u *udpPinUpstream) waitForConn(ctx context.Context) (io.ReadWriteCloser, b
 	}
 }
 
+func (u *udpPinUpstream) dialWithAddrInUseRetry() (io.ReadWriteCloser, error) {
+	next, err := u.dial()
+	if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+		return next, err
+	}
+	for _, delay := range u.retryDelays {
+		timer := time.NewTimer(delay)
+		select {
+		case <-u.closeCh:
+			timer.Stop()
+			return nil, net.ErrClosed
+		case <-timer.C:
+		}
+		next, err = u.dial()
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+			return next, err
+		}
+	}
+	return nil, err
+}
+
 func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, bool) {
+	return u.redialInternal(failed, false, false)
+}
+
+func (u *udpPinUpstream) forceRedial() (io.ReadWriteCloser, bool) {
+	return u.redialInternal(nil, true, true)
+}
+
+func (u *udpPinUpstream) recoverRedial() (io.ReadWriteCloser, bool) {
+	return u.redialInternal(nil, false, true)
+}
+
+func (u *udpPinUpstream) redialInternal(failed io.ReadWriteCloser, forceEvict bool, bypassCooldown bool) (io.ReadWriteCloser, bool) {
 	u.redialMu.Lock()
 	defer u.redialMu.Unlock()
 
@@ -456,23 +598,24 @@ func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, 
 		u.mu.Unlock()
 		return nil, false
 	}
-	if u.conn != nil && u.conn != failed {
+	if !forceEvict && u.conn != nil && u.conn != failed {
 		conn := u.conn
 		u.mu.Unlock()
 		return conn, true
 	}
 
 	var old io.ReadWriteCloser
-	if u.conn != nil && u.conn == failed {
+	if u.conn != nil && (forceEvict || u.conn == failed) {
 		old = u.conn
 		u.conn = nil
 		u.notifyLocked()
 	}
 
 	now := time.Now()
-	throttled := !u.lastAttempt.IsZero() && now.Sub(u.lastAttempt) < u.minInterval
+	throttled := !bypassCooldown && !u.lastAttempt.IsZero() && now.Sub(u.lastAttempt) < u.minInterval
 	if !throttled {
 		u.lastAttempt = now
+		u.stopRecoveryTimerLocked()
 	}
 	u.mu.Unlock()
 
@@ -483,10 +626,13 @@ func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, 
 		return nil, true
 	}
 
-	next, err := u.dial()
+	next, err := u.dialWithAddrInUseRetry()
 	if err != nil {
 		u.mu.Lock()
 		open := !u.closed
+		if open && errors.Is(err, syscall.EADDRINUSE) {
+			u.scheduleRecoveryLocked()
+		}
 		u.mu.Unlock()
 		return nil, open
 	}
@@ -497,6 +643,8 @@ func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, 
 		_ = next.Close()
 		return nil, false
 	}
+	u.stopRecoveryTimerLocked()
+	u.recoveryAttempts = 0
 	u.conn = next
 	u.notifyLocked()
 	u.mu.Unlock()
@@ -506,7 +654,9 @@ func (u *udpPinUpstream) redial(failed io.ReadWriteCloser) (io.ReadWriteCloser, 
 func isNetworkChangeUDPError(err error) bool {
 	return errors.Is(err, syscall.ENETUNREACH) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.EHOSTDOWN) ||
 		errors.Is(err, syscall.ENETDOWN) ||
+		errors.Is(err, syscall.ENETRESET) ||
 		errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
@@ -514,5 +664,6 @@ func isTransientUDPError(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ENOBUFS) ||
 		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EMSGSIZE) ||
 		isNetworkChangeUDPError(err)
 }

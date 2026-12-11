@@ -48,7 +48,7 @@ final class YGStatusPanel: NSPanel {
                 self.fittedSize = fitted
                 if self.isVisible { self.positionAtAnchor() }
             }
-        let host = NSHostingController(rootView: view)
+        let host = NSHostingController(rootView: view.fontDesign(.rounded))
         host.sizingOptions = [.preferredContentSize]
         contentViewController = host
         let ideal = host.sizeThatFits(in: NSSize(width: 226, height: 1600))

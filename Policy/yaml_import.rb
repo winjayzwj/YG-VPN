@@ -1219,6 +1219,20 @@ module YGYAMLImport
     num
   end
 
+  def self.sanitize_expected_status(val)
+    s = case val
+        when Integer
+          val.to_s
+        when String
+          clean_control_chars(val).strip
+        else
+          return nil
+        end
+    return nil if s.empty? || s.length > 64
+    return s if s.match?(/\A(?:\*|\d{3}(?:-\d{3})?(?:\/\d{3}(?:-\d{3})?)*)\z/)
+    nil
+  end
+
   def self.sanitize_url(val, https_only: false)
     return nil unless val.is_a?(String)
     s = clean_control_chars(val).strip
@@ -1327,6 +1341,8 @@ module YGYAMLImport
         hc_clean['interval'] = hc_interval if hc_interval
         hc_lazy = optional_bool(hc['lazy'])
         hc_clean['lazy'] = hc_lazy unless hc_lazy.nil?
+        hc_expected = sanitize_expected_status(hc['expected-status'])
+        hc_clean['expected-status'] = hc_expected if hc_expected
         cleaned['health-check'] = hc_clean unless hc_clean.empty?
       end
 
@@ -1391,7 +1407,8 @@ module YGYAMLImport
     lines = ["  - name: #{yaml_quote_string(group_hash['name'])}"]
     ordered_keys = %w[
       type proxies use include-all include-all-proxies include-all-providers
-      filter exclude-filter exclude-type url interval tolerance lazy strategy
+      filter exclude-filter exclude-type url interval tolerance timeout
+      expected-status max-failed-times lazy strategy
       disable-udp hidden icon
     ]
     ordered_keys.each do |k|
@@ -1504,6 +1521,9 @@ module YGYAMLImport
       url = sanitize_url(entry['url'], https_only: false)
       interval = optional_int(entry['interval'], min: 10, max: 86_400)
       tolerance = optional_int(entry['tolerance'], min: 0, max: 10_000)
+      timeout = optional_int(entry['timeout'], min: 500, max: 30_000)
+      expected_status = sanitize_expected_status(entry['expected-status'])
+      max_failed_times = optional_int(entry['max-failed-times'], min: 1, max: 100)
       lazy = optional_bool(entry['lazy'])
       disable_udp = optional_bool(entry['disable-udp'])
       hidden = optional_bool(entry['hidden'])
@@ -1517,7 +1537,7 @@ module YGYAMLImport
 
       if %w[url-test fallback load-balance smart].include?(canonical_type)
         url ||= 'http://www.gstatic.com/generate_204'
-        interval ||= 300
+        interval ||= 60
       end
 
       has_include_all = (include_all == true) ||
@@ -1549,6 +1569,9 @@ module YGYAMLImport
       yaml_hash['url'] = url if url
       yaml_hash['interval'] = interval if interval
       yaml_hash['tolerance'] = tolerance if tolerance
+      yaml_hash['timeout'] = timeout if timeout
+      yaml_hash['expected-status'] = expected_status if expected_status
+      yaml_hash['max-failed-times'] = max_failed_times if max_failed_times
       yaml_hash['lazy'] = lazy unless lazy.nil?
       yaml_hash['strategy'] = strategy if strategy
       yaml_hash['disable-udp'] = disable_udp unless disable_udp.nil?

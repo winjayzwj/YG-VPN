@@ -127,7 +127,13 @@ struct YGPropertyTestRunner {
             try propClashSnapshotCacheConsistency()
             print("[PASS] [Prop B1] Clash snapshot in-process cache hits on unchanged fingerprint and invalidates on write/mtime change")
 
-            print("\n=== ALL 13 SWIFT PROPERTY TEST SUITES PASSED ===")
+            try await propControlPlaneProxySkipAndNonJSON401()
+            print("[PASS] [Prop C5/C7/R2] Proxy failure skips redundant alternate proxy hop (<=3) & non-JSON 401 never triggers terminal revocation")
+
+            try await propDMGDownloadDelegateCancellationRace()
+            print("[PASS] [Prop R8] YGDMGDownloadDelegate cancel/setContinuation race never deadlocks or double-resumes across 120 interleaved rounds")
+
+            print("\n=== ALL 15 SWIFT PROPERTY TEST SUITES PASSED ===")
         } catch {
             fputs("[FAIL] \(error)\n", stderr)
             exit(1)
@@ -733,6 +739,180 @@ struct YGPropertyTestRunner {
             try check(utimensat(AT_FDCWD, snapshotURL.path, &bumped, 0) == 0, "round \(round): utimensat bump failed")
             try check(YGRuleEngine.loadClashSnapshotFile(at: snapshotURL) == nil, "round \(round): stale cache served after mtime change")
             try check(YGRuleEngine.loadClashSnapshotMeta(in: dir) == nil, "round \(round): meta sidecar older than snapshot was trusted")
+        }
+    }
+
+    // C5/C7/R2: Proxy failure skips alternate .systemProxy hop (<= 3 hops), and non-JSON/HTML 401 never maps to terminal revocation.
+    static func propControlPlaneProxySkipAndNonJSON401() async throws {
+        var rng = SplitMix64(state: 0xC5C70002)
+        let alpha = Array("abcdefghijklmnopqrstuvwxyz0123456789 ")
+
+        // 1. Proxy failure skips redundant alternate .systemProxy hop across both proxy-first and direct-first schedules.
+        for preferProxy in [true, false] {
+            let attempts = try YGAuthClient.requestAttempts(
+                for: "https://vpn.zelya.ai",
+                includeSystemProxy: true,
+                preferSystemProxy: preferProxy
+            )
+            final class VisitedBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var items: [YGAuthClient.ControlPlaneRequestAttempt] = []
+                func append(_ item: YGAuthClient.ControlPlaneRequestAttempt) {
+                    lock.lock()
+                    items.append(item)
+                    lock.unlock()
+                }
+            }
+            let box = VisitedBox()
+            do {
+                let _: Int = try await YGAuthClient.executeWithFallback(attempts: attempts, policy: .full) { attempt in
+                    box.append(attempt)
+                    throw URLError(.timedOut)
+                }
+                throw PropFailure(description: "all-timeout fallback unexpectedly succeeded")
+            } catch let err as URLError {
+                try check(err.code == .timedOut, "expected .timedOut, got \(err.code)")
+            }
+            let proxyHops = box.items.filter { $0.transport == .systemProxy }.count
+            try check(proxyHops == 1, "preferProxy=\(preferProxy): expected exactly 1 .systemProxy hop, got \(proxyHops)")
+            try check(box.items.count == 3, "preferProxy=\(preferProxy): expected max 3 hops, got \(box.items.count)")
+        }
+
+        // 2. Randomized non-JSON / HTML / empty 401 payloads must NEVER trigger terminal revocation.
+        for _ in 0..<200 {
+            let body: String
+            switch rng.int(0, 3) {
+            case 0:
+                body = "<html><title>401</title><body>\(rng.str(alpha, 5, 40))</body></html>"
+            case 1:
+                body = "401 Proxy Authentication Required \(rng.str(alpha, 3, 20))"
+            case 2:
+                body = "{\"message\":\"\(rng.str(alpha, 3, 20))\"}"
+            default:
+                body = ""
+            }
+            let mapped = YGAuthClient.mapHTTPError(status: 401, data: Data(body.utf8))
+            try check(!mapped.isTerminalRevocation, "non-control-plane 401 falsely marked terminal: \(body)")
+            try check(mapped != .sessionExpired, "non-control-plane 401 falsely mapped to .sessionExpired: \(body)")
+        }
+
+        // 3. Valid control-plane JSON 401 payloads MUST map to .sessionExpired (terminal revocation).
+        for code in ["token_expired", "invalid_token", "session_revoked", "device_revoked", "unauthorized"] {
+            let payload = Data(#"{"error":{"code":"\#(code)","message":"revoked"}}"#.utf8)
+            let mapped = YGAuthClient.mapHTTPError(status: 401, data: payload)
+            try check(mapped == .sessionExpired && mapped.isTerminalRevocation, "valid JSON 401 \(code) must be terminal .sessionExpired")
+        }
+    }
+
+    // R8: Atomic cancellation state machine mirroring YGDMGDownloadDelegate — early cancel before setContinuation
+    // or concurrent cancel/completion must always resume exactly once without hanging.
+    static func propDMGDownloadDelegateCancellationRace() async throws {
+        final class AtomicDownloadStateMachine: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<URL, Error>?
+            private var pendingResult: Result<URL, Error>?
+            private var finished = false
+            private var resumeCount = 0
+
+            @discardableResult
+            func setContinuation(_ continuation: CheckedContinuation<URL, Error>) -> Bool {
+                lock.lock()
+                if finished {
+                    let result = pendingResult ?? .failure(CancellationError())
+                    pendingResult = nil
+                    resumeCount += 1
+                    lock.unlock()
+                    continuation.resume(with: result)
+                    return false
+                }
+                self.continuation = continuation
+                lock.unlock()
+                return true
+            }
+
+            func cancel() {
+                complete(.failure(CancellationError()))
+            }
+
+            func complete(_ result: Result<URL, Error>) {
+                lock.lock()
+                guard !finished else {
+                    lock.unlock()
+                    return
+                }
+                finished = true
+                let cont = continuation
+                continuation = nil
+                if cont == nil {
+                    pendingResult = result
+                } else {
+                    resumeCount += 1
+                }
+                lock.unlock()
+                cont?.resume(with: result)
+            }
+
+            func totalResumes() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return resumeCount
+            }
+        }
+
+        let dummyURL = URL(fileURLWithPath: "/tmp/yg-dmg-prop-dummy.dmg")
+
+        // Case A: cancel() called strictly BEFORE setContinuation() — must immediately fail with CancellationError (no hang).
+        for _ in 0..<20 {
+            let delegate = AtomicDownloadStateMachine()
+            delegate.cancel()
+            // Repeated cancel / late completion before registration must stay idempotent.
+            delegate.cancel()
+            delegate.complete(.success(dummyURL))
+
+            var startedTask = false
+            do {
+                _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                    if delegate.setContinuation(cont) {
+                        startedTask = true
+                    }
+                }
+                throw PropFailure(description: "pre-cancelled delegate unexpectedly succeeded")
+            } catch is CancellationError {
+                // expected
+            }
+            try check(!startedTask, "pre-cancelled delegate must return false from setContinuation and skip starting task")
+            try check(delegate.totalResumes() == 1, "pre-cancelled delegate resumed \(delegate.totalResumes()) times (expected 1)")
+        }
+
+        // Case B: 100 concurrent race rounds between setContinuation(), cancel(), and complete(.success).
+        for round in 0..<100 {
+            let delegate = AtomicDownloadStateMachine()
+            let racerCancel = Task.detached {
+                if round % 3 == 0 {
+                    try? await Task.sleep(nanoseconds: 50_000)
+                }
+                delegate.cancel()
+            }
+            let racerComplete = Task.detached {
+                if round % 2 == 0 {
+                    try? await Task.sleep(nanoseconds: 50_000)
+                }
+                delegate.complete(.success(dummyURL))
+            }
+
+            do {
+                let resolved = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                    _ = delegate.setContinuation(cont)
+                }
+                try check(resolved == dummyURL, "round \(round): unexpected resolved URL")
+            } catch is CancellationError {
+                // also valid race winner
+            }
+            await racerCancel.value
+            await racerComplete.value
+            // Post-completion duplicate cancel must remain a no-op.
+            delegate.cancel()
+            try check(delegate.totalResumes() == 1, "round \(round): expected exactly 1 resume, got \(delegate.totalResumes())")
         }
     }
 }

@@ -41,7 +41,7 @@ enum YGTunHelper {
     nonisolated static let socketPath = "/var/run/com.winjay.personalvpn.helper.sock"
     nonisolated static let helperInstallPath = "/Library/PrivilegedHelperTools/com.winjay.personalvpn.helper"
     nonisolated static let plistPath = "/Library/LaunchDaemons/com.winjay.personalvpn.helper.plist"
-    nonisolated static let requiredProtocolVersion = "2"
+    nonisolated static let requiredProtocolVersion = "3"
     nonisolated static let proxySnapshotPaths = [
         "/var/db/com.winjay.personalvpn.helper-proxy.json",
         "/var/run/com.winjay.personalvpn.helper-proxy.json"
@@ -101,6 +101,10 @@ enum YGTunHelper {
 
     private struct ClearSystemProxyRequest: Encodable {
         let action = "clear-system-proxy"
+    }
+
+    private struct FlushDNSRequest: Encodable {
+        let action = "flush-dns"
     }
 
     private struct StartRequest: Encodable {
@@ -298,6 +302,14 @@ enum YGTunHelper {
             throw YGTunHelperError.requestFailed(response.error ?? "关闭系统代理失败。")
         }
         log.notice("helper cleared system proxy")
+    }
+
+    /// Asks the helper daemon to flush the macOS DNS cache (best-effort; silently ignored on failure or when uninstalled).
+    static func flushDNSCache() async {
+        guard isHelperInstalled || FileManager.default.fileExists(atPath: socketPath) else {
+            return
+        }
+        _ = try? await send(FlushDNSRequest(), timeout: 3.0)
     }
 
     /// Synchronous system proxy cleanup for `applicationWillTerminate`.

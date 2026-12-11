@@ -93,7 +93,7 @@ enum ClashControl {
     }
 
     private static func lsofListener(port: Int) -> (pid: pid_t, command: String)? {
-        let output = runCapture("/usr/sbin/lsof", ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpc"])
+        let output = runCapture("/usr/sbin/lsof", ["-nP", "-b", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpc"], timeout: 2.0)
         var pid: pid_t?
         var command: String?
         for line in output.split(whereSeparator: \.isNewline) {
@@ -205,7 +205,7 @@ enum ClashControl {
         return String(cString: buffer)
     }
 
-    private static func runCapture(_ executable: String, _ arguments: [String]) -> String {
+    private static func runCapture(_ executable: String, _ arguments: [String], timeout: TimeInterval = 2.0) -> String {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -213,9 +213,53 @@ enum ClashControl {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return "" }
-        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
-        process.waitUntilExit()
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            return ""
+        }
+        try? pipe.fileHandleForWriting.close()
+
+        let readGroup = DispatchGroup()
+        let lock = NSLock()
+        var outputData = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
+            try? pipe.fileHandleForReading.close()
+            lock.lock()
+            outputData = data
+            lock.unlock()
+            readGroup.leave()
+        }
+
+        if exitSemaphore.wait(timeout: .now() + max(0.2, timeout)) == .timedOut {
+            if process.isRunning {
+                process.terminate()
+                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.2
+                while process.isRunning && ProcessInfo.processInfo.systemUptime < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                if process.isRunning {
+                    Darwin.kill(process.processIdentifier, SIGKILL)
+                }
+            }
+            return ""
+        }
+
+        _ = readGroup.wait(timeout: .now() + 0.3)
+        lock.lock()
+        let data = outputData
+        lock.unlock()
         return String(decoding: data, as: UTF8.self)
     }
 

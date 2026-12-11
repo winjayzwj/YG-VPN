@@ -536,27 +536,119 @@ enum YGDisplay {
 }
 
 struct YGLogo: View {
-    @Environment(\.colorScheme) private var colorScheme
-
+    /// Bold, seamless, transparent-background Aurora blue-violet brand mark preserving the original Y + left accent stroke.
     var body: some View {
         Canvas { context, size in
-            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: size.width * x / 32, y: size.height * y / 32)
+            let s = min(size.width, size.height) / 256.0
+            let ox = (size.width - 256.0 * s) * 0.5
+            let oy = (size.height - 256.0 * s) * 0.5
+
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x * s, y: oy + y * s)
             }
-            let strokeColor: Color = colorScheme == .dark
-                ? Color(red: 0.945, green: 0.961, blue: 0.976)
-                : Color(red: 0.067, green: 0.094, blue: 0.153)
-            var mark = Path()
-            mark.move(to: point(6.4, 7.1))
-            mark.addLine(to: point(15.9, 18))
-            mark.addLine(to: point(25.6, 7.1))
-            mark.move(to: point(15.9, 18))
-            mark.addLine(to: point(15.9, 25.4))
-            context.stroke(mark, with: .color(strokeColor), style: StrokeStyle(lineWidth: size.width * 0.105, lineCap: .round, lineJoin: .round))
-            var accent = Path()
-            accent.move(to: point(6.5, 14.8))
-            accent.addLine(to: point(11, 20))
-            context.stroke(accent, with: .color(strokeColor), style: StrokeStyle(lineWidth: size.width * 0.088, lineCap: .round))
+
+            // 1. Single-path bold Y silhouette (44px stroke equivalent, r=22, crisp 135° outer corners, zero seams)
+            let rMain: CGFloat = 22.0 * s
+            var mainY = Path()
+            mainY.move(to: pt(52.4, 73.6))
+            mainY.addArc(center: pt(68.0, 58.0), radius: rMain, startAngle: .degrees(135), endAngle: .degrees(315), clockwise: false)
+            mainY.addLine(to: pt(138.0, 96.8))
+            mainY.addLine(to: pt(192.4, 42.4))
+            mainY.addArc(center: pt(208.0, 58.0), radius: rMain, startAngle: .degrees(225), endAngle: .degrees(45), clockwise: false)
+            mainY.addLine(to: pt(160.0, 137.2))
+            mainY.addLine(to: pt(160.0, 208.0))
+            mainY.addArc(center: pt(138.0, 208.0), radius: rMain, startAngle: .degrees(0), endAngle: .degrees(180), clockwise: false)
+            mainY.addLine(to: pt(116.0, 137.2))
+            mainY.closeSubpath()
+
+            // 2. Single-path bold left-lower diagonal accent capsule (38px stroke equivalent, r=19, 21.2px clean gap)
+            let rAcc: CGFloat = 19.0 * s
+            var accentBar = Path()
+            accentBar.move(to: pt(59.4, 110.6))
+            accentBar.addLine(to: pt(93.4, 144.6))
+            accentBar.addArc(center: pt(80.0, 158.0), radius: rAcc, startAngle: .degrees(315), endAngle: .degrees(135), clockwise: false)
+            accentBar.addLine(to: pt(32.6, 137.4))
+            accentBar.addArc(center: pt(46.0, 124.0), radius: rAcc, startAngle: .degrees(135), endAngle: .degrees(315), clockwise: false)
+            accentBar.closeSubpath()
+
+            // Main Y Aurora gradient (Royal Blue -> Periwinkle -> Electric Violet)
+            let bodyGradient = Gradient(stops: [
+                .init(color: YGThemeColor.auroraRoyal, location: 0.0),
+                .init(color: YGThemeColor.auroraCobalt, location: 0.28),
+                .init(color: YGThemeColor.auroraPeriwinkle, location: 0.52),
+                .init(color: Color(red: 154.0 / 255.0, green: 114.0 / 255.0, blue: 242.0 / 255.0), location: 0.76),
+                .init(color: YGThemeColor.auroraViolet, location: 1.0),
+            ])
+            context.fill(
+                mainY,
+                with: .linearGradient(bodyGradient, startPoint: pt(48, 216), endPoint: pt(216, 48))
+            )
+
+            // Left accent Aurora royal-to-periwinkle gradient
+            let accentGradient = Gradient(stops: [
+                .init(color: YGThemeColor.auroraRoyal, location: 0.0),
+                .init(color: Color(red: 75.0 / 255.0, green: 124.0 / 255.0, blue: 232.0 / 255.0), location: 0.58),
+                .init(color: YGThemeColor.auroraPeriwinkle, location: 1.0),
+            ])
+            context.fill(
+                accentBar,
+                with: .linearGradient(accentGradient, startPoint: pt(34, 122), endPoint: pt(96, 170))
+            )
+
+            // Clipped internal violet stem depth + icy-blue/lavender ribbon highlight sheen (100% transparent exterior)
+            context.drawLayer { layer in
+                var combined = mainY
+                combined.addPath(accentBar)
+                layer.clip(to: combined)
+
+                let stemGlow = Gradient(stops: [
+                    .init(color: YGThemeColor.auroraViolet.opacity(0.0), location: 0.0),
+                    .init(color: Color(red: 155.0 / 255.0, green: 98.0 / 255.0, blue: 243.0 / 255.0).opacity(0.45), location: 0.52),
+                    .init(color: YGThemeColor.auroraViolet.opacity(0.88), location: 1.0),
+                ])
+                layer.fill(
+                    Path(CGRect(x: ox + 108 * s, y: oy + 120 * s, width: 60 * s, height: 114 * s)),
+                    with: .linearGradient(stemGlow, startPoint: pt(138, 120), endPoint: pt(138, 230))
+                )
+
+                let sheenGradient = Gradient(stops: [
+                    .init(color: YGThemeColor.auroraIce.opacity(0.70), location: 0.0),
+                    .init(color: YGThemeColor.auroraLavender.opacity(0.58), location: 0.46),
+                    .init(color: YGThemeColor.auroraOrchid.opacity(0.30), location: 1.0),
+                ])
+                var sheenV = Path()
+                sheenV.move(to: pt(64, 52))
+                sheenV.addLine(to: pt(136, 124))
+                sheenV.addLine(to: pt(204, 52))
+                layer.addFilter(.blur(radius: max(0.6, 3.6 * s)))
+                layer.stroke(
+                    sheenV,
+                    with: .linearGradient(sheenGradient, startPoint: pt(56, 54), endPoint: pt(206, 150)),
+                    style: StrokeStyle(lineWidth: 14.0 * s, lineCap: .round, lineJoin: .round)
+                )
+
+                var sheenStem = Path()
+                sheenStem.move(to: pt(134, 128))
+                sheenStem.addLine(to: pt(134, 204))
+                layer.stroke(
+                    sheenStem,
+                    with: .linearGradient(sheenGradient, startPoint: pt(134, 124), endPoint: pt(134, 210)),
+                    style: StrokeStyle(lineWidth: 11.0 * s, lineCap: .round)
+                )
+
+                var sheenAccent = Path()
+                sheenAccent.move(to: pt(43, 120))
+                sheenAccent.addLine(to: pt(77, 154))
+                let accentSheenGradient = Gradient(stops: [
+                    .init(color: YGThemeColor.auroraIce.opacity(0.66), location: 0.0),
+                    .init(color: YGThemeColor.auroraLavender.opacity(0.22), location: 1.0),
+                ])
+                layer.stroke(
+                    sheenAccent,
+                    with: .linearGradient(accentSheenGradient, startPoint: pt(42, 118), endPoint: pt(84, 158)),
+                    style: StrokeStyle(lineWidth: 11.0 * s, lineCap: .round)
+                )
+            }
         }
         .accessibilityLabel("意构加速")
     }
@@ -576,23 +668,27 @@ struct YGRegionFlag: View {
     let regionCode: String?
     let compact: Bool
 
+    @Environment(\.ygTheme) private var ygTheme
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
-        let radius: CGFloat = 3
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        if regionCode == "JP" {
-            shape.fill(.white)
-                .overlay(YGJapanFlagDot(diameter: compact ? 6.5 : 8.5))
-                .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
-        } else if let flag = YGRegion.flag(for: regionCode) {
-            shape.fill(.white)
-                .overlay {
-                    Text(flag)
-                        .font(.system(size: compact ? 14 : 18))
-                        .minimumScaleFactor(0.5)
-                        .lineLimit(1)
-                }
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+        let code = YGRegion.normalizedCode(regionCode)
+        let shape = RoundedRectangle(cornerRadius: compact ? 4 : 5, style: .continuous)
+        if let code, code != "OTHER" {
+            Text(code)
+                .font(.ygMono(compact ? 8.5 : 10, weight: .bold))
+                .foregroundStyle(colorScheme == .dark ? ygTheme.accentInk : Color.primary.opacity(0.78))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    shape
+                        .fill(colorScheme == .dark ? ygTheme.gradientStart.opacity(0.20) : YGGlassTokens.wellBackground)
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        colorScheme == .dark ? ygTheme.accent.opacity(0.36) : YGGlassTokens.hairline,
+                        lineWidth: 0.65
+                    )
+                )
         } else {
             Image(systemName: "globe")
                 .font(.system(size: compact ? 12 : 13))
@@ -1007,14 +1103,9 @@ struct VPNPanel: View {
 
     private var signedOutCard: some View {
         VStack(spacing: 7) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(ygTheme.accent.opacity(0.12))
-                    .frame(width: 38, height: 38)
-                YGLogo()
-                    .frame(width: 19, height: 19)
-            }
-            .padding(.bottom, 1)
+            YGLogo()
+                .frame(width: 34, height: 34)
+                .padding(.bottom, 1)
 
             Text("登录意构加速")
                 .font(.yg(13.5, weight: .semibold))
@@ -1030,17 +1121,9 @@ struct VPNPanel: View {
                 onOpenLogin?()
             } label: {
                 Text("登录账号")
-                    .font(.yg(12.5, weight: .semibold))
-                    .foregroundStyle(ygTheme.buttonText)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 30)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(ygTheme.accent)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YGProminentButtonStyle())
             .padding(.top, 4)
         }
         .padding(.horizontal, 10)
@@ -1117,9 +1200,8 @@ struct VPNPanel: View {
                     .truncationMode(.middle)
                     .help(titleText)
                 HStack(spacing: 5) {
-                    if state.showsProgress && !state.isConnected && !reduceMotion {
-                        ProgressView()
-                            .controlSize(.mini)
+                    if state.showsProgress && !state.isConnected {
+                        YGAuroraMiniSpinner(size: 10, lineWidth: 1.7)
                             .accessibilityHidden(true)
                     } else {
                         Circle()
@@ -1182,15 +1264,15 @@ struct VPNPanel: View {
         return HStack(spacing: 6) {
             popoverTakeoverCapsule(
                 icon: "network.badge.shield.half.filled",
-                title: "TUN 接管",
+                title: "Tun 虚拟网卡",
                 status: tunStatus,
                 active: tunOn,
                 live: state.tunActive,
                 busy: state.tunInstalling,
                 disabled: onQuickToggleTun == nil || state.tunInstalling || state.switchingID != nil || state.switchingSubscriptionID != nil,
                 help: state.tunHelperInstalled
-                    ? (tunOn ? "点击关闭 TUN 透明代理" : "点击一键开启 TUN 透明代理")
-                    : "点击授权安装后台服务并开启 TUN 透明代理"
+                    ? (tunOn ? "点击关闭 Tun 虚拟网卡" : "点击一键开启 Tun 虚拟网卡")
+                    : "点击授权安装后台服务并开启 Tun 虚拟网卡"
             ) {
                 onQuickToggleTun?()
             }

@@ -19,6 +19,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func init() {
+	platformProcessStartTime = darwinProcessStartTime
+}
+
+func darwinProcessStartTime(pid int) (int64, int64, bool) {
+	if pid <= 0 {
+		return 0, 0, false
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil {
+		return 0, 0, false
+	}
+	return kp.Proc.P_starttime.Sec, int64(kp.Proc.P_starttime.Usec), true
+}
+
 func peerCredentialsFromConn(conn *net.UnixConn) (peerCredentials, error) {
 	if conn == nil {
 		return peerCredentials{}, errors.New("nil unix connection")

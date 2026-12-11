@@ -1,7 +1,9 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 enum YGThemeColor: String, CaseIterable, Identifiable {
+    case aurora
     case blue
     case graphite
     case teal
@@ -11,8 +13,18 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Exact Aurora ribbon spectrum sampled from brand gradient reference.
+    static let auroraRoyal = Color(red: 54.0 / 255.0, green: 100.0 / 255.0, blue: 223.0 / 255.0)
+    static let auroraCobalt = Color(red: 65.0 / 255.0, green: 112.0 / 255.0, blue: 227.0 / 255.0)
+    static let auroraPeriwinkle = Color(red: 111.0 / 255.0, green: 123.0 / 255.0, blue: 223.0 / 255.0)
+    static let auroraIce = Color(red: 130.0 / 255.0, green: 175.0 / 255.0, blue: 241.0 / 255.0)
+    static let auroraLavender = Color(red: 199.0 / 255.0, green: 175.0 / 255.0, blue: 248.0 / 255.0)
+    static let auroraOrchid = Color(red: 193.0 / 255.0, green: 148.0 / 255.0, blue: 248.0 / 255.0)
+    static let auroraViolet = Color(red: 163.0 / 255.0, green: 91.0 / 255.0, blue: 244.0 / 255.0)
+
     var title: String {
         switch self {
+        case .aurora: return "极光紫"
         case .blue: return "海湾蓝"
         case .graphite: return "石墨灰"
         case .teal: return "青瓷绿"
@@ -23,6 +35,7 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
     }
 
     private static let accentMap: [YGThemeColor: Color] = [
+        .aurora: YGPalette.adaptive(light: (54.0 / 255.0, 100.0 / 255.0, 223.0 / 255.0), dark: (125.0 / 255.0, 155.0 / 255.0, 1.00)),
         .blue: YGPalette.adaptive(light: (0.00, 0.40, 0.84), dark: (0.23, 0.58, 1.00)),
         .graphite: YGPalette.adaptive(light: (0.15, 0.15, 0.17), dark: (0.89, 0.89, 0.91)),
         .teal: YGPalette.adaptive(light: (0.06, 0.46, 0.43), dark: (0.18, 0.83, 0.75)),
@@ -32,6 +45,7 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
     ]
 
     private static let accentInkMap: [YGThemeColor: Color] = [
+        .aurora: YGPalette.adaptive(light: (41.0 / 255.0, 78.0 / 255.0, 194.0 / 255.0), dark: (180.0 / 255.0, 200.0 / 255.0, 1.00)),
         .blue: YGPalette.adaptive(light: (0.00, 0.33, 0.72), dark: (0.42, 0.69, 1.00)),
         .graphite: YGPalette.adaptive(light: (0.09, 0.09, 0.11), dark: (0.96, 0.96, 0.96)),
         .teal: YGPalette.adaptive(light: (0.05, 0.39, 0.36), dark: (0.37, 0.92, 0.83)),
@@ -41,6 +55,7 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
     ]
 
     private static let buttonTextMap: [YGThemeColor: Color] = [
+        .aurora: .white,
         .blue: .white,
         .graphite: YGPalette.adaptive(light: (1.00, 1.00, 1.00), dark: (0.07, 0.09, 0.15)),
         .teal: .white,
@@ -50,19 +65,95 @@ enum YGThemeColor: String, CaseIterable, Identifiable {
     ]
 
     var accent: Color {
-        Self.accentMap[self] ?? Self.accentMap[.blue] ?? .accentColor
+        Self.accentMap[self] ?? Self.accentMap[.aurora] ?? .accentColor
     }
 
     /// High-contrast text/icon ink for selected states, keeping >= 4.5:1 on both light and dark glass.
     var accentInk: Color {
-        Self.accentInkMap[self] ?? Self.accentInkMap[.blue] ?? .accentColor
+        Self.accentInkMap[self] ?? Self.accentInkMap[.aurora] ?? .accentColor
     }
 
     var buttonText: Color {
         Self.buttonTextMap[self] ?? .white
     }
 
+    var gradientStart: Color {
+        switch self {
+        case .aurora: return Self.auroraRoyal
+        case .blue: return Color(red: 0.00, green: 0.40, blue: 0.84)
+        case .graphite: return YGPalette.adaptive(light: (0.16, 0.18, 0.23), dark: (0.76, 0.78, 0.84))
+        case .teal: return Color(red: 0.06, green: 0.46, blue: 0.43)
+        case .indigo: return Color(red: 0.31, green: 0.27, blue: 0.90)
+        case .amber: return Color(red: 0.76, green: 0.34, blue: 0.04)
+        case .rose: return Color(red: 0.75, green: 0.07, blue: 0.24)
+        }
+    }
+
+    var gradientMid: Color {
+        switch self {
+        case .aurora: return Self.auroraPeriwinkle
+        case .blue: return Color(red: 0.11, green: 0.50, blue: 0.94)
+        case .graphite: return YGPalette.adaptive(light: (0.28, 0.31, 0.38), dark: (0.86, 0.88, 0.92))
+        case .teal: return Color(red: 0.10, green: 0.60, blue: 0.56)
+        case .indigo: return Color(red: 0.41, green: 0.39, blue: 0.95)
+        case .amber: return Color(red: 0.87, green: 0.45, blue: 0.13)
+        case .rose: return Color(red: 0.87, green: 0.23, blue: 0.39)
+        }
+    }
+
+    var gradientEnd: Color {
+        switch self {
+        case .aurora: return Self.auroraViolet
+        case .blue: return Color(red: 0.23, green: 0.61, blue: 1.00)
+        case .graphite: return YGPalette.adaptive(light: (0.40, 0.44, 0.52), dark: (0.94, 0.95, 0.98))
+        case .teal: return Color(red: 0.18, green: 0.83, blue: 0.75)
+        case .indigo: return Color(red: 0.51, green: 0.55, blue: 0.97)
+        case .amber: return Color(red: 0.98, green: 0.57, blue: 0.24)
+        case .rose: return Color(red: 0.98, green: 0.44, blue: 0.52)
+        }
+    }
+
+    var accentGradient: LinearGradient {
+        LinearGradient(
+            colors: [gradientStart, gradientMid, gradientEnd],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var barGradient: LinearGradient {
+        LinearGradient(
+            colors: self == .aurora
+                ? [Self.auroraRoyal, Self.auroraIce, Self.auroraViolet]
+                : [gradientStart, gradientMid, gradientEnd],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+    }
+
+    var softGradient: LinearGradient {
+        LinearGradient(
+            colors: [gradientStart.opacity(0.16), gradientEnd.opacity(0.13)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    /// Electric blue-violet halo spectrum used when connecting / active.
+    var electricHaloColors: [Color] {
+        switch self {
+        case .aurora:
+            return [Self.auroraRoyal, Self.auroraIce, Self.auroraLavender, Self.auroraViolet, Self.auroraRoyal]
+        default:
+            return [gradientStart, gradientEnd, Self.auroraIce.opacity(0.85), gradientEnd, gradientStart]
+        }
+    }
+
     var swatch: Color { accent }
+
+    var swatchStyle: AnyShapeStyle {
+        self == .aurora ? AnyShapeStyle(accentGradient) : AnyShapeStyle(accent)
+    }
 }
 
 enum YGAppearanceMode: String, CaseIterable, Identifiable {
@@ -120,10 +211,23 @@ enum YGThemeStore {
     static let colorKey = "ygThemeColor"
     static let appearanceKey = "ygAppearanceMode"
     static let selectionInkKey = "ygSelectionInk"
+    private static let auroraMigrationKey = "ygAuroraDefaultMigratedV1"
+
+    /// One-time gentle upgrade so fresh launches and users still on the previous default blue land on Aurora.
+    static func migrateDefaultToAuroraIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: auroraMigrationKey) else { return }
+        defaults.set(true, forKey: auroraMigrationKey)
+        let existing = defaults.string(forKey: colorKey)
+        if existing == nil || existing == YGThemeColor.blue.rawValue {
+            defaults.set(YGThemeColor.aurora.rawValue, forKey: colorKey)
+        }
+    }
 
     static var currentColor: YGThemeColor {
-        let raw = UserDefaults.standard.string(forKey: colorKey) ?? YGThemeColor.blue.rawValue
-        return YGThemeColor(rawValue: raw) ?? .blue
+        migrateDefaultToAuroraIfNeeded()
+        let raw = UserDefaults.standard.string(forKey: colorKey) ?? YGThemeColor.aurora.rawValue
+        return YGThemeColor(rawValue: raw) ?? .aurora
     }
 
     static var currentAppearance: YGAppearanceMode {
@@ -196,7 +300,7 @@ enum YGThemeStore {
 }
 
 private struct YGThemeEnvironmentKey: EnvironmentKey {
-    static let defaultValue: YGThemeColor = .blue
+    static let defaultValue: YGThemeColor = .aurora
 }
 
 /// Color used for selected text/icons (sidebar row, segmented option, selected node name).
@@ -209,7 +313,7 @@ enum YGSelectionInk: String, CaseIterable, Identifiable {
 }
 
 private struct YGSelectedInkKey: EnvironmentKey {
-    static let defaultValue: Color = YGThemeColor.blue.accentInk
+    static let defaultValue: Color = YGThemeColor.aurora.accentInk
 }
 
 extension EnvironmentValues {
@@ -299,35 +403,25 @@ private enum YGFontCache {
 
 extension NSFont {
     static func yg(_ size: CGFloat, weight: Font.Weight = .regular, monospaced: Bool = false) -> NSFont {
-        let latin: String
         let nsWeight: NSFont.Weight
         switch weight {
         case .ultraLight:
-            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
             nsWeight = .ultraLight
         case .thin:
-            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
             nsWeight = .thin
         case .light:
-            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Light"
             nsWeight = .light
         case .medium:
-            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Medium"
             nsWeight = .medium
         case .semibold:
-            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
             nsWeight = .semibold
         case .bold:
-            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
             nsWeight = .bold
         case .heavy:
-            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
             nsWeight = .heavy
         case .black:
-            latin = monospaced ? "UbuntuMono-Bold" : "Ubuntu-Bold"
             nsWeight = .black
         default:
-            latin = monospaced ? "UbuntuMono-Regular" : "Ubuntu-Regular"
             nsWeight = .regular
         }
 
@@ -338,29 +432,29 @@ extension NSFont {
         )
 
         return YGFontCache.font(for: key) {
-            let fallbackFont: NSFont = monospaced
-                ? .monospacedSystemFont(ofSize: size, weight: nsWeight)
-                : .systemFont(ofSize: size, weight: nsWeight)
-
-            guard let ubuntuBase = NSFont(name: latin, size: size) else {
-                return fallbackFont
+            // Native SF Pro Rounded (automatically cascades to PingFang UI SC for Chinese glyphs).
+            let systemFont = NSFont.systemFont(ofSize: size, weight: nsWeight)
+            var descriptor = systemFont.fontDescriptor.withDesign(.rounded) ?? systemFont.fontDescriptor
+            if monospaced {
+                descriptor = descriptor.addingAttributes([
+                    .featureSettings: [[
+                        NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                        NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector
+                    ]]
+                ])
             }
-            // Prefer Ubuntu for Latin/digits and cascade directly to the macOS default system font for missing glyphs.
-            let descriptor = ubuntuBase.fontDescriptor.addingAttributes([
-                .cascadeList: [fallbackFont.fontDescriptor]
-            ])
-            return NSFont(descriptor: descriptor, size: size) ?? fallbackFont
+            return NSFont(descriptor: descriptor, size: size) ?? systemFont
         }
     }
 }
 
 extension Font {
     static func yg(_ size: CGFloat, weight: Weight = .regular) -> Font {
-        Font(NSFont.yg(size, weight: weight))
+        .system(size: size, weight: weight, design: .rounded)
     }
 
     static func ygMono(_ size: CGFloat, weight: Weight = .regular) -> Font {
-        Font(NSFont.yg(size, weight: weight, monospaced: true))
+        .system(size: size, weight: weight, design: .rounded).monospacedDigit()
     }
 }
 
@@ -389,60 +483,64 @@ enum YGMotion {
 
 enum YGGlassTokens {
     static let canvasBackground = YGPalette.adaptive(
-        light: (0.955, 0.962, 0.975, 1.0),
-        dark: (0.086, 0.098, 0.125, 1.0)
+        light: (0.953, 0.965, 0.988, 1.0),
+        dark: (0.047, 0.059, 0.098, 1.0)
     )
     static let sidebarBackground = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 0.72),
-        dark: (0.133, 0.149, 0.188, 0.72)
+        light: (1.0, 1.0, 1.0, 0.76),
+        dark: (0.086, 0.106, 0.169, 0.78)
     )
     static let sidebarMaterialTint = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 0.42),
-        dark: (0.110, 0.125, 0.160, 0.46)
+        light: (1.0, 1.0, 1.0, 0.46),
+        dark: (0.082, 0.102, 0.160, 0.50)
     )
     static let sidebarOpaqueBackground = YGPalette.adaptive(
-        light: (0.965, 0.970, 0.980, 1.0),
-        dark: (0.118, 0.133, 0.169, 1.0)
+        light: (0.962, 0.971, 0.990, 1.0),
+        dark: (0.075, 0.092, 0.145, 1.0)
     )
     static let cardBackground = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark: (0.133, 0.149, 0.188, 1.0)
+        light: (1.0, 1.0, 1.0, 0.88),
+        dark: (0.088, 0.108, 0.172, 0.86)
+    )
+    static let cardSolidBackground = YGPalette.adaptive(
+        light: (1.0, 1.0, 1.0, 0.97),
+        dark: (0.114, 0.138, 0.216, 0.95)
     )
     static let insetCardBackground = YGPalette.adaptive(
-        light: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.038),
-        dark: (1.0, 1.0, 1.0, 0.055)
+        light: (54.0 / 255.0, 100.0 / 255.0, 223.0 / 255.0, 0.042),
+        dark: (130.0 / 255.0, 175.0 / 255.0, 241.0 / 255.0, 0.062)
     )
     static let insetCardHoverBackground = YGPalette.adaptive(
-        light: (15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.068),
-        dark: (1.0, 1.0, 1.0, 0.09)
+        light: (54.0 / 255.0, 100.0 / 255.0, 223.0 / 255.0, 0.082),
+        dark: (199.0 / 255.0, 175.0 / 255.0, 248.0 / 255.0, 0.105)
     )
     static let wellBackground = YGPalette.adaptive(
-        light: (0.059, 0.090, 0.165, 0.05),
-        dark: (1.0, 1.0, 1.0, 0.07)
+        light: (0.067, 0.090, 0.157, 0.055),
+        dark: (1.0, 1.0, 1.0, 0.08)
     )
     static let segmentedActiveBackground = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark: (1.0, 1.0, 1.0, 0.14)
+        light: (1.0, 1.0, 1.0, 0.98),
+        dark: (0.155, 0.188, 0.290, 0.96)
     )
     static let subbarBackground = YGPalette.adaptive(
-        light: (0.059, 0.090, 0.165, 0.022),
-        dark: (1.0, 1.0, 1.0, 0.03)
+        light: (0.067, 0.090, 0.157, 0.028),
+        dark: (1.0, 1.0, 1.0, 0.04)
     )
     static let hairline = YGPalette.adaptive(
-        light: (0.059, 0.090, 0.165, 0.085),
-        dark: (1.0, 1.0, 1.0, 0.10)
+        light: (0.063, 0.090, 0.153, 0.088),
+        dark: (199.0 / 255.0, 175.0 / 255.0, 248.0 / 255.0, 0.15)
     )
     static let hairlineSubtle = YGPalette.adaptive(
-        light: (0.059, 0.090, 0.165, 0.06),
-        dark: (1.0, 1.0, 1.0, 0.07)
+        light: (0.063, 0.090, 0.153, 0.058),
+        dark: (1.0, 1.0, 1.0, 0.078)
     )
     static let specularHighlight = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 0.90),
-        dark: (1.0, 1.0, 1.0, 0.10)
+        light: (1.0, 1.0, 1.0, 0.94),
+        dark: (199.0 / 255.0, 175.0 / 255.0, 248.0 / 255.0, 0.22)
     )
     static let windowRim = YGPalette.adaptive(
-        light: (1.0, 1.0, 1.0, 0.72),
-        dark: (1.0, 1.0, 1.0, 0.14)
+        light: (1.0, 1.0, 1.0, 0.78),
+        dark: (199.0 / 255.0, 175.0 / 255.0, 248.0 / 255.0, 0.18)
     )
     static let logoInk = YGPalette.adaptive(
         light: (0.067, 0.094, 0.153),
@@ -507,23 +605,37 @@ private struct WindowAppearanceSync: NSViewRepresentable {
 /// Apply theme, color scheme, accent tint, and the default text font across a window or popover.
 struct YGWindowSurface: ViewModifier {
     var radius: CGFloat = 0
-    @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.blue.rawValue
+    @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.aurora.rawValue
     @AppStorage(YGThemeStore.appearanceKey) private var appearanceRaw: String = YGAppearanceMode.system.rawValue
     @AppStorage(YGThemeStore.selectionInkKey) private var selectionInkRaw: String = YGSelectionInk.accent.rawValue
+    @Environment(\.colorScheme) private var colorScheme
 
-    private var themeColor: YGThemeColor { YGThemeColor(rawValue: themeRaw) ?? .blue }
+    private var themeColor: YGThemeColor { YGThemeColor(rawValue: themeRaw) ?? .aurora }
     private var appearanceMode: YGAppearanceMode { YGAppearanceMode(rawValue: appearanceRaw) ?? .system }
 
     func body(content: Content) -> some View {
         let outerShape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let glowAlpha: Double = colorScheme == .dark ? 0.14 : 0.09
         content
             .font(.yg(12.5))
             .background {
                 ZStack {
                     WindowAppearanceSync(mode: appearanceMode)
                     YGGlassTokens.canvasBackground
-                        .clipShape(outerShape)
+                    RadialGradient(
+                        colors: [themeColor.gradientStart.opacity(glowAlpha), .clear],
+                        center: UnitPoint(x: 0.08, y: 0.0),
+                        startRadius: 20,
+                        endRadius: 420
+                    )
+                    RadialGradient(
+                        colors: [themeColor.gradientEnd.opacity(glowAlpha * 0.92), .clear],
+                        center: UnitPoint(x: 0.94, y: 0.04),
+                        startRadius: 20,
+                        endRadius: 400
+                    )
                 }
+                .clipShape(outerShape)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
@@ -544,8 +656,235 @@ struct YGWindowSurface: ViewModifier {
             .tint(themeColor.accent)
             .environment(\.ygTheme, themeColor)
             .environment(\.ygSelectedInk, selectionInkRaw == YGSelectionInk.label.rawValue ? Color.primary : themeColor.accentInk)
-            .onAppear { YGThemeStore.applyAppearance(appearanceMode) }
+            .onAppear {
+                YGThemeStore.migrateDefaultToAuroraIfNeeded()
+                YGThemeStore.applyAppearance(appearanceMode)
+            }
             .onChange(of: appearanceRaw) { _ in YGThemeStore.applyAppearance(appearanceMode) }
+    }
+}
+
+/// Flat translucent glass and electric aurora gradient surface.
+enum YGAuroraSurfaceStyle {
+    case accent
+    case elevated
+    case tinted
+}
+
+struct YGAuroraSurface<S: InsettableShape>: View {
+    let shape: S
+    let style: YGAuroraSurfaceStyle
+    let theme: YGThemeColor
+    var hovering: Bool = false
+    var pressed: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let shadowRadius: CGFloat = pressed ? 2.5 : (style == .accent ? 6.0 : 4.5)
+        let shadowY: CGFloat = pressed ? 1.0 : 2.0
+
+        ZStack {
+            switch style {
+            case .accent:
+                shape
+                    .fill(theme.accentGradient)
+                    .shadow(
+                        color: theme.gradientStart.opacity(dark ? (pressed ? 0.22 : 0.34) : (pressed ? 0.14 : 0.22)),
+                        radius: shadowRadius,
+                        y: shadowY
+                    )
+            case .elevated:
+                shape
+                    .fill(YGGlassTokens.cardBackground)
+                    .shadow(
+                        color: Color.black.opacity(dark ? (pressed ? 0.14 : 0.22) : (pressed ? 0.025 : 0.045)),
+                        radius: shadowRadius,
+                        y: shadowY
+                    )
+            case .tinted:
+                shape
+                    .fill(YGGlassTokens.cardBackground)
+                    .shadow(
+                        color: theme.gradientStart.opacity(dark ? (pressed ? 0.12 : 0.18) : (pressed ? 0.05 : 0.09)),
+                        radius: shadowRadius,
+                        y: shadowY
+                    )
+                shape
+                    .fill(theme.softGradient)
+            }
+
+            if hovering || pressed {
+                shape.fill(interactionOverlay(dark: dark))
+            }
+
+            shape
+                .strokeBorder(
+                    outerStrokeColor(dark: dark),
+                    lineWidth: contrast == .increased ? 1.2 : (style == .tinted ? 0.9 : 0.75)
+                )
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func interactionOverlay(dark: Bool) -> Color {
+        if pressed {
+            return Color.black.opacity(style == .accent ? 0.12 : (dark ? 0.14 : 0.06))
+        }
+        switch style {
+        case .accent:
+            return Color.white.opacity(0.10)
+        case .elevated, .tinted:
+            return Color.white.opacity(dark ? 0.06 : 0.32)
+        }
+    }
+
+    private func outerStrokeColor(dark: Bool) -> Color {
+        if contrast == .increased {
+            return .primary
+        }
+        switch style {
+        case .accent:
+            return theme == .aurora
+                ? YGThemeColor.auroraLavender.opacity(dark ? 0.34 : 0.32)
+                : Color.white.opacity(dark ? 0.22 : 0.20)
+        case .elevated:
+            return YGGlassTokens.hairline
+        case .tinted:
+            return theme.accent.opacity(dark ? 0.52 : 0.40)
+        }
+    }
+}
+
+/// Animated electric blue-violet ring border for connecting, success burst, and live connected states.
+struct YGElectricAuraBorder<S: InsettableShape>: View {
+    let shape: S
+    let active: Bool
+    let busy: Bool
+    let connected: Bool
+    let theme: YGThemeColor
+    var lineWidth: CGFloat = 1.6
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var successPulse = false
+
+    var body: some View {
+        ZStack {
+            if active {
+                if reduceMotion {
+                    staticElectricBorder
+                } else {
+                    TimelineView(.animation(minimumInterval: busy ? 1.0 / 60.0 : 1.0 / 30.0)) { timeline in
+                        let t = timeline.date.timeIntervalSinceReferenceDate
+                        let period: Double = busy ? 1.35 : 5.2
+                        let angle = Angle.degrees((t / period).truncatingRemainder(dividingBy: 1.0) * 360.0)
+                        let breathe = busy ? 0.92 : (0.52 + 0.18 * sin(t * 2.1))
+
+                        ZStack {
+                            // Outer soft neon bloom
+                            shape
+                                .strokeBorder(
+                                    AngularGradient(
+                                        colors: theme.electricHaloColors,
+                                        center: .center,
+                                        angle: angle
+                                    ),
+                                    lineWidth: lineWidth + (busy ? 1.8 : 0.9)
+                                )
+                                .blur(radius: busy ? 5.5 : 3.5)
+                                .opacity(colorScheme == .dark ? breathe * 0.72 : breathe * 0.42)
+
+                            // Crisp core electric stroke
+                            shape
+                                .strokeBorder(
+                                    AngularGradient(
+                                        colors: theme.electricHaloColors,
+                                        center: .center,
+                                        angle: angle
+                                    ),
+                                    lineWidth: busy ? lineWidth + 0.35 : lineWidth
+                                )
+                                .opacity(busy ? 0.96 : (colorScheme == .dark ? 0.72 : 0.56))
+                        }
+                    }
+                }
+            }
+
+            // One-shot outward aurora shimmer when connection succeeds
+            if successPulse && !reduceMotion {
+                shape
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [YGThemeColor.auroraIce, YGThemeColor.auroraLavender, YGThemeColor.auroraViolet],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 2.2
+                    )
+                    .scaleEffect(successPulse ? 1.035 : 1.0)
+                    .opacity(successPulse ? 0.0 : 0.85)
+                    .blur(radius: 2)
+            }
+        }
+        .onChange(of: connected) { isNowConnected in
+            guard isNowConnected, !reduceMotion else { return }
+            successPulse = false
+            withAnimation(.easeOut(duration: 0.75)) {
+                successPulse = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.78) {
+                successPulse = false
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var staticElectricBorder: some View {
+        shape
+            .strokeBorder(
+                LinearGradient(
+                    colors: [YGThemeColor.auroraRoyal, YGThemeColor.auroraIce, YGThemeColor.auroraViolet],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: lineWidth
+            )
+            .opacity(busy ? 0.9 : 0.65)
+    }
+}
+
+/// Pure SwiftUI high-contrast mini spinner that never turns dark/invisible under custom dark window appearances.
+struct YGAuroraMiniSpinner: View {
+    var size: CGFloat = 13
+    var lineWidth: CGFloat = 2.0
+
+    @Environment(\.ygTheme) private var ygTheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion {
+            arc
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { tick in
+                let turns = tick.date.timeIntervalSinceReferenceDate / 0.85
+                arc.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1.0) * 360.0))
+            }
+        }
+    }
+
+    private var arc: some View {
+        Circle()
+            .trim(from: 0.08, to: 0.78)
+            .stroke(
+                ygTheme.barGradient,
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+            )
+            .frame(width: size, height: size)
     }
 }
 
@@ -553,6 +892,7 @@ struct YGCard: ViewModifier {
     var radius: CGFloat = 10
     var selected: Bool = false
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.insideYGGlass) private var nested
     @Environment(\.ygTheme) private var ygTheme
@@ -564,32 +904,45 @@ struct YGCard: ViewModifier {
             if contrast == .increased {
                 return Color.primary.opacity(selected ? 0.85 : 0.45)
             }
-            return selected ? ygTheme.accent.opacity(0.45) : YGGlassTokens.hairline
+            return selected ? ygTheme.accent.opacity(colorScheme == .dark ? 0.52 : 0.40) : YGGlassTokens.hairline
         }()
 
         content
             .background {
                 if selected {
-                    shape.fill(
-                        LinearGradient(
-                            colors: [ygTheme.accent.opacity(0.12), ygTheme.accent.opacity(0.05)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .background(YGGlassTokens.cardBackground, in: shape)
+                    YGAuroraSurface(shape: shape, style: .tinted, theme: ygTheme)
                 } else {
-                    shape.fill(YGGlassTokens.cardBackground)
+                    shape
+                        .fill(YGGlassTokens.cardBackground)
+                        .shadow(
+                            color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.045),
+                            radius: colorScheme == .dark ? 8 : 5,
+                            y: 2
+                        )
                 }
             }
             .environment(\.insideYGGlass, true)
             .overlay {
-                shape.strokeBorder(
-                    borderColor,
-                    lineWidth: contrast == .increased ? 1.1 : (selected ? 1.0 : 0.75)
-                )
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+                if !selected {
+                    shape
+                        .inset(by: 0.6)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [YGGlassTokens.specularHighlight, .clear],
+                                startPoint: .top,
+                                endPoint: .center
+                            ),
+                            lineWidth: 0.75
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    shape.strokeBorder(
+                        borderColor,
+                        lineWidth: contrast == .increased ? 1.1 : 0.75
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
             }
     }
 }
@@ -641,15 +994,24 @@ struct YGSwitchStyle: ToggleStyle {
         } label: {
             ZStack(alignment: on ? .trailing : .leading) {
                 Capsule()
-                    .fill(on ? ygTheme.accent : offTrack)
+                    .fill(on ? AnyShapeStyle(ygTheme.accentGradient) : AnyShapeStyle(offTrack))
                     .overlay(
                         Capsule()
-                            .strokeBorder(on ? Color.black.opacity(0.08) : YGGlassTokens.hairline, lineWidth: 0.5)
+                            .strokeBorder(on ? Color.white.opacity(0.22) : YGGlassTokens.hairline, lineWidth: 0.6)
+                    )
+                    .shadow(
+                        color: on ? ygTheme.gradientStart.opacity(0.26) : .clear,
+                        radius: 4,
+                        y: 1.5
                     )
                 Circle()
                     .fill(knobFill)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.5), lineWidth: 0.5)
+                    )
                     .frame(width: knob, height: knob)
-                    .shadow(color: .black.opacity(0.16), radius: 1.5, y: 0.8)
+                    .shadow(color: .black.opacity(0.22), radius: 1.8, y: 1.0)
                     .padding(inset)
             }
             .frame(width: width, height: height)
@@ -665,7 +1027,7 @@ struct YGSwitchStyle: ToggleStyle {
     }
 }
 
-/// Accent-tinted primary action button that honors `ygTheme.accent` and the app font.
+/// Accent-tinted primary action button that honors `ygTheme` and the app font.
 struct YGProminentButtonStyle: ButtonStyle {
     var compact: Bool = false
 
@@ -675,22 +1037,24 @@ struct YGProminentButtonStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let radius: CGFloat = compact ? 6 : 8
+        let radius: CGFloat = compact ? 7 : 9
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let pressed = isEnabled && configuration.isPressed
         configuration.label
-            .font(.yg(compact ? 12 : 12.5, weight: .medium))
+            .font(.yg(compact ? 12 : 12.5, weight: .semibold))
             .foregroundStyle(ygTheme.buttonText)
             .padding(.horizontal, compact ? 12 : 16)
-            .frame(height: compact ? 24 : 28)
+            .frame(height: compact ? 25 : 29)
             .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(ygTheme.accent)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(Color.black.opacity(pressed ? 0.14 : (hovering ? 0.06 : 0)))
-                    )
+                YGAuroraSurface(
+                    shape: shape,
+                    style: .accent,
+                    theme: ygTheme,
+                    hovering: hovering && isEnabled,
+                    pressed: pressed
+                )
             )
-            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .scaleEffect(pressed && !reduceMotion ? 0.982 : 1)
             .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
             .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
@@ -727,31 +1091,29 @@ struct YGSidebarRowStyle: ButtonStyle {
     }
 }
 
-/// Subtle hover & press feedback for toolbar capsule buttons (refresh, measure, add, copy).
+/// Subtle glass hover & press feedback for toolbar capsule buttons (refresh, measure, add, copy).
 struct YGCapsuleButtonStyle: ButtonStyle {
     var circular: Bool = false
 
+    @Environment(\.ygTheme) private var ygTheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = isEnabled && configuration.isPressed
-        let fill: Color = {
-            guard isEnabled else { return .clear }
-            if pressed { return YGGlassTokens.wellBackground.opacity(1.4) }
-            if hovering { return YGGlassTokens.wellBackground.opacity(0.85) }
-            return .clear
-        }()
+        let activeHover = isEnabled && hovering
         configuration.label
             .background {
-                if circular {
-                    Circle().fill(fill)
-                } else {
-                    Capsule().fill(fill)
+                if activeHover || pressed {
+                    if circular {
+                        YGAuroraSurface(shape: Circle(), style: .elevated, theme: ygTheme, hovering: activeHover, pressed: pressed)
+                    } else {
+                        YGAuroraSurface(shape: Capsule(), style: .elevated, theme: ygTheme, hovering: activeHover, pressed: pressed)
+                    }
                 }
             }
-            .scaleEffect(pressed && !reduceMotion ? 0.97 : 1)
+            .scaleEffect(pressed && !reduceMotion ? 0.975 : 1)
             .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
             .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
             .onHover { hovering = $0 }
@@ -853,12 +1215,13 @@ struct YGMenuPicker<Option, ID: Hashable>: View {
             .frame(height: 26)
             .frame(maxWidth: expandWidth ? .infinity : nil, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hovering ? YGGlassTokens.wellBackground : YGGlassTokens.subbarBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75)
-                    )
+                YGAuroraSurface(
+                    shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                    style: .elevated,
+                    theme: ygTheme,
+                    hovering: hovering && isEnabled,
+                    pressed: false
+                )
             )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
@@ -893,7 +1256,7 @@ struct YGMenuPicker<Option, ID: Hashable>: View {
 }
 
 struct YGThemeSettingsView: View {
-    @AppStorage(YGThemeStore.colorKey) private var colorRaw: String = YGThemeColor.blue.rawValue
+    @AppStorage(YGThemeStore.colorKey) private var colorRaw: String = YGThemeColor.aurora.rawValue
     @AppStorage(YGThemeStore.appearanceKey) private var appearanceRaw: String = YGAppearanceMode.system.rawValue
     @AppStorage(YGThemeStore.selectionInkKey) private var selectionInkRaw: String = YGSelectionInk.accent.rawValue
     @Environment(\.ygTheme) private var ygTheme
@@ -923,21 +1286,40 @@ struct YGThemeSettingsView: View {
                     let selected = item == ygTheme
                     Button { colorRaw = item.rawValue } label: {
                         Circle()
-                            .fill(item.swatch)
-                            .frame(width: 18, height: 18)
-                            .overlay(Circle().strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5))
-                            .overlay(Circle().fill(item.buttonText).frame(width: 6, height: 6).opacity(selected ? 1 : 0))
+                            .fill(item.swatchStyle)
+                            .frame(width: 20, height: 20)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.white.opacity(0.32), lineWidth: 0.75)
+                            )
+                            .overlay(
+                                Circle()
+                                    .fill(item.buttonText)
+                                    .frame(width: 6, height: 6)
+                                    .opacity(selected ? 1 : 0)
+                            )
+                            .padding(2)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(item.swatchStyle, lineWidth: 1.6)
+                                    .opacity(selected ? 1 : 0)
+                            )
+                            .shadow(
+                                color: selected ? item.gradientStart.opacity(0.35) : .black.opacity(0.12),
+                                radius: selected ? 4 : 1.5,
+                                y: 1
+                            )
                             .contentShape(Circle())
                     }
                     .buttonStyle(YGSelectableCardButtonStyle(scale: 0.92))
-                    .help(item.title)
+                    .help(item == .aurora ? "\(item.title)（默认）" : item.title)
                     .accessibilityLabel(item.title)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 Text(ygTheme.title)
-                    .font(.yg(11.5))
+                    .font(.yg(11.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 46, alignment: .leading)
+                    .frame(width: 48, alignment: .leading)
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 42)
@@ -977,7 +1359,11 @@ struct YGThemeSettingsView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.black.opacity(0.18), lineWidth: 0.5))
                     .padding(3)
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(ygTheme.accent, lineWidth: 2.5).opacity(selected ? 1 : 0))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(ygTheme.accentGradient, lineWidth: 2.5)
+                            .opacity(selected ? 1 : 0)
+                    )
                 Text(mode == .system ? "自动" : mode.title)
                     .font(.yg(11.5, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.secondary)

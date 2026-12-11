@@ -127,9 +127,10 @@ enum YGAppUpdateError: LocalizedError {
 
 // MARK: - Streaming DMG Downloader with Progress
 
-private final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let onProgress: (Int64, Int64) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
+    private var pendingResult: Result<URL, Error>?
     private let destinationURL: URL
     private var finished = false
     private let lock = NSLock()
@@ -142,10 +143,25 @@ private final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate 
         self.onProgress = onProgress
     }
 
-    func setContinuation(_ continuation: CheckedContinuation<URL, Error>) {
+    /// Registers the continuation atomically. Returns `false` if already finished/cancelled
+    /// (in which case the continuation is immediately resumed with the stored result).
+    @discardableResult
+    func setContinuation(_ continuation: CheckedContinuation<URL, Error>) -> Bool {
         lock.lock()
+        if finished {
+            let result = pendingResult ?? .failure(CancellationError())
+            pendingResult = nil
+            lock.unlock()
+            continuation.resume(with: result)
+            return false
+        }
         self.continuation = continuation
         lock.unlock()
+        return true
+    }
+
+    func cancel() {
+        complete(.failure(CancellationError()))
     }
 
     private func complete(_ result: Result<URL, Error>) {
@@ -157,8 +173,15 @@ private final class YGDMGDownloadDelegate: NSObject, URLSessionDownloadDelegate 
         finished = true
         let cont = continuation
         continuation = nil
+        if cont == nil {
+            pendingResult = result
+        }
         lock.unlock()
         cont?.resume(with: result)
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        complete(.failure(error ?? CancellationError()))
     }
 
     func urlSession(
@@ -231,6 +254,7 @@ final class YGAppUpdater: ObservableObject {
 
     private var periodicTask: Task<Void, Never>?
     private var activeInstallTask: Task<Void, Never>?
+    private var activeDownloadDelegate: YGDMGDownloadDelegate?
     private var activeDownloadSession: URLSession?
     private var downloadGeneration: UInt64 = 0
     private var serverURLProvider: (() -> String)?
@@ -442,6 +466,8 @@ final class YGAppUpdater: ObservableObject {
         downloadGeneration &+= 1
         activeInstallTask?.cancel()
         activeInstallTask = nil
+        activeDownloadDelegate?.cancel()
+        activeDownloadDelegate = nil
         activeDownloadSession?.invalidateAndCancel()
         activeDownloadSession = nil
         if let release = activeRelease {
@@ -574,16 +600,22 @@ final class YGAppUpdater: ObservableObject {
     private func downloadDMG(from remoteURL: URL, to localURL: URL, release: YGAppReleasePayload, generation: UInt64) async throws {
         let attempts = YGAuthClient.downloadAttempts(for: remoteURL)
         var lastError: Error?
+        var skipRemainingSystemProxy = false
+        var attemptCount = 0
 
-        for (index, attempt) in attempts.enumerated() {
+        for attempt in attempts {
             try Task.checkCancellation()
             guard generation == downloadGeneration else { throw CancellationError() }
-            if index > 0 {
+            if attempt.transport == .systemProxy && skipRemainingSystemProxy {
+                continue
+            }
+            if attemptCount > 0 {
                 try? FileManager.default.removeItem(at: localURL)
                 if case .downloading = phase {
                     phase = .downloading(release: release, progress: 0, receivedBytes: 0, totalBytes: -1)
                 }
             }
+            attemptCount += 1
 
             let config: URLSessionConfiguration
             switch attempt.transport {
@@ -609,6 +641,9 @@ final class YGAppUpdater: ObservableObject {
                     throw CancellationError()
                 }
                 lastError = urlError
+                if attempt.transport == .systemProxy {
+                    skipRemainingSystemProxy = true
+                }
                 if YGAuthClient.shouldFallback(for: urlError) {
                     continue
                 }
@@ -645,9 +680,14 @@ final class YGAppUpdater: ObservableObject {
             }
         }
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        activeDownloadDelegate = delegate
         activeDownloadSession = session
         defer {
+            delegate.cancel()
             session.finishTasksAndInvalidate()
+            if activeDownloadDelegate === delegate {
+                activeDownloadDelegate = nil
+            }
             if activeDownloadSession === session {
                 activeDownloadSession = nil
             }
@@ -655,11 +695,14 @@ final class YGAppUpdater: ObservableObject {
 
         _ = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
-                delegate.setContinuation(cont)
+                guard delegate.setContinuation(cont) else {
+                    return
+                }
                 let task = session.downloadTask(with: remoteURL)
                 task.resume()
             }
         } onCancel: {
+            delegate.cancel()
             session.invalidateAndCancel()
         }
     }

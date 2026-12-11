@@ -186,7 +186,7 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(groupKey) && globalQuery.isEmpty && localQuery.isEmpty
         let isMeasuring = state.nodes.contains(where: \.measuring)
         let currentName = state.selectedNode?.displayName ?? "未选择"
-        let columns = [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 8)]
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -341,9 +341,9 @@ struct YGProxyGroupsView: View {
                 onSelectNode?(node.id)
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         YGRegionFlag(regionCode: node.resolvedRegionCode, compact: true)
-                            .frame(width: 15, height: 10.5)
+                            .frame(width: 22, height: 15)
                         Text(node.displayName)
                             .font(.yg(13, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? selectedInk : Color.primary)
@@ -360,7 +360,7 @@ struct YGProxyGroupsView: View {
                     HStack(spacing: 4) {
                         Text(protoTag)
                             .font(.yg(11))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
@@ -466,18 +466,17 @@ struct YGProxyGroupsView: View {
                             .font(.yg(11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 25)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(YGGlassTokens.subbarBackground)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75)
-                            )
+                        YGAuroraSurface(
+                            shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                            style: .elevated,
+                            theme: ygTheme
+                        )
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YGSelectableCardButtonStyle(scale: 0.97))
                 .disabled(!state.canManageNodes)
             }
 
@@ -492,18 +491,17 @@ struct YGProxyGroupsView: View {
                             .font(.yg(11.5, weight: .medium))
                     }
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 25)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(YGGlassTokens.subbarBackground)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75)
-                            )
+                        YGAuroraSurface(
+                            shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                            style: .elevated,
+                            theme: ygTheme
+                        )
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YGSelectableCardButtonStyle(scale: 0.97))
                 .disabled(!state.canManageNodes)
             }
 
@@ -699,35 +697,32 @@ struct YGProxyGroupsView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: categoryIcon(for: category))
-                                .font(.system(size: 10.5, weight: .medium))
+                                .font(.system(size: 10.5, weight: .semibold))
                             Text(category.title)
-                                .font(.yg(11.5, weight: selected ? .semibold : .regular))
+                                .font(.yg(11.5, weight: selected ? .semibold : .medium))
                             Text("\(count)")
                                 .font(.yg(10, weight: .semibold))
                                 .monospacedDigit()
-                                .foregroundStyle(selected ? selectedInk.opacity(0.85) : .secondary)
+                                .foregroundStyle(selected ? ygTheme.buttonText.opacity(0.9) : .secondary)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 0.5)
                                 .background(
-                                    Capsule().fill(selected ? ygTheme.accent.opacity(0.16) : YGGlassTokens.wellBackground)
+                                    Capsule().fill(selected ? Color.white.opacity(0.22) : YGGlassTokens.wellBackground)
                                 )
                         }
-                        .foregroundStyle(selected ? selectedInk : Color.primary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 26)
+                        .foregroundStyle(selected ? ygTheme.buttonText : Color.primary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 27)
                         .background(
-                            Capsule()
-                                .fill(selected ? ygTheme.accent.opacity(0.14) : YGGlassTokens.cardBackground)
-                                .overlay(
-                                    Capsule().strokeBorder(
-                                        selected ? ygTheme.accent.opacity(0.45) : YGGlassTokens.hairline,
-                                        lineWidth: selected ? 1.0 : 0.75
-                                    )
-                                )
+                            YGAuroraSurface(
+                                shape: Capsule(),
+                                style: selected ? .accent : .elevated,
+                                theme: ygTheme
+                            )
                         )
                         .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
@@ -779,7 +774,7 @@ struct YGProxyGroupsView: View {
         let isCollapsed = state.collapsedProxyGroups.contains(group.name) && globalTerm.isEmpty && localQuery.isEmpty
         let isSelectable = group.type.lowercased() == "select"
         let isMeasuringGroup = state.measuringProxyGroups.contains(group.name)
-        let columns = [GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 8)]
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1025,7 +1020,7 @@ struct YGProxyGroupsView: View {
                 HStack(spacing: 4) {
                     Text(subtitle)
                         .font(.yg(11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
@@ -1105,7 +1100,7 @@ struct YGProxyGroupsView: View {
                 .frame(width: 15, height: 11)
         } else if let regionCode {
             YGRegionFlag(regionCode: regionCode, compact: true)
-                .frame(width: 15, height: 10.5)
+                .frame(width: 22, height: 15)
         } else {
             Image(systemName: "network")
                 .font(.system(size: 10.5, weight: .medium))
@@ -1172,7 +1167,7 @@ struct YGProxyGroupsView: View {
                  ? "当前节点为隧道往返延迟，其他节点为本机 Ping"
                  : (state.isConnected ? "点击 select 分组节点立即热切，自动分组由内核实时优选" : "连接后可进行整组测速与实时热切，未连接时的选择会自动保存"))
                 .font(.yg(11))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             HStack(spacing: 10) {
@@ -1241,27 +1236,31 @@ private struct YGInsetProxyTileSurface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         let fillColor: Color = {
-            if selected {
-                return ygTheme.accent.opacity(0.11)
-            }
             if hovering && enabled {
                 return YGGlassTokens.insetCardHoverBackground
             }
             return YGGlassTokens.insetCardBackground
         }()
-        let borderColor: Color = {
-            if highlighted { return ygTheme.accent }
-            if selected { return ygTheme.accent.opacity(contrast == .increased ? 0.85 : 0.42) }
-            if contrast == .increased { return Color.primary.opacity(0.35) }
-            return Color.clear
-        }()
-        let borderWidth: CGFloat = highlighted ? 1.8 : (selected ? 0.9 : (contrast == .increased ? 0.9 : 0))
 
         content
-            .background(shape.fill(fillColor))
+            .background {
+                if selected {
+                    YGAuroraSurface(
+                        shape: shape,
+                        style: .tinted,
+                        theme: ygTheme,
+                        hovering: hovering && enabled
+                    )
+                } else {
+                    shape.fill(fillColor)
+                }
+            }
             .overlay {
-                if borderWidth > 0 {
-                    shape.strokeBorder(borderColor, lineWidth: borderWidth)
+                if highlighted {
+                    shape.strokeBorder(ygTheme.barGradient, lineWidth: 1.8)
+                        .allowsHitTesting(false)
+                } else if !selected && contrast == .increased {
+                    shape.strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.9)
                         .allowsHitTesting(false)
                 }
             }

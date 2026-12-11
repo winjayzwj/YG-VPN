@@ -1080,13 +1080,8 @@ struct YGAccountPageView: View {
         VStack(spacing: 0) {
             Spacer(minLength: 8)
             VStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(ygTheme.accent.opacity(0.12))
-                        .frame(width: 44, height: 44)
-                    YGLogo()
-                        .frame(width: 22, height: 22)
-                }
+                YGLogo()
+                    .frame(width: 40, height: 40)
 
                 VStack(spacing: 4) {
                     Text("登录意构加速账号")

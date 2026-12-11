@@ -907,7 +907,7 @@ final class YGAuthClient: Sendable {
     private static let sessionAccount = "auth-session"
 
     static let directRequestTimeout: TimeInterval = 8
-    static let proxyRequestTimeout: TimeInterval = 10
+    static let proxyRequestTimeout: TimeInterval = 5
 
     enum ControlPlaneTransport: Equatable, Sendable {
         case direct
@@ -921,6 +921,15 @@ final class YGAuthClient: Sendable {
         /// Retries only pre-connect / DNS / TLS handshake errors where the request body
         /// could not have been delivered to the server. Required for non-idempotent writes.
         case preConnectOnly
+        /// Like `preConnectOnly`, except a `.systemProxy` transport failure (including timeout,
+        /// connection reset, or proxy gateway error) may fall back once to `.direct`.
+        case preConnectWithProxyFallback
+    }
+
+    struct SessionStorage: Sendable {
+        let load: @Sendable () -> YGAuthSession?
+        let save: @Sendable (YGAuthSession) throws -> Void
+        let clear: @Sendable () -> Void
     }
 
     struct ControlPlaneRequestAttempt: Equatable, Sendable {
@@ -948,7 +957,7 @@ final class YGAuthClient: Sendable {
 
     static func makeSystemProxySessionConfiguration(
         requestTimeout: TimeInterval = proxyRequestTimeout,
-        resourceTimeout: TimeInterval = 18
+        resourceTimeout: TimeInterval = 10
     ) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = requestTimeout
@@ -962,15 +971,28 @@ final class YGAuthClient: Sendable {
     private static let sharedDirectSession = URLSession(configuration: makeDirectSessionConfiguration())
     private static let sharedStandardSession = URLSession(configuration: makeSystemProxySessionConfiguration())
 
+    /// Resets shared URLSession connection pools after node/proxy switches so stale half-open sockets are dropped.
+    static func resetConnectionPools() {
+        sharedDirectSession.reset {}
+        sharedStandardSession.reset {}
+    }
+
     let service: String
     private let directSession: URLSession
     private let standardSession: URLSession
+    private let sessionStorage: SessionStorage?
     private let refreshCoordinator = YGRefreshCoordinator()
 
-    init(service: String) {
+    init(
+        service: String,
+        directSession: URLSession = YGAuthClient.sharedDirectSession,
+        standardSession: URLSession = YGAuthClient.sharedStandardSession,
+        sessionStorage: SessionStorage? = nil
+    ) {
         self.service = service
-        self.directSession = Self.sharedDirectSession
-        self.standardSession = Self.sharedStandardSession
+        self.directSession = directSession
+        self.standardSession = standardSession
+        self.sessionStorage = sessionStorage
     }
 
     // MARK: - UserDefaults Preferences
@@ -1242,21 +1264,32 @@ final class YGAuthClient: Sendable {
 
     static func downloadAttempts(
         for url: URL,
-        includeSystemProxy: Bool = hasActiveSystemProxy()
+        includeSystemProxy: Bool = hasActiveSystemProxy(),
+        preferSystemProxy: Bool = preferSystemProxyForPrimaryControlPlane
     ) -> [ControlPlaneDownloadAttempt] {
         if let host = url.host, isLocalHost(host) {
             return [ControlPlaneDownloadAttempt(url: url, transport: .direct)]
         }
-        var attempts: [ControlPlaneDownloadAttempt] = [
-            ControlPlaneDownloadAttempt(url: url, transport: .direct)
-        ]
-        if includeSystemProxy {
+        let proxyFirst = preferSystemProxy && includeSystemProxy && url.host?.lowercased() == "vpn.zelya.ai"
+        var attempts: [ControlPlaneDownloadAttempt] = []
+        if proxyFirst {
             attempts.append(ControlPlaneDownloadAttempt(url: url, transport: .systemProxy))
+            attempts.append(ControlPlaneDownloadAttempt(url: url, transport: .direct))
+        } else {
+            attempts.append(ControlPlaneDownloadAttempt(url: url, transport: .direct))
+            if includeSystemProxy {
+                attempts.append(ControlPlaneDownloadAttempt(url: url, transport: .systemProxy))
+            }
         }
         if let alternate = alternateControlPlaneURL(for: url) {
-            attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .direct))
-            if includeSystemProxy {
+            if proxyFirst {
                 attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .systemProxy))
+                attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .direct))
+            } else {
+                attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .direct))
+                if includeSystemProxy {
+                    attempts.append(ControlPlaneDownloadAttempt(url: alternate, transport: .systemProxy))
+                }
             }
         }
         return attempts
@@ -1271,11 +1304,23 @@ final class YGAuthClient: Sendable {
         }
     }
 
-    static func shouldFallback(for error: URLError) -> Bool {
-        shouldFallback(for: error, policy: .full)
+    static func defaultFallbackPolicy(forMethod method: String, path: String) -> ControlPlaneFallbackPolicy {
+        let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if normalizedMethod == "POST", path == "/api/v1/auth/refresh" || path.hasPrefix("/api/v1/auth/refresh?") {
+            return .preConnectWithProxyFallback
+        }
+        return defaultFallbackPolicy(forMethod: normalizedMethod)
     }
 
-    static func shouldFallback(for error: URLError, policy: ControlPlaneFallbackPolicy) -> Bool {
+    static func shouldFallback(for error: URLError) -> Bool {
+        shouldFallback(for: error, policy: .full, transport: .direct)
+    }
+
+    static func shouldFallback(
+        for error: URLError,
+        policy: ControlPlaneFallbackPolicy,
+        transport: ControlPlaneTransport = .direct
+    ) -> Bool {
         switch policy {
         case .full:
             switch error.code {
@@ -1284,6 +1329,11 @@ final class YGAuthClient: Sendable {
             default:
                 return true
             }
+        case .preConnectWithProxyFallback:
+            if transport == .systemProxy {
+                return shouldFallback(for: error, policy: .full, transport: transport)
+            }
+            return shouldFallback(for: error, policy: .preConnectOnly, transport: transport)
         case .preConnectOnly:
             switch error.code {
             case .cannotFindHost,
@@ -1314,9 +1364,13 @@ final class YGAuthClient: Sendable {
         perform: (ControlPlaneRequestAttempt) async throws -> Response
     ) async throws -> Response {
         var lastError: Error?
+        var skipRemainingSystemProxy = false
         for attempt in attempts {
             if Task.isCancelled {
                 throw CancellationError()
+            }
+            if attempt.transport == .systemProxy && skipRemainingSystemProxy {
+                continue
             }
             do {
                 return try await perform(attempt)
@@ -1327,7 +1381,11 @@ final class YGAuthClient: Sendable {
                     throw CancellationError()
                 }
                 lastError = urlError
-                if shouldFallback(for: urlError, policy: policy) {
+                if attempt.transport == .systemProxy {
+                    // System proxy failed on this round (timeout/connection/gateway error); skip redundant proxy hops on alternate domains.
+                    skipRemainingSystemProxy = true
+                }
+                if shouldFallback(for: urlError, policy: policy, transport: attempt.transport) {
                     continue
                 }
                 throw urlError
@@ -1347,11 +1405,16 @@ final class YGAuthClient: Sendable {
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         fallbackPolicy: ControlPlaneFallbackPolicy? = nil,
         includeSystemProxy: Bool = hasActiveSystemProxy(),
+        preferSystemProxy: Bool = preferSystemProxyForPrimaryControlPlane,
         directSession: URLSession = sharedDirectSession,
         standardSession: URLSession = sharedStandardSession
     ) async throws -> (Data, HTTPURLResponse) {
-        let attempts = try requestAttempts(for: baseURL, includeSystemProxy: includeSystemProxy)
-        let resolvedPolicy = fallbackPolicy ?? defaultFallbackPolicy(forMethod: method)
+        let attempts = try requestAttempts(
+            for: baseURL,
+            includeSystemProxy: includeSystemProxy,
+            preferSystemProxy: preferSystemProxy
+        )
+        let resolvedPolicy = fallbackPolicy ?? defaultFallbackPolicy(forMethod: method, path: path)
         return try await executeWithFallback(attempts: attempts, policy: resolvedPolicy) { attempt in
             guard let url = URL(string: attempt.baseURL + path) else {
                 throw YGAuthError.invalidServerURL
@@ -1372,6 +1435,11 @@ final class YGAuthClient: Sendable {
             let activeSession = attempt.transport == .direct ? directSession : standardSession
             let (data, response) = try await activeSession.data(for: request)
             guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 401 && decodeAuthErrorResponse(from: data) == nil {
+                // Non-JSON / HTML 401 (Captive Portal or proxy auth error page) is not a real control-plane revocation;
+                // treat as a bad gateway response so eligible fallback paths can retry without revoking the session.
                 throw URLError(.badServerResponse)
             }
             return (data, http)
@@ -1465,6 +1533,9 @@ final class YGAuthClient: Sendable {
     }
 
     func loadSession() -> YGAuthSession? {
+        if let sessionStorage {
+            return sessionStorage.load()
+        }
         var request = sessionKeychainQuery()
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -1483,6 +1554,10 @@ final class YGAuthClient: Sendable {
     }
 
     func saveSession(_ session: YGAuthSession) throws {
+        if let sessionStorage {
+            try sessionStorage.save(session)
+            return
+        }
         let data = try JSONEncoder().encode(session)
         let query = sessionKeychainQuery()
         var item = query
@@ -1499,8 +1574,23 @@ final class YGAuthClient: Sendable {
     }
 
     func clearSession() {
+        if let sessionStorage {
+            sessionStorage.clear()
+            return
+        }
         let query = sessionKeychainQuery()
         _ = SecItemDelete(query as CFDictionary)
+    }
+
+    /// Persists an updated session only if the stored session is still present for the same account and server,
+    /// preventing in-flight requests from resurrecting a logged-out or switched session in Keychain.
+    private func saveSessionIfStillActive(_ updated: YGAuthSession, matching original: YGAuthSession) throws {
+        guard let currentStored = loadSession(),
+              currentStored.user.id == original.user.id,
+              Self.migrateLegacyServerURL(currentStored.serverURL) == Self.migrateLegacyServerURL(original.serverURL) else {
+            throw YGAuthError.sessionExpired
+        }
+        try saveSession(updated)
     }
 
     // MARK: - REST API Operations
@@ -1604,7 +1694,7 @@ final class YGAuthClient: Sendable {
         updated.lastSyncedAt = Self.parseISO8601(syncResponse.syncedAt) ?? Date()
         updated.devices = syncResponse.devices
         updated.sessionExpired = false
-        try saveSession(updated)
+        try saveSessionIfStillActive(updated, matching: session)
         return (updated, syncResponse)
     }
 
@@ -1661,13 +1751,7 @@ final class YGAuthClient: Sendable {
         updated.avatarId = decoded.user.avatarId ?? avatarId ?? updated.avatarId
         updated.monthlyTraffic = mergedTraffic
         updated.sessionExpired = false
-        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
-        guard let currentStored = loadSession(),
-              currentStored.user.id == session.user.id,
-              currentStored.serverURL == session.serverURL else {
-            throw YGAuthError.sessionExpired
-        }
-        try saveSession(updated)
+        try saveSessionIfStillActive(updated, matching: session)
         return updated
     }
 
@@ -1715,7 +1799,7 @@ final class YGAuthClient: Sendable {
             updated.devices = devices
         }
         updated.sessionExpired = false
-        try saveSession(updated)
+        try saveSessionIfStillActive(updated, matching: session)
         return (updated, decoded.revokedOtherDevices ?? 0)
     }
 
@@ -1822,13 +1906,7 @@ final class YGAuthClient: Sendable {
         var updated = activeSession
         updated.devices.removeAll { $0.id == id }
         updated.sessionExpired = false
-        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
-        guard let currentStored = loadSession(),
-              currentStored.user.id == session.user.id,
-              currentStored.serverURL == session.serverURL else {
-            throw YGAuthError.sessionExpired
-        }
-        try saveSession(updated)
+        try saveSessionIfStillActive(updated, matching: session)
         return updated
     }
 
@@ -1864,7 +1942,7 @@ final class YGAuthClient: Sendable {
             bearerToken: session.accessToken,
             bodyData: bodyData
         )
-        if firstStatus != 401 {
+        if firstStatus != 401 || Self.decodeAuthErrorResponse(from: firstData) == nil {
             return (session, firstData, firstStatus)
         }
 
@@ -1907,12 +1985,15 @@ final class YGAuthClient: Sendable {
         try? saveSession(expired)
     }
 
-    private func mapAndPersistAuthError(status: Int, data: Data, session: YGAuthSession) -> YGAuthError {
+    func mapAndPersistAuthError(status: Int, data: Data, session: YGAuthSession) -> YGAuthError {
+        let hasValidControlPlaneError = Self.decodeAuthErrorResponse(from: data) != nil
         let mapped = Self.mapHTTPError(status: status, data: data)
         if case .invalidCredentials = mapped {
             return mapped
         }
-        let resolved: YGAuthError = (status == 401 && !mapped.isTerminalRevocation) ? .sessionExpired : mapped
+        let resolved: YGAuthError = (status == 401 && hasValidControlPlaneError && !mapped.isTerminalRevocation)
+            ? .sessionExpired
+            : mapped
         if resolved.isTerminalRevocation {
             markSessionExpired(session)
         }
@@ -1942,7 +2023,8 @@ final class YGAuthClient: Sendable {
             path: "/api/v1/auth/refresh",
             method: "POST",
             bearerToken: nil,
-            body: RefreshBody(refreshToken: session.refreshToken)
+            body: RefreshBody(refreshToken: session.refreshToken),
+            fallbackPolicy: .preConnectWithProxyFallback
         )
         if status == 401 || status == 403 {
             throw mapAndPersistAuthError(status: status, data: data, session: session)
@@ -1969,13 +2051,7 @@ final class YGAuthClient: Sendable {
             updated.device = device
         }
         updated.sessionExpired = false
-        // Guard against concurrent logout or account switch while /auth/refresh was in flight.
-        guard let currentStored = loadSession(),
-              currentStored.user.id == session.user.id,
-              currentStored.serverURL == session.serverURL else {
-            throw YGAuthError.sessionExpired
-        }
-        try saveSession(updated)
+        try saveSessionIfStillActive(updated, matching: session)
         return updated
     }
 
@@ -2027,8 +2103,17 @@ final class YGAuthClient: Sendable {
         }
     }
 
+    static func decodeAuthErrorResponse(from data: Data) -> YGAuthErrorResponse? {
+        guard !data.isEmpty,
+              let decoded = try? JSONDecoder().decode(YGAuthErrorResponse.self, from: data),
+              !decoded.error.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
     static func mapHTTPError(status: Int, data: Data) -> YGAuthError {
-        if let decoded = try? JSONDecoder().decode(YGAuthErrorResponse.self, from: data) {
+        if let decoded = decodeAuthErrorResponse(from: data) {
             let detail = decoded.error
             let code = detail.code.lowercased()
             switch code {
@@ -2067,7 +2152,11 @@ final class YGAuthClient: Sendable {
             }
         }
         if status == 401 {
-            return .sessionExpired
+            // Non-JSON / HTML 401 (Captive Portal / proxy error page) must never be misclassified as terminal session revocation.
+            return .serverError(
+                code: "gateway_401",
+                message: "认证网关返回异常（HTTP 401），请检查网络或代理设置后重试。"
+            )
         }
         if status == 409 {
             return .serverError(code: "conflict", message: "该用户名已被占用或存在数据冲突，请修改后重试。")

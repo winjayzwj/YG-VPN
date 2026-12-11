@@ -20,6 +20,7 @@ import (
 
 type relayConfig struct {
 	Host           string `json:"host"`
+	HostKeyAlias   string `json:"hostKeyAlias,omitempty"`
 	User           string `json:"user"`
 	Port           int    `json:"port,omitempty"`
 	IdentityFile   string `json:"identityFile"`
@@ -27,10 +28,12 @@ type relayConfig struct {
 }
 
 const (
-	relayMaxDatagram      = 65507                   // IPv4 UDP payload limit
-	relayReady            = "YG-WG-RELAY/1 READY\n" // stderr only
-	defaultRelaySSHPort   = 22
-	defaultRelayStartWait = 30 * time.Second
+	relayMaxDatagram          = 65507                   // IPv4 UDP payload limit
+	relayReady                = "YG-WG-RELAY/1 READY\n" // stderr only
+	defaultRelaySSHPort       = 22
+	defaultRelayStartWait     = 30 * time.Second
+	defaultRelayReconnectBase = 1 * time.Second
+	defaultRelayReconnectMax  = 8 * time.Second
 )
 
 var (
@@ -39,13 +42,38 @@ var (
 )
 
 type relayOptions struct {
-	startupTimeout time.Duration
+	startupTimeout       time.Duration
+	reconnectBaseBackoff time.Duration
+	reconnectMaxBackoff  time.Duration
+}
+
+type relayUDPConn interface {
+	LocalAddr() net.Addr
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+}
+
+type relayAttemptStdin struct {
+	file   *os.File
+	cancel context.CancelFunc
+}
+
+type relayAttempt struct {
+	slot   *relayAttemptStdin
+	cancel context.CancelFunc
+	ready  <-chan struct{}
+	done   <-chan struct{}
 }
 
 func validateRelayConfig(cfg relayConfig) (host string, port int, err error) {
 	host, err = validateRelayHost(cfg.Host)
 	if err != nil {
 		return "", 0, err
+	}
+	if cfg.HostKeyAlias != "" {
+		if _, err := validateRelayHost(cfg.HostKeyAlias); err != nil {
+			return "", 0, errors.New("invalid SSH relay hostKeyAlias")
+		}
 	}
 	if len(cfg.User) == 0 || len(cfg.User) > 64 || strings.HasPrefix(cfg.User, "-") ||
 		cfg.User == "." || cfg.User == ".." || !relayUserPattern.MatchString(cfg.User) {
@@ -133,56 +161,57 @@ func hasControlChars(s string) bool {
 	return false
 }
 
-func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptions) (endpoint string, done <-chan struct{}, stop func(), err error) {
-	host, port, err := validateRelayConfig(cfg)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	timeout := opts.startupTimeout
-	if timeout <= 0 {
-		timeout = defaultRelayStartWait
-	}
-	session, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(session, relaySSHBinary, "-F", "/dev/null", "-T", "-a", "-x", "-e", "none",
+func newRelaySSHCommand(ctx context.Context, cfg relayConfig, host string, port int) *exec.Cmd {
+	args := []string{
+		"-F", "/dev/null", "-T", "-a", "-x", "-e", "none",
 		"-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
 		"-o", "PreferredAuthentications=publickey", "-o", "StrictHostKeyChecking=yes",
-		"-o", `IdentityFile="`+cfg.IdentityFile+`"`, "-o", `UserKnownHostsFile="`+cfg.KnownHostsFile+`"`,
+		"-o", `IdentityFile="` + cfg.IdentityFile + `"`, "-o", `UserKnownHostsFile="` + cfg.KnownHostsFile + `"`,
 		"-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
 		"-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
 		"-o", "ControlPath=none", "-o", "LogLevel=QUIET", "-o", "ConnectTimeout=8",
-		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-		"-p", strconv.Itoa(port), "-l", cfg.User, "--", host)
-	cmd.Env = []string{"LC_ALL=C"}
-
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		cancel()
-		return "", nil, nil, err
+		"-o", "TCPKeepAlive=yes", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
 	}
+	if cfg.HostKeyAlias != "" {
+		if alias, err := validateRelayHost(cfg.HostKeyAlias); err == nil && alias != "" && alias != host {
+			args = append(args, "-o", "HostKeyAlias="+alias)
+		}
+	}
+	args = append(args, "-p", strconv.Itoa(port), "-l", cfg.User, "--", host)
+	cmd := exec.CommandContext(ctx, relaySSHBinary, args...)
+	cmd.Env = []string{"LC_ALL=C"}
+	return cmd
+}
+
+func startRelaySSHAttempt(
+	parentCtx context.Context,
+	cfg relayConfig,
+	host string,
+	port int,
+	udp relayUDPConn,
+	peer *atomic.Pointer[netip.AddrPort],
+	activeStdin *atomic.Pointer[relayAttemptStdin],
+) (*relayAttempt, error) {
+	attemptCtx, attemptCancel := context.WithCancel(parentCtx)
+	cmd := newRelaySSHCommand(attemptCtx, cfg, host, port)
 	pipes, err := relayStartSSH(cmd)
 	if err != nil {
-		cancel()
-		udp.Close()
-		return "", nil, nil, err
+		attemptCancel()
+		return nil, err
 	}
 
-	ready, finished := make(chan struct{}), make(chan struct{})
-	var peer atomic.Pointer[netip.AddrPort]
+	ready, done := make(chan struct{}), make(chan struct{})
+	slot := &relayAttemptStdin{file: pipes[0], cancel: attemptCancel}
 	var workers sync.WaitGroup
-	workers.Add(4)
+	workers.Add(3)
 	go func() {
 		defer workers.Done()
-		defer cancel()
-		relayUpload(udp, pipes[0], &peer)
+		defer attemptCancel()
+		relayDownload(pipes[1], udp, peer)
 	}()
 	go func() {
 		defer workers.Done()
-		defer cancel()
-		relayDownload(pipes[1], udp, &peer)
-	}()
-	go func() {
-		defer workers.Done()
-		defer cancel()
+		defer attemptCancel()
 		var buf [len(relayReady)]byte
 		if _, err := io.ReadFull(pipes[2], buf[:]); err == nil && string(buf[:]) == relayReady {
 			close(ready)
@@ -191,36 +220,258 @@ func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptio
 	}()
 	go func() {
 		defer workers.Done()
-		<-session.Done()
-		udp.Close()
+		<-attemptCtx.Done()
 		for _, pipe := range pipes {
 			pipe.Close()
 		}
 	}()
 	go func() {
 		_ = cmd.Wait()
-		cancel()
+		attemptCancel()
 		workers.Wait()
-		close(finished)
+		activeStdin.CompareAndSwap(slot, nil)
+		close(done)
 	}()
-	stop = func() { cancel(); <-finished }
+
+	return &relayAttempt{
+		slot:   slot,
+		cancel: attemptCancel,
+		ready:  ready,
+		done:   done,
+	}, nil
+}
+
+func waitRelayAttemptReady(
+	session context.Context,
+	attempt *relayAttempt,
+	timeout time.Duration,
+	redialCh <-chan struct{},
+) (readyOK bool, redialRequested bool, err error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-ready:
+	case <-attempt.ready:
 		if session.Err() == nil {
-			return udp.LocalAddr().String(), finished, stop, nil
+			return true, false, nil
 		}
+	case <-redialCh:
+		attempt.cancel()
+		<-attempt.done
+		return false, true, nil
+	case <-attempt.done:
 	case <-session.Done():
 	case <-timer.C:
-		stop()
-		return "", nil, nil, errors.New("SSH relay startup timed out")
+		attempt.cancel()
+		<-attempt.done
+		return false, false, errors.New("SSH relay startup timed out")
 	}
-	stop()
-	if ctx.Err() != nil {
-		return "", nil, nil, ctx.Err()
+	attempt.cancel()
+	<-attempt.done
+	if session.Err() != nil {
+		return false, false, session.Err()
 	}
-	return "", nil, nil, errors.New("SSH relay authentication or remote startup failed")
+	return false, false, errors.New("SSH relay authentication or remote startup failed")
+}
+
+func setupRelayWithOptions(ctx context.Context, cfg relayConfig, opts relayOptions) (endpoint string, done <-chan struct{}, stop func(), err error) {
+	endpoint, done, _, stop, err = setupRelayWithControl(ctx, cfg, opts)
+	return endpoint, done, stop, err
+}
+
+func setupRelayWithControl(ctx context.Context, cfg relayConfig, opts relayOptions) (endpoint string, done <-chan struct{}, redial func(), stop func(), err error) {
+	host, port, err := validateRelayConfig(cfg)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	timeout := opts.startupTimeout
+	if timeout <= 0 {
+		timeout = defaultRelayStartWait
+	}
+	baseBackoff := opts.reconnectBaseBackoff
+	if baseBackoff <= 0 {
+		baseBackoff = defaultRelayReconnectBase
+	}
+	maxBackoff := opts.reconnectMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultRelayReconnectMax
+	}
+	if maxBackoff < baseBackoff {
+		maxBackoff = baseBackoff
+	}
+
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+
+	session, cancel := context.WithCancel(ctx)
+	var peer atomic.Pointer[netip.AddrPort]
+	var activeStdin atomic.Pointer[relayAttemptStdin]
+
+	initial, err := startRelaySSHAttempt(session, cfg, host, port, udp, &peer, &activeStdin)
+	if err != nil {
+		cancel()
+		udp.Close()
+		return "", nil, nil, nil, err
+	}
+	readyOK, _, readyErr := waitRelayAttemptReady(session, initial, timeout, nil)
+	if !readyOK {
+		cancel()
+		udp.Close()
+		if ctx.Err() != nil {
+			return "", nil, nil, nil, ctx.Err()
+		}
+		return "", nil, nil, nil, readyErr
+	}
+	activeStdin.Store(initial.slot)
+
+	finished := make(chan struct{})
+	redialCh := make(chan struct{}, 1)
+	uploadDone := make(chan struct{})
+
+	go func() {
+		<-session.Done()
+		udp.Close()
+	}()
+
+	go func() {
+		defer close(uploadDone)
+		defer cancel()
+		relayUploadWithSink(udp, &peer, func(frame []byte) bool {
+			slot := activeStdin.Load()
+			if slot == nil {
+				return true
+			}
+			if _, err := slot.file.Write(frame); err != nil {
+				activeStdin.CompareAndSwap(slot, nil)
+				slot.cancel()
+			}
+			return true
+		})
+	}()
+
+	go func() {
+		defer func() {
+			cancel()
+			udp.Close()
+			<-uploadDone
+			close(finished)
+		}()
+
+		cur := initial
+		backoff := baseBackoff
+		nextBackoff := func(d time.Duration) time.Duration {
+			d *= 2
+			if d > maxBackoff {
+				return maxBackoff
+			}
+			return d
+		}
+		sleepBackoff := func(d time.Duration) (stopLoop bool, immediate bool) {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			select {
+			case <-session.Done():
+				return true, false
+			case <-redialCh:
+				return false, true
+			case <-timer.C:
+				return false, false
+			}
+		}
+
+		for {
+			if cur != nil {
+				select {
+				case <-session.Done():
+					activeStdin.CompareAndSwap(cur.slot, nil)
+					cur.cancel()
+					<-cur.done
+					return
+				case <-redialCh:
+					activeStdin.CompareAndSwap(cur.slot, nil)
+					cur.cancel()
+					<-cur.done
+					cur = nil
+					backoff = baseBackoff
+				case <-cur.done:
+					cur = nil
+					if session.Err() != nil {
+						return
+					}
+					stopLoop, immediate := sleepBackoff(backoff)
+					if stopLoop {
+						return
+					}
+					if immediate {
+						backoff = baseBackoff
+					} else {
+						backoff = nextBackoff(backoff)
+					}
+				}
+			}
+
+			if session.Err() != nil {
+				return
+			}
+			// Drain any queued redial signal right before spawning a fresh SSH attempt.
+			select {
+			case <-redialCh:
+			default:
+			}
+
+			next, startErr := startRelaySSHAttempt(session, cfg, host, port, udp, &peer, &activeStdin)
+			if startErr == nil {
+				ok, redialReq, _ := waitRelayAttemptReady(session, next, timeout, redialCh)
+				if ok {
+					if session.Err() != nil {
+						activeStdin.CompareAndSwap(next.slot, nil)
+						next.cancel()
+						<-next.done
+						return
+					}
+					activeStdin.Store(next.slot)
+					cur = next
+					backoff = baseBackoff
+					continue
+				}
+				if session.Err() != nil {
+					return
+				}
+				if redialReq {
+					backoff = baseBackoff
+					continue
+				}
+			}
+			if session.Err() != nil {
+				return
+			}
+			stopLoop, immediate := sleepBackoff(backoff)
+			if stopLoop {
+				return
+			}
+			if immediate {
+				backoff = baseBackoff
+			} else {
+				backoff = nextBackoff(backoff)
+			}
+		}
+	}()
+
+	redial = func() {
+		select {
+		case redialCh <- struct{}{}:
+		default:
+		}
+	}
+	var stopOnce sync.Once
+	stop = func() {
+		stopOnce.Do(func() {
+			cancel()
+		})
+		<-finished
+	}
+	return udp.LocalAddr().String(), finished, redial, stop, nil
 }
 
 // The pumps own their pipe ends independently of Wait. Close the parent's
@@ -255,15 +506,27 @@ func isWireGuardInitiation(pkt []byte) bool {
 	return len(pkt) == 148 && binary.LittleEndian.Uint32(pkt[:4]) == 1
 }
 
-func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[netip.AddrPort]) {
+func relayUpload(udp relayUDPConn, dst io.Writer, peer *atomic.Pointer[netip.AddrPort]) {
+	relayUploadWithSink(udp, peer, func(frame []byte) bool {
+		_, err := dst.Write(frame)
+		return err == nil
+	})
+}
+
+func relayUploadWithSink(udp relayUDPConn, peer *atomic.Pointer[netip.AddrPort], writeFrame func([]byte) bool) {
 	buf := make([]byte, 2+relayMaxDatagram+1)
-	local := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	rawLocal := udp.LocalAddr().(*net.UDPAddr).AddrPort()
+	local := netip.AddrPortFrom(rawLocal.Addr().Unmap(), rawLocal.Port())
 	var pinned netip.AddrPort
 	for {
-		n, from, err := udp.ReadFromUDPAddrPort(buf[2:])
+		n, rawFrom, err := udp.ReadFromUDPAddrPort(buf[2:])
 		if err != nil {
+			if isTransientUDPError(err) {
+				continue
+			}
 			return
 		}
+		from := netip.AddrPortFrom(rawFrom.Addr().Unmap(), rawFrom.Port())
 		if n == 0 || n > relayMaxDatagram || from.Addr() != local.Addr() || from == local {
 			continue
 		}
@@ -287,13 +550,13 @@ func relayUpload(udp *net.UDPConn, dst io.Writer, peer *atomic.Pointer[netip.Add
 			}
 		}
 		binary.BigEndian.PutUint16(buf, uint16(n))
-		if _, err := dst.Write(buf[:2+n]); err != nil {
+		if !writeFrame(buf[:2+n]) {
 			return
 		}
 	}
 }
 
-func relayDownload(src io.Reader, udp *net.UDPConn, peer *atomic.Pointer[netip.AddrPort]) {
+func relayDownload(src io.Reader, udp relayUDPConn, peer *atomic.Pointer[netip.AddrPort]) {
 	var header [2]byte
 	buf := make([]byte, relayMaxDatagram)
 	for {
@@ -309,6 +572,9 @@ func relayDownload(src io.Reader, udp *net.UDPConn, peer *atomic.Pointer[netip.A
 		}
 		if pinned := peer.Load(); pinned != nil {
 			if _, err := udp.WriteToUDPAddrPort(buf[:n], *pinned); err != nil {
+				if isTransientUDPError(err) {
+					continue
+				}
 				return
 			}
 		}

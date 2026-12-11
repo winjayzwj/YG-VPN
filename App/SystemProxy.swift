@@ -97,10 +97,15 @@ final class YGSystemProxy {
         try update(ports: (socksPort, httpPort))
     }
 
-    func disable() throws {
+    func disable(matchingPorts: (socks: Int, http: Int)? = nil) throws {
         // Always re-verify live ownership so a reclaimed service never triggers an admin prompt.
-        guard refreshOwnsSettings() else { return }
-        try update(ports: nil)
+        if refreshOwnsSettings() {
+            try update(ports: nil)
+            return
+        }
+        if let ports = matchingPorts, hasMatchingLoopbackProxy(ports: ports) {
+            try clearMatchingLoopbackProxies(ports: ports)
+        }
     }
 
     private struct Change {
@@ -251,6 +256,88 @@ final class YGSystemProxy {
         }
     }
 
+    private func matchesLoopbackPort(_ settings: Settings, scheme: String, port: Int) -> Bool {
+        guard settings[scheme + "Enable"] as? Int == 1,
+              let host = settings[scheme + "Proxy"] as? String,
+              isLoopbackHost(host),
+              let currentPort = settings[scheme + "Port"] as? Int else {
+            return false
+        }
+        return currentPort == port
+    }
+
+    private func hasMatchingLoopbackProxy(ports: (socks: Int, http: Int)) -> Bool {
+        guard (1...65535).contains(ports.socks), (1...65535).contains(ports.http),
+              let prefs = SCPreferencesCreate(nil, clientName, nil),
+              let services = SCPreferencesGetValue(prefs, kSCPrefNetworkServices) as? [String: Settings] else {
+            return false
+        }
+        return services.values.contains { service in
+            guard service[kSCResvLink as String] == nil,
+                  let current = service[kSCEntNetProxies as String] as? Settings,
+                  current[kSCResvLink as String] == nil else {
+                return false
+            }
+            return matchesLoopbackPort(current, scheme: "HTTP", port: ports.http)
+                || matchesLoopbackPort(current, scheme: "HTTPS", port: ports.http)
+                || matchesLoopbackPort(current, scheme: "SOCKS", port: ports.socks)
+        }
+    }
+
+    private func clearMatchingLoopbackProxies(ports: (socks: Int, http: Int)) throws {
+        guard (1...65535).contains(ports.socks), (1...65535).contains(ports.http) else { return }
+        let auth = try obtainNetworkAuthorization()
+        guard let prefs = SCPreferencesCreateWithAuthorization(nil, clientName, nil, auth) else {
+            throw scError("创建网络设置会话")
+        }
+        guard SCPreferencesLock(prefs, false) else { throw scError("锁定网络设置") }
+        defer { SCPreferencesUnlock(prefs) }
+
+        guard let services = SCPreferencesGetValue(prefs, kSCPrefNetworkServices) as? [String: Settings] else {
+            throw scError("读取网络服务")
+        }
+
+        var changes = [Change]()
+        for id in services.keys.sorted() where validServiceID(id) {
+            guard let service = services[id],
+                  service[kSCResvLink as String] == nil,
+                  let current = service[kSCEntNetProxies as String] as? Settings,
+                  current[kSCResvLink as String] == nil else {
+                continue
+            }
+            var desired = current
+            var modified = false
+            for (scheme, port) in [("HTTP", ports.http), ("HTTPS", ports.http), ("SOCKS", ports.socks)]
+                where matchesLoopbackPort(desired, scheme: scheme, port: port) {
+                for key in endpointKeys(scheme) { desired.removeValue(forKey: key) }
+                desired[scheme + "Enable"] = 0
+                modified = true
+            }
+            if modified && !equal(current, desired) {
+                let path = "/\(kSCPrefNetworkServices)/\(id)/\(kSCEntNetProxies)" as CFString
+                changes.append(Change(path: path, before: current, after: desired))
+            }
+        }
+        guard !changes.isEmpty else {
+            cachedOwnsSettings = false
+            return
+        }
+        for change in changes { try stage(change.after, at: change.path, in: prefs) }
+        do {
+            try commitAndApply(prefs)
+            cachedOwnsSettings = false
+        } catch let failure {
+            cachedOwnsSettings = nil
+            do {
+                for change in changes { try stage(change.before, at: change.path, in: prefs) }
+                try commitAndApply(prefs)
+            } catch {
+                throw ProxyError("\(failure.localizedDescription) 回滚未完成（\(error.localizedDescription)），请重试系统代理操作。")
+            }
+            throw ProxyError("\(failure.localizedDescription) 已回滚本次更改。")
+        }
+    }
+
     private func primaryServices(_ prefs: SCPreferences) throws -> Set<String> {
         let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"]
         guard let states = SCDynamicStoreCopyMultiple(nil, keys as CFArray, nil) as? [String: Settings],
@@ -280,11 +367,15 @@ final class YGSystemProxy {
     private static let endpointSchemes = ["HTTP", "HTTPS", "SOCKS"]
     private static let defaultBypassDomains = [
         "127.0.0.1",
+        "::1",
         "localhost",
         "*.local",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
+        "169.254.0.0/16",
+        "fe80::/10",
+        "fc00::/7",
     ]
     private static let defaultExcludeSimpleHostnames = 1
 
@@ -319,6 +410,10 @@ final class YGSystemProxy {
 
     private func isLoopbackPortAlive(_ port: Int) -> Bool {
         guard (1...65535).contains(port) else { return false }
+        return isLoopbackPortAliveIPv4(port) || isLoopbackPortAliveIPv6(port)
+    }
+
+    private func isLoopbackPortAliveIPv4(_ port: Int) -> Bool {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
@@ -341,7 +436,37 @@ final class YGSystemProxy {
                 Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if rc == 0 { return true }
+        return finishNonBlockingConnectCheck(fd: fd, connectResult: rc)
+    }
+
+    private func isLoopbackPortAliveIPv6(_ port: Int) -> Bool {
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            return false
+        }
+
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = UInt16(port).bigEndian
+        guard inet_pton(AF_INET6, "::1", &addr.sin6_addr) == 1 else {
+            return false
+        }
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        return finishNonBlockingConnectCheck(fd: fd, connectResult: rc)
+    }
+
+    private func finishNonBlockingConnectCheck(fd: Int32, connectResult: Int32) -> Bool {
+        if connectResult == 0 { return true }
         guard errno == EINPROGRESS else { return false }
 
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)

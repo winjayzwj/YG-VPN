@@ -255,6 +255,10 @@ struct TestSubscriptionsRunner {
                 try await testSubscriptionUpdateRequiresReconnect(tempRoot: tempRoot, scriptURL: scriptURL)
             }
 
+            try await run("YGSubscriptionStore.fetchRemoteSubscription: streaming 16 MiB cap cancellation & proxy <-> direct fallback") {
+                try await testRemoteSubscriptionStreamingCapAndFallback()
+            }
+
             try await run("YGMihomoEngine: company node url-test speedup, hybrid fake-ip-filter, QUIC sniffer, SSH relay TUN exclude & foreign TUN guards") {
                 try testCompanyNodeSpeedupAndTunConflictGuards(tempRoot: tempRoot, mihomoURL: mihomoURL)
             }
@@ -952,6 +956,8 @@ struct TestSubscriptionsRunner {
         try expect(renderedA.contains("sniffer:\n  enable: true"), "C1: sniffer must be enabled")
         try expect(renderedA.contains("dns:\n  enable: true\n  ipv6: false"), "C1: dns.ipv6 must be false while top-level ipv6 remains true")
         try expect(renderedA.contains("  direct-nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"), "C1: direct-nameserver must use fast UDP DNS")
+        try expect(renderedA.contains("    - system"), "C4: direct/proxy nameserver must include system DNS fallback")
+        try expect(renderedA.contains("  nameserver-policy:\n"), "C4: DNS must emit nameserver-policy for local/portal domains")
         try expect(renderedA.contains("  nameserver:\n    - 223.5.5.5\n    - 119.29.29.29"), "C1: nameserver must use fast UDP DNS")
         try expect(!renderedA.contains("fallback-filter:"), "C1: must not emit blocking fallback-filter")
         try expect(!renderedA.contains("dns-query#"), "C1: must not emit tunneled DoH DNS")
@@ -2189,6 +2195,448 @@ struct TestSubscriptionsRunner {
         )
         try expectEqual(rRuleChange.activeSubUpdated, true, "rule change marks activeSubUpdated=true")
         try expectEqual(rRuleChange.activeSubRequiresReconnect, true, "rule change returns requiresReconnect=true")
+
+        // 7. R3: Automatic strategy groups (load-balance / url-test) without liveGroupSelections must NOT
+        //    false-positive reconnect when idle nodes are renamed/added/removed, while total wipe or relay hop change still reconnects.
+        func makeStrategyParsed(
+            groupType: String,
+            proxies: [YGYAMLImportedProxy],
+            groupProxies: [String]
+        ) -> YGYAMLSubscriptionParseResult {
+            YGYAMLSubscriptionParseResult(
+                fileName: "strategy.yaml",
+                proxies: proxies,
+                proxiesYAML: "",
+                proxyGroups: [
+                    YGYAMLProxyGroup(name: "🚀 节点选择", type: "select", proxies: ["⚖️ 策略组"]),
+                    YGYAMLProxyGroup(name: "⚖️ 策略组", type: groupType, proxies: groupProxies)
+                ],
+                proxyGroupsYAML: "",
+                proxyProvidersYAML: nil,
+                ruleProvidersYAML: nil,
+                rawRules: ["MATCH,🚀 节点选择"],
+                skippedProxyCount: 0,
+                skippedRuleCount: 0
+            )
+        }
+
+        let us1 = makeProxy("🇺🇸 美国 01", server: "us1.example.com")
+        let sgRenamed = makeProxy("🇸🇬 新加坡 02", server: "sg2.example.com")
+
+        let lbBase = makeStrategyParsed(
+            groupType: "load-balance",
+            proxies: [hk1, jp1, sg1],
+            groupProxies: [hk1.proxyName, jp1.proxyName, sg1.proxyName]
+        )
+        let lbIdleChanged = makeStrategyParsed(
+            groupType: "load-balance",
+            proxies: [hk1, jp1, sgRenamed, us1],
+            groupProxies: [hk1.proxyName, jp1.proxyName, sgRenamed.proxyName, us1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: lbBase,
+                updated: lbIdleChanged,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            false,
+            "R3: load-balance without liveGroupSelections must NOT trigger full reconnect on idle node rename/add/remove"
+        )
+
+        let lbAllReplaced = makeStrategyParsed(
+            groupType: "load-balance",
+            proxies: [sgRenamed, us1],
+            groupProxies: [sgRenamed.proxyName, us1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: lbBase,
+                updated: lbAllReplaced,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            true,
+            "R3: load-balance where zero previous real members survive MUST trigger reconnect"
+        )
+
+        // Builtin fallback (e.g. DIRECT) at tail of an automatic strategy group must NOT mask total real-proxy failure.
+        let lbWithDirectFallback = makeStrategyParsed(
+            groupType: "fallback",
+            proxies: [hk1, jp1],
+            groupProxies: [hk1.proxyName, jp1.proxyName, "DIRECT"]
+        )
+        let lbWithDirectAllProxiesBroken = makeStrategyParsed(
+            groupType: "fallback",
+            proxies: [sgRenamed, us1],
+            groupProxies: [sgRenamed.proxyName, us1.proxyName, "DIRECT"]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: lbWithDirectFallback,
+                updated: lbWithDirectAllProxiesBroken,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            true,
+            "R3: trailing DIRECT fallback must NOT count as surviving proxy when all real proxies in strategy group changed/disappeared"
+        )
+
+        let lbWithDirectPartialIdleChange = makeStrategyParsed(
+            groupType: "fallback",
+            proxies: [hk1, sgRenamed],
+            groupProxies: [hk1.proxyName, sgRenamed.proxyName, "DIRECT"]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: lbWithDirectFallback,
+                updated: lbWithDirectPartialIdleChange,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            false,
+            "R3: strategy group with trailing DIRECT still avoids reconnect when a real proxy remains intact"
+        )
+
+        let builtinOnlyBase = makeStrategyParsed(
+            groupType: "fallback",
+            proxies: [],
+            groupProxies: ["DIRECT", "REJECT"]
+        )
+        let builtinOnlyUpdated = makeStrategyParsed(
+            groupType: "fallback",
+            proxies: [],
+            groupProxies: ["DIRECT"]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: builtinOnlyBase,
+                updated: builtinOnlyUpdated,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            false,
+            "R3: builtin-only strategy group keeps surviving builtin action without spurious reconnect"
+        )
+
+        let urlTestBase = makeStrategyParsed(
+            groupType: "url-test",
+            proxies: [hk1, jp1],
+            groupProxies: [hk1.proxyName, jp1.proxyName]
+        )
+        let urlTestIdleRemoved = makeStrategyParsed(
+            groupType: "url-test",
+            proxies: [hk1, us1],
+            groupProxies: [hk1.proxyName, us1.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: urlTestBase,
+                updated: urlTestIdleRemoved,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            false,
+            "R3: url-test without liveGroupSelections before first probe must NOT reconnect when surviving members remain intact"
+        )
+
+        let relayBase = makeStrategyParsed(
+            groupType: "relay",
+            proxies: [hk1, jp1],
+            groupProxies: [hk1.proxyName, jp1.proxyName]
+        )
+        let relayHopChanged = makeStrategyParsed(
+            groupType: "relay",
+            proxies: [hk1, sgRenamed],
+            groupProxies: [hk1.proxyName, sgRenamed.proxyName]
+        )
+        try expectEqual(
+            YGSubscriptionStore.subscriptionUpdateRequiresReconnect(
+                previous: relayBase,
+                updated: relayHopChanged,
+                savedSelections: ["🚀 节点选择": "⚖️ 策略组"],
+                liveGroupSelections: [:]
+            ),
+            true,
+            "R3: relay chain MUST still reconnect if any hop changes"
+        )
+    }
+
+    // MARK: - 9.5. Remote subscription streaming 16 MiB cap & proxy <-> direct fallback (R5)
+
+    static func testRemoteSubscriptionStreamingCapAndFallback() async throws {
+        // 1. Verify proxy dictionary construction for proxy vs direct configurations.
+        let proxyCfg = YGSubscriptionStore.makeSubscriptionSessionConfiguration(proxyPort: 7894)
+        try expectEqual(proxyCfg.connectionProxyDictionary?["HTTPPort"] as? Int, 7894, "proxy config sets HTTPPort")
+        try expectEqual(proxyCfg.connectionProxyDictionary?["HTTPSPort"] as? Int, 7894, "proxy config sets HTTPSPort")
+        try expectEqual(proxyCfg.connectionProxyDictionary?["HTTPProxy"] as? String, "127.0.0.1", "proxy config binds loopback")
+
+        let directCfg = YGSubscriptionStore.makeSubscriptionSessionConfiguration(proxyPort: nil)
+        try expectEqual(directCfg.connectionProxyDictionary?.isEmpty, true, "direct config uses empty proxy dictionary")
+
+        // 2. Streaming protocol mock supporting chunked delivery, Content-Length, stopLoading tracking, and per-route behavior.
+        enum MockFetchAction: Sendable {
+            case fail(Error)
+            case status(Int, Data, [String: String])
+            case streamChunks(chunkSize: Int, totalChunks: Int, contentLengthHeader: Int?)
+        }
+
+        final class MockSubFetchProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var handler: ((URLRequest) -> MockFetchAction)?
+            nonisolated(unsafe) static var chunksEmittedBeforeStop: Int = 0
+            nonisolated(unsafe) static var stopLoadingCalled: Bool = false
+
+            private let stopLock = NSLock()
+            private var stopped = false
+
+            static func reset(_ block: @escaping (URLRequest) -> MockFetchAction) {
+                lock.lock()
+                handler = block
+                chunksEmittedBeforeStop = 0
+                stopLoadingCalled = false
+                lock.unlock()
+            }
+
+            static func snapshotStopStats() -> (stopped: Bool, chunksEmitted: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (stopLoadingCalled, chunksEmittedBeforeStop)
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                let active = Self.handler
+                Self.lock.unlock()
+                guard let active, let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                switch active(request) {
+                case .fail(let error):
+                    client?.urlProtocol(self, didFailWithError: error)
+                case .status(let code, let data, let headers):
+                    let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    if !data.isEmpty {
+                        client?.urlProtocol(self, didLoad: data)
+                    }
+                    client?.urlProtocolDidFinishLoading(self)
+                case .streamChunks(let chunkSize, let totalChunks, let contentLengthHeader):
+                    var headers: [String: String] = ["Content-Type": "text/yaml"]
+                    if let contentLengthHeader {
+                        headers["Content-Length"] = String(contentLengthHeader)
+                    }
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    let payload = Data(repeating: UInt8(ascii: "a"), count: chunkSize)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        for idx in 0..<totalChunks {
+                            self.stopLock.lock()
+                            let isStopped = self.stopped
+                            self.stopLock.unlock()
+                            if isStopped {
+                                return
+                            }
+                            self.client?.urlProtocol(self, didLoad: payload)
+                            Self.lock.lock()
+                            Self.chunksEmittedBeforeStop = idx + 1
+                            Self.lock.unlock()
+                            Thread.sleep(forTimeInterval: 0.002)
+                        }
+                        self.stopLock.lock()
+                        let isStopped = self.stopped
+                        self.stopLock.unlock()
+                        if !isStopped {
+                            self.client?.urlProtocolDidFinishLoading(self)
+                        }
+                    }
+                }
+            }
+
+            override func stopLoading() {
+                stopLock.lock()
+                stopped = true
+                stopLock.unlock()
+                Self.lock.lock()
+                Self.stopLoadingCalled = true
+                Self.lock.unlock()
+            }
+        }
+
+        final class PortRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var ports: [Int?] = []
+            func record(_ port: Int?) {
+                lock.lock()
+                ports.append(port)
+                lock.unlock()
+            }
+            func snapshot() -> [Int?] {
+                lock.lock()
+                defer { lock.unlock() }
+                return ports
+            }
+            func clear() {
+                lock.lock()
+                ports.removeAll()
+                lock.unlock()
+            }
+        }
+
+        let testURL = URL(string: "https://sub.example.com/clash.yaml")!
+        let validYAMLData = Data(SubscriptionFixtures.minimalValidSubscriptionYAML.utf8)
+
+        func makeSessionFactory(recorder: PortRecorder) -> (@Sendable (Int?) -> URLSession) {
+            return { port in
+                recorder.record(port)
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.protocolClasses = [MockSubFetchProtocol.self]
+                return URLSession(configuration: cfg)
+            }
+        }
+
+        // 2a. Oversized Content-Length (> 16 MiB default cap) rejects immediately with .fileTooLarge.
+        let recHeader = PortRecorder()
+        MockSubFetchProtocol.reset { _ in
+            .streamChunks(chunkSize: 1024, totalChunks: 4, contentLengthHeader: YGYAMLImporter.maxInputBytes + 1)
+        }
+        do {
+            _ = try await YGSubscriptionStore.fetchRemoteSubscription(
+                url: testURL,
+                viaProxyPort: 7894,
+                preferProxy: true,
+                sessionFactory: makeSessionFactory(recorder: recHeader)
+            )
+            throw TestFailure(description: "oversized Content-Length should fail with .fileTooLarge")
+        } catch let err as YGSubscriptionError {
+            try expectEqual(err, .fileTooLarge, "oversized Content-Length maps to .fileTooLarge")
+        }
+        try expectEqual(recHeader.snapshot(), [7894], ".fileTooLarge must NOT retry via fallback route")
+
+        // 2b. Chunked streaming body exceeding limit (no Content-Length) cancels stream early without buffering full payload.
+        let recStream = PortRecorder()
+        MockSubFetchProtocol.reset { _ in
+            // 128 chunks x 32 KiB = 4 MiB total, while cap is 128 KiB (4 chunks).
+            .streamChunks(chunkSize: 32 * 1024, totalChunks: 128, contentLengthHeader: nil)
+        }
+        do {
+            _ = try await YGSubscriptionStore.fetchRemoteSubscription(
+                url: testURL,
+                viaProxyPort: nil,
+                maxBytes: 128 * 1024,
+                sessionFactory: makeSessionFactory(recorder: recStream)
+            )
+            throw TestFailure(description: "streaming oversized body should fail with .fileTooLarge")
+        } catch let err as YGSubscriptionError {
+            try expectEqual(err, .fileTooLarge, "streaming cap overflow throws .fileTooLarge")
+        }
+        var stopStats = MockSubFetchProtocol.snapshotStopStats()
+        if !stopStats.stopped {
+            for _ in 0..<100 {
+                try await Task.sleep(nanoseconds: 5_000_000)
+                stopStats = MockSubFetchProtocol.snapshotStopStats()
+                if stopStats.stopped { break }
+            }
+        }
+        try expect(stopStats.stopped, "oversized stream must cancel underlying task (stopLoading called)")
+        try expect(stopStats.chunksEmitted < 128, "oversized stream must abort well before reading all 128 chunks (got \(stopStats.chunksEmitted))")
+
+        // 2c. Exact-boundary streaming body (== maxBytes) succeeds cleanly.
+        let recExact = PortRecorder()
+        MockSubFetchProtocol.reset { _ in
+            .streamChunks(chunkSize: 16 * 1024, totalChunks: 4, contentLengthHeader: nil)
+        }
+        let exactResult = try await YGSubscriptionStore.fetchRemoteSubscription(
+            url: testURL,
+            viaProxyPort: nil,
+            maxBytes: 64 * 1024,
+            sessionFactory: makeSessionFactory(recorder: recExact)
+        )
+        try expectEqual(exactResult.data.count, 64 * 1024, "exact maxBytes streaming response must succeed")
+
+        // 3. Proxy -> Direct automatic fallback on non-cancel, non-4xx error (timeout / 502).
+        for proxyFailure: MockFetchAction in [
+            .fail(URLError(.timedOut)),
+            .status(502, Data("bad gateway".utf8), [:])
+        ] {
+            let rec = PortRecorder()
+            let callLock = NSLock()
+            var callCount = 0
+            MockSubFetchProtocol.reset { _ in
+                callLock.lock()
+                callCount += 1
+                let current = callCount
+                callLock.unlock()
+                if current == 1 { return proxyFailure }
+                return .status(200, validYAMLData, ["Subscription-Userinfo": "upload=10; download=20; total=100"])
+            }
+            let fetched = try await YGSubscriptionStore.fetchRemoteSubscription(
+                url: testURL,
+                viaProxyPort: 7894,
+                preferProxy: true,
+                sessionFactory: makeSessionFactory(recorder: rec)
+            )
+            try expectEqual(fetched.data, validYAMLData, "proxy failure must fall back to direct and return YAML")
+            try expectEqual(fetched.usage?.usedBytes, 30, "fallback response preserves Subscription-Userinfo header")
+            try expectEqual(rec.snapshot(), [7894, nil], "attempted proxy (7894) then fell back to direct (nil)")
+        }
+
+        // 3b. Proxy HTTP 4xx must NOT fall back to direct.
+        let rec404 = PortRecorder()
+        MockSubFetchProtocol.reset { _ in .status(404, Data("not found".utf8), [:]) }
+        do {
+            _ = try await YGSubscriptionStore.fetchRemoteSubscription(
+                url: testURL,
+                viaProxyPort: 7894,
+                preferProxy: true,
+                sessionFactory: makeSessionFactory(recorder: rec404)
+            )
+            throw TestFailure(description: "HTTP 404 should throw")
+        } catch let err as YGSubscriptionError {
+            try expectEqual(err, .httpError(404), "HTTP 404 preserved")
+        }
+        try expectEqual(rec404.snapshot(), [7894], "HTTP 4xx must NOT fall back from proxy to direct")
+
+        // 3c. Proxy cancellation must NOT fall back to direct.
+        let recCancel = PortRecorder()
+        MockSubFetchProtocol.reset { _ in .fail(URLError(.cancelled)) }
+        do {
+            _ = try await YGSubscriptionStore.fetchRemoteSubscription(
+                url: testURL,
+                viaProxyPort: 7894,
+                preferProxy: true,
+                sessionFactory: makeSessionFactory(recorder: recCancel)
+            )
+            throw TestFailure(description: "cancelled fetch should throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        try expectEqual(recCancel.snapshot(), [7894], "cancelled fetch must NOT fall back from proxy to direct")
+
+        // 4. Direct -> Proxy automatic fallback when direct fails and proxyPort is provided (preferProxy: false).
+        let recDirectToProxy = PortRecorder()
+        let d2pLock = NSLock()
+        var d2pCalls = 0
+        MockSubFetchProtocol.reset { _ in
+            d2pLock.lock()
+            d2pCalls += 1
+            let current = d2pCalls
+            d2pLock.unlock()
+            if current == 1 { return .fail(URLError(.cannotConnectToHost)) }
+            return .status(200, validYAMLData, [:])
+        }
+        let d2pResult = try await YGSubscriptionStore.fetchRemoteSubscription(
+            url: testURL,
+            viaProxyPort: 7894,
+            preferProxy: false,
+            sessionFactory: makeSessionFactory(recorder: recDirectToProxy)
+        )
+        try expectEqual(d2pResult.data, validYAMLData, "direct failure with proxyPort provided falls back to proxy")
+        try expectEqual(recDirectToProxy.snapshot(), [nil, 7894], "attempted direct (nil) then fell back to proxy (7894)")
     }
 
     // MARK: - 10. Company node url-test speedup, hybrid fake-ip-filter, QUIC sniffer & TUN conflict guards
@@ -2248,13 +2696,15 @@ struct TestSubscriptionsRunner {
                   - name: "YG"
                     type: url-test
                     url: "http://www.gstatic.com/generate_204"
-                    interval: 60
+                    interval: 30
                     tolerance: 80
                     timeout: 3000
+                    expected-status: "204"
+                    max-failed-times: 2
                     lazy: false
                 """
             ),
-            "multi-protocol company node YG group must use url-test (interval 60, tolerance 80, timeout 3000, lazy false)"
+            "multi-protocol company node YG group must use url-test (interval 30, tolerance 80, timeout 3000, expected-status 204, max-failed-times 2, lazy false)"
         )
         try expect(!hybridYAML.contains("type: fallback"), "multi-protocol company node must not stay on slow fallback group")
         try expect(
@@ -2404,7 +2854,19 @@ struct TestSubscriptionsRunner {
             extraNames: validatedExtra.names
         )
         try expect(
-            mihomoMultiYAML.contains("  - name: \"YG\"\n    type: url-test\n    url: \"http://www.gstatic.com/generate_204\"\n    interval: 60\n    tolerance: 80\n    timeout: 3000\n    lazy: false"),
+            mihomoMultiYAML.contains(
+                """
+                  - name: "YG"
+                    type: url-test
+                    url: "http://www.gstatic.com/generate_204"
+                    interval: 30
+                    tolerance: 80
+                    timeout: 3000
+                    expected-status: "204"
+                    max-failed-times: 2
+                    lazy: false
+                """
+            ),
             "multi-member Mihomo-only node upgrades YG to url-test"
         )
 

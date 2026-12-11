@@ -26,7 +26,251 @@ private extension VPNPanelState {
     }
 }
 
-/// 40pt round power control for the popover's first module. Click only; never bound to Return.
+/// 76pt Aurora Horizon primary orb button with rotating electric blue-violet halo and success ripple burst.
+struct YGAuroraConnectOrb: View {
+    let state: VPNPanelState
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.ygTheme) private var ygTheme
+    @State private var hovering = false
+    @State private var confirming = false
+    @State private var burstPhase1 = false
+    @State private var burstPhase2 = false
+    @State private var successGeneration = 0
+
+    var body: some View {
+        let symbol = state.connectionSymbol
+        let busy = symbol != nil
+        let connected = state.isConnected
+        let motion = YGMotion.pressRelease(reduced: reduceMotion)
+        let reveal: AnyTransition = reduceMotion ? .identity : .scale(scale: 0.72).combined(with: .opacity)
+
+        ZStack {
+            // 1. Outward dual electric ripples fired on connection success
+            if !reduceMotion {
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [YGThemeColor.auroraIce, YGThemeColor.auroraLavender, YGThemeColor.auroraViolet],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: burstPhase1 ? 1.0 : 2.6
+                    )
+                    .frame(width: 78, height: 78)
+                    .scaleEffect(burstPhase1 ? 1.50 : 0.96)
+                    .opacity(burstPhase1 ? 0.0 : (confirming ? 0.88 : 0.0))
+                    .allowsHitTesting(false)
+
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [YGThemeColor.auroraRoyal, YGThemeColor.auroraIce, YGThemeColor.auroraViolet],
+                            startPoint: .bottomLeading,
+                            endPoint: .topTrailing
+                        ),
+                        lineWidth: burstPhase2 ? 0.8 : 2.0
+                    )
+                    .frame(width: 78, height: 78)
+                    .scaleEffect(burstPhase2 ? 1.66 : 0.98)
+                    .opacity(burstPhase2 ? 0.0 : (confirming ? 0.72 : 0.0))
+                    .allowsHitTesting(false)
+            }
+
+            // 2. Electric blue-violet outer halo ring (fast orbit while connecting, graceful flow while connected)
+            orbElectricHalo(busy: busy, connected: connected)
+                .frame(width: 88, height: 88)
+                .allowsHitTesting(false)
+
+            // 3. Translucent glass & electric aurora core orb button
+            Button(action: action) {
+                ZStack {
+                    if confirming && connected {
+                        OrbCheckmarkShape()
+                            .trim(from: 0, to: confirming ? 1 : 0)
+                            .stroke(
+                                ygTheme.buttonText,
+                                style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+                            )
+                            .frame(width: 28, height: 28)
+                            .transition(reveal)
+                    } else {
+                        Image(systemName: symbol ?? "power")
+                            .font(.system(size: busy ? 21 : 25, weight: .semibold))
+                            .foregroundStyle(
+                                connected
+                                    ? ygTheme.buttonText
+                                    : (busy ? ygTheme.accentInk : (hovering ? ygTheme.accentInk : Color.primary))
+                            )
+                            .id(symbol ?? "power")
+                            .transition(reveal)
+                    }
+                }
+                .frame(width: 76, height: 76)
+                .contentShape(Circle())
+                .animation(motion, value: symbol)
+                .animation(motion, value: confirming)
+            }
+            .buttonStyle(
+                AuroraOrbButtonStyle(
+                    connected: connected,
+                    busy: busy,
+                    hovering: hovering,
+                    theme: ygTheme
+                )
+            )
+            .disabled(!state.canToggle)
+            .onHover { hovering = $0 }
+            .accessibilityLabel(Text(state.connectionActionTitle))
+            .accessibilityValue(Text(state.publicStatus))
+            .help(state.connectionActionTitle)
+        }
+        .frame(width: 92, height: 92)
+        .onChange(of: connected) { isNowConnected in
+            if isNowConnected && !reduceMotion {
+                successGeneration += 1
+                confirming = true
+                burstPhase1 = false
+                burstPhase2 = false
+                withAnimation(.easeOut(duration: 0.72)) {
+                    burstPhase1 = true
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    withAnimation(.easeOut(duration: 0.78)) {
+                        burstPhase2 = true
+                    }
+                }
+            } else {
+                confirming = false
+                burstPhase1 = false
+                burstPhase2 = false
+            }
+        }
+        .task(id: successGeneration) {
+            guard confirming else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(900))
+                confirming = false
+            } catch { }
+        }
+    }
+
+    @ViewBuilder
+    private func orbElectricHalo(busy: Bool, connected: Bool) -> some View {
+        let active = busy || connected
+        if active {
+            if reduceMotion {
+                Circle()
+                    .strokeBorder(
+                        AngularGradient(colors: ygTheme.electricHaloColors, center: .center),
+                        lineWidth: 2.4
+                    )
+                    .opacity(busy ? 0.92 : 0.72)
+            } else {
+                TimelineView(.animation(minimumInterval: busy ? 1.0 / 60.0 : 1.0 / 30.0)) { tick in
+                    let t = tick.date.timeIntervalSinceReferenceDate
+                    let period: Double = busy ? 1.15 : 4.6
+                    let spin = Angle.degrees((t / period).truncatingRemainder(dividingBy: 1.0) * 360.0)
+                    let breathe = busy ? 0.95 : (0.64 + 0.22 * sin(t * 2.2))
+
+                    ZStack {
+                        // Ambient electric bloom
+                        Circle()
+                            .strokeBorder(
+                                AngularGradient(colors: ygTheme.electricHaloColors, center: .center, angle: spin),
+                                lineWidth: busy ? 4.5 : 3.4
+                            )
+                            .blur(radius: busy ? 6.5 : 5.0)
+                            .opacity(colorScheme == .dark ? breathe * 0.85 : breathe * 0.52)
+
+                        // Primary continuous electric blue-violet ring
+                        Circle()
+                            .strokeBorder(
+                                AngularGradient(colors: ygTheme.electricHaloColors, center: .center, angle: spin),
+                                lineWidth: busy ? 2.6 : 2.1
+                            )
+                            .opacity(busy ? 0.98 : (colorScheme == .dark ? 0.88 : 0.76))
+
+                        // Fast comet arc when handshaking/connecting
+                        if busy {
+                            Circle()
+                                .trim(from: 0.0, to: 0.30)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [.clear, YGThemeColor.auroraIce, .white],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ),
+                                    style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
+                                )
+                                .rotationEffect(spin)
+                                .padding(1.2)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Subtle idle standby ring that wakes on hover
+            Circle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            YGThemeColor.auroraRoyal.opacity(hovering ? 0.68 : 0.28),
+                            YGThemeColor.auroraIce.opacity(hovering ? 0.72 : 0.24),
+                            YGThemeColor.auroraViolet.opacity(hovering ? 0.68 : 0.28)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: hovering ? 2.0 : 1.5
+                )
+                .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+        }
+    }
+}
+
+private struct OrbCheckmarkShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.width * 0.20, y: rect.height * 0.52))
+        path.addLine(to: CGPoint(x: rect.width * 0.42, y: rect.height * 0.73))
+        path.addLine(to: CGPoint(x: rect.width * 0.80, y: rect.height * 0.28))
+        return path
+    }
+}
+
+private struct AuroraOrbButtonStyle: ButtonStyle {
+    let connected: Bool
+    let busy: Bool
+    let hovering: Bool
+    let theme: YGThemeColor
+
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = enabled && configuration.isPressed
+        let activeHover = enabled && hovering
+        configuration.label
+            .background(
+                YGAuroraSurface(
+                    shape: Circle(),
+                    style: connected ? .accent : (busy ? .tinted : .elevated),
+                    theme: theme,
+                    hovering: activeHover,
+                    pressed: pressed
+                )
+            )
+            .scaleEffect(pressed && !reduceMotion ? 0.96 : 1)
+            .opacity(enabled ? 1 : 0.65)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: activeHover)
+    }
+}
+
+/// 40pt round power control for the menu bar popover's first module. Click only; never bound to Return.
 struct YGPowerButton: View {
     let state: VPNPanelState
     let action: () -> Void
@@ -44,8 +288,8 @@ struct YGPowerButton: View {
         Button(action: action) {
             ZStack {
                 if busy {
-                    ConnectionOrbit(switching: state.switchingID != nil, reversing: symbol == "power", accent: ygTheme.accent)
-                        .padding(3)
+                    ConnectionOrbit(switching: state.switchingID != nil, reversing: symbol == "power", theme: ygTheme)
+                        .padding(2.5)
                         .transition(reveal)
                 }
                 Image(systemName: symbol ?? "power")
@@ -58,7 +302,7 @@ struct YGPowerButton: View {
             .contentShape(Circle())
             .animation(motion, value: symbol)
         }
-        .buttonStyle(PowerStyle(connected: state.isConnected, hovering: hovering, theme: ygTheme))
+        .buttonStyle(PowerStyle(connected: state.isConnected, busy: busy, hovering: hovering, theme: ygTheme))
         .disabled(!state.canToggle)
         .onHover { hovering = $0 }
         .accessibilityLabel(Text(state.connectionActionTitle))
@@ -69,12 +313,12 @@ struct YGPowerButton: View {
 
 private struct PowerStyle: ButtonStyle {
     let connected: Bool
+    let busy: Bool
     let hovering: Bool
     let theme: YGThemeColor
 
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var contrast
 
     private struct VisualState: Equatable {
         let connected: Bool
@@ -88,22 +332,25 @@ private struct PowerStyle: ButtonStyle {
         let visualState = VisualState(connected: connected, highlighted: highlighted, pressed: pressed)
         let circle = Circle()
         configuration.label
-            .background {
-                if connected {
-                    circle.fill(theme.accent)
-                        .shadow(color: .black.opacity(0.2), radius: 1.5, y: 1)
-                } else {
-                    circle.fill(YGGlassTokens.cardBackground)
-                        .overlay(circle.fill(YGGlassTokens.wellBackground))
-                }
-            }
+            .background(
+                YGAuroraSurface(
+                    shape: circle,
+                    style: connected ? .accent : (busy ? .tinted : .elevated),
+                    theme: theme,
+                    hovering: highlighted,
+                    pressed: pressed
+                )
+            )
             .overlay {
-                circle.fill(pressed ? Color.black.opacity(0.12) : Color.primary.opacity(highlighted ? 0.05 : 0))
-                circle.inset(by: 0.5)
-                    .strokeBorder(connected ? Color.white.opacity(0.24) : YGGlassTokens.specularHighlight, lineWidth: 0.75)
-                    .mask(LinearGradient(colors: [.white, .clear], startPoint: .top, endPoint: .center))
-                circle.strokeBorder(contrast == .increased ? Color.primary : (connected ? Color.black.opacity(0.12) : YGGlassTokens.hairline),
-                                    lineWidth: contrast == .increased ? 1.4 : 0.75)
+                YGElectricAuraBorder(
+                    shape: circle,
+                    active: busy || connected,
+                    busy: busy,
+                    connected: connected,
+                    theme: theme,
+                    lineWidth: 1.6
+                )
+                .padding(-2)
             }
             .scaleEffect(pressed && !reduceMotion ? 0.95 : 1)
             .opacity(enabled ? 1 : 0.6)
@@ -125,7 +372,8 @@ struct YGConnectionButton: View {
 
     var body: some View {
         let prominent = state.phase == .idle
-        let radius: CGFloat = compact ? 7 : 9
+        let busy = symbol != nil
+        let radius: CGFloat = compact ? 8 : 10
         let markColor: Color = {
             if prominent { return ygTheme.buttonText }
             if state.isConnected && hovering { return YGPalette.destructive }
@@ -140,13 +388,13 @@ struct YGConnectionButton: View {
                     symbol: symbol,
                     switching: state.switchingID != nil,
                     prominent: prominent,
-                    accent: ygTheme.accent,
+                    theme: ygTheme,
                     ink: markColor
                 )
                 .frame(width: compact ? 15 : 18, height: compact ? 15 : 18)
 
                 Text(actionTitle)
-                    .font(.yg(compact ? 12 : 12.5, weight: .medium))
+                    .font(.yg(compact ? 12 : 12.5, weight: .semibold))
                     .fixedSize()
                     .contentTransition(.opacity)
             }
@@ -158,6 +406,7 @@ struct YGConnectionButton: View {
         .buttonStyle(
             ConnectionStyle(
                 prominent: prominent,
+                busy: busy,
                 connected: state.isConnected,
                 compact: compact,
                 hovering: hovering,
@@ -175,6 +424,7 @@ struct YGConnectionButton: View {
 
 private struct ConnectionStyle: ButtonStyle {
     let prominent: Bool
+    let busy: Bool
     let connected: Bool
     let compact: Bool
     let hovering: Bool
@@ -183,8 +433,6 @@ private struct ConnectionStyle: ButtonStyle {
 
     @Environment(\.isEnabled) private var enabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
 
     private struct VisualState: Equatable {
         let prominent: Bool
@@ -211,59 +459,39 @@ private struct ConnectionStyle: ButtonStyle {
             return .primary
         }()
 
-        let edge: Color = {
-            if contrast == .increased { return .primary }
-            if prominent { return Color.black.opacity(0.16) }
-            if destructiveHover { return YGPalette.destructive.opacity(0.32) }
-            return YGGlassTokens.hairline
-        }()
-
         configuration.label
             .foregroundStyle(ink)
-            .modifier(
-                ConnectionSurface(
-                    prominent: prominent,
-                    destructiveHover: destructiveHover,
-                    opaque: reduceTransparency,
-                    shape: shape,
-                    theme: theme
-                )
-            )
-            .overlay {
-                shape.fill(pressed ? Color.black.opacity(0.10) : Color.primary.opacity(highlighted && !destructiveHover ? 0.03 : 0))
-                if prominent {
-                    shape.inset(by: 0.5)
-                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                        .mask(LinearGradient(colors: [.white, .clear], startPoint: .top, endPoint: .center))
+            .background {
+                if destructiveHover {
+                    shape
+                        .fill(YGGlassTokens.cardSolidBackground)
+                        .overlay(shape.fill(YGPalette.destructive.opacity(0.10)))
+                        .overlay(shape.strokeBorder(YGPalette.destructive.opacity(0.42), lineWidth: 1.0))
                 } else {
-                    shape.inset(by: 0.5)
-                        .strokeBorder(YGGlassTokens.specularHighlight, lineWidth: 0.75)
-                        .mask(LinearGradient(colors: [.white, .clear], startPoint: .top, endPoint: .center))
+                    YGAuroraSurface(
+                        shape: shape,
+                        style: prominent ? .accent : (busy || connected ? .tinted : .elevated),
+                        theme: theme,
+                        hovering: highlighted,
+                        pressed: pressed
+                    )
                 }
-                shape.strokeBorder(edge, lineWidth: contrast == .increased ? 1.4 : 0.8)
             }
-            .scaleEffect(pressed && !reduceMotion ? (compact ? 0.97 : 0.985) : 1)
+            .overlay {
+                if !destructiveHover {
+                    YGElectricAuraBorder(
+                        shape: shape,
+                        active: busy || connected,
+                        busy: busy,
+                        connected: connected,
+                        theme: theme,
+                        lineWidth: 1.5
+                    )
+                }
+            }
+            .scaleEffect(pressed && !reduceMotion ? (compact ? 0.975 : 0.985) : 1)
             .opacity(enabled || !prominent ? 1 : 0.62)
             .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: visualState)
-    }
-}
-
-private struct ConnectionSurface: ViewModifier {
-    let prominent: Bool
-    let destructiveHover: Bool
-    let opaque: Bool
-    let shape: RoundedRectangle
-    let theme: YGThemeColor
-
-    func body(content: Content) -> some View {
-        if prominent {
-            content.background(theme.accent, in: shape)
-        } else if destructiveHover {
-            content.background(YGPalette.destructive.opacity(0.08), in: shape)
-                .background(YGGlassTokens.cardBackground, in: shape)
-        } else {
-            content.background(YGGlassTokens.cardBackground, in: shape)
-        }
     }
 }
 
@@ -272,7 +500,7 @@ private struct ConnectionMark: View {
     let symbol: String?
     let switching: Bool
     let prominent: Bool
-    let accent: Color
+    let theme: YGThemeColor
     let ink: Color
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -292,7 +520,7 @@ private struct ConnectionMark: View {
 
         ZStack {
             if busy {
-                ConnectionOrbit(switching: switching, reversing: symbol == "power", accent: accent)
+                ConnectionOrbit(switching: switching, reversing: symbol == "power", theme: theme)
                     .transition(reveal)
             }
             Image(systemName: symbol ?? "power")
@@ -322,7 +550,7 @@ private struct ConnectionMark: View {
         .task(id: confirming) {
             guard confirming else { return }
             do {
-                try await Task.sleep(for: .milliseconds(700))
+                try await Task.sleep(for: .milliseconds(750))
                 confirming = false
             } catch { }
         }
@@ -333,7 +561,7 @@ private struct ConnectionMark: View {
 private struct ConnectionOrbit: View {
     let switching: Bool
     let reversing: Bool
-    let accent: Color
+    let theme: YGThemeColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -342,7 +570,7 @@ private struct ConnectionOrbit: View {
                 arcs
             } else {
                 TimelineView(.animation) { tick in
-                    let turns = tick.date.timeIntervalSinceReferenceDate / 1.05
+                    let turns = tick.date.timeIntervalSinceReferenceDate / 1.0
                     arcs.rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
                 }
             }
@@ -351,10 +579,16 @@ private struct ConnectionOrbit: View {
     }
 
     private var arcs: some View {
-        let arc = Circle().trim(from: 0, to: switching ? 0.32 : 0.62)
-            .stroke(AngularGradient(colors: [.clear, accent], center: .center,
-                                    startAngle: .degrees(0), endAngle: .degrees(switching ? 115 : 223)),
-                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+        let arc = Circle().trim(from: 0, to: switching ? 0.36 : 0.68)
+            .stroke(
+                AngularGradient(
+                    colors: [.clear, theme.gradientStart, YGThemeColor.auroraIce, theme.gradientEnd],
+                    center: .center,
+                    startAngle: .degrees(0),
+                    endAngle: .degrees(switching ? 130 : 245)
+                ),
+                style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
+            )
         return ZStack {
             arc
             if switching { arc.rotationEffect(.degrees(180)) }

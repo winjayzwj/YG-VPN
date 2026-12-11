@@ -159,6 +159,7 @@ struct TestAuthSyncRunner {
             ("testTrafficModelsAvatarDecodeAndReconcilePassthrough", testTrafficModelsAvatarDecodeAndReconcilePassthrough),
             ("testControlPlaneDirectRuleAndFakeIPFilter", testControlPlaneDirectRuleAndFakeIPFilter),
             ("testReconcileAbsorbsLocalDuplicatesAndPublicTemplateByPeerPublicKey", testReconcileAbsorbsLocalDuplicatesAndPublicTemplateByPeerPublicKey),
+            ("testNonJSON401AndConcurrentLogoutGuards", testNonJSON401AndConcurrentLogoutGuards),
         ]
 
         var passed = 0
@@ -990,7 +991,9 @@ struct TestAuthSyncRunner {
         try expectEqual(directConfig.connectionProxyDictionary?.isEmpty, true, "direct session proxy dictionary is empty")
 
         let proxyConfig = YGAuthClient.makeSystemProxySessionConfiguration()
+        try expectEqual(proxyConfig.timeoutIntervalForRequest, 5, "system proxy session uses shortened 5s request timeout")
         try expect(proxyConfig.connectionProxyDictionary == nil, "system proxy session keeps connectionProxyDictionary nil to inherit macOS proxies")
+        YGAuthClient.resetConnectionPools()
 
         // 2. Local hosts strictly use directSession only regardless of system proxy state.
         for localURL in [
@@ -1095,6 +1098,22 @@ struct TestAuthSyncRunner {
             "control-plane DMG download skips systemProxy when inactive"
         )
 
+        let cpDownloadConnected = YGAuthClient.downloadAttempts(
+            for: cpDownloadURL,
+            includeSystemProxy: true,
+            preferSystemProxy: true
+        )
+        try expectEqual(
+            cpDownloadConnected,
+            [
+                .init(url: cpDownloadURL, transport: .systemProxy),
+                .init(url: cpDownloadURL, transport: .direct),
+                .init(url: URL(string: "https://yg-vpn.juvymark1.workers.dev/api/v1/client/releases/r1/download")!, transport: .systemProxy),
+                .init(url: URL(string: "https://yg-vpn.juvymark1.workers.dev/api/v1/client/releases/r1/download")!, transport: .direct),
+            ],
+            "connected vpn.zelya.ai DMG download prefers systemProxy with direct fallback"
+        )
+
         let ghDownloadURL = URL(string: "https://github.com/org/repo/releases/download/v1.0.10/YG-VPN.dmg")!
         let ghDownloadAttempts = YGAuthClient.downloadAttempts(for: ghDownloadURL, includeSystemProxy: true)
         try expectEqual(
@@ -1167,7 +1186,7 @@ struct TestAuthSyncRunner {
         try expectEqual(visitedProxy.count, 2, "stops immediately once systemProxy succeeds")
         try expectEqual(visitedProxy[1].transport, .systemProxy, "second attempt used systemProxy")
 
-        // 8a2. Under .full policy, repeated timeouts walk all 4 attempts in exact order.
+        // 8a2. Under .full policy, once .systemProxy fails in a round, alternate domain .systemProxy is skipped (max 3 hops).
         let (resAllTimedOut, visitedAllTimedOut) = runFallbackTest(attempts: primaryAttempts, policy: .full) { _ in
             throw URLError(.timedOut)
         }
@@ -1176,7 +1195,39 @@ struct TestAuthSyncRunner {
         } else {
             throw TestFailure(description: "all timed out should fail with URLError.timedOut")
         }
-        try expectEqual(visitedAllTimedOut, primaryAttempts, ".full policy traverses every attempt in order on .timedOut")
+        try expectEqual(
+            visitedAllTimedOut,
+            [
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .systemProxy),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+            ],
+            ".full policy skips redundant alternate .systemProxy hop after primary .systemProxy timeout (3 hops max)"
+        )
+
+        // 8a3. Proxy-first (connected state): primary .systemProxy failure skips alternate .systemProxy -> max 3 hops.
+        let connectedAttempts = try YGAuthClient.requestAttempts(
+            for: "https://vpn.zelya.ai",
+            includeSystemProxy: true,
+            preferSystemProxy: true
+        )
+        let (resProxyFirstTimeout, visitedProxyFirst) = runFallbackTest(attempts: connectedAttempts, policy: .full) { _ in
+            throw URLError(.timedOut)
+        }
+        if case .failure(let err as URLError) = resProxyFirstTimeout {
+            try expectEqual(err.code, .timedOut, "proxy-first exhausted timeout surfaces .timedOut")
+        } else {
+            throw TestFailure(description: "proxy-first all timed out should fail with URLError.timedOut")
+        }
+        try expectEqual(
+            visitedProxyFirst,
+            [
+                .init(baseURL: "https://vpn.zelya.ai", transport: .systemProxy),
+                .init(baseURL: "https://vpn.zelya.ai", transport: .direct),
+                .init(baseURL: "https://yg-vpn.juvymark1.workers.dev", transport: .direct),
+            ],
+            "proxy-first skips alternate .systemProxy after first-hop proxy failure (3 hops instead of 4)"
+        )
 
         // 8b. Primary domain unreachable via direct & proxy -> falls back to alternate domain direct.
         let (resAlt, visitedAlt) = runFallbackTest(attempts: primaryAttempts, policy: .full) { attempt in
@@ -1385,7 +1436,8 @@ struct TestAuthSyncRunner {
             method: String,
             path: String,
             fallbackPolicy: YGAuthClient.ControlPlaneFallbackPolicy? = nil,
-            includeSystemProxy: Bool = true
+            includeSystemProxy: Bool = true,
+            preferSystemProxy: Bool = false
         ) -> Result<Int, Error> {
             final class Box: @unchecked Sendable { var res: Result<Int, Error>? }
             let box = Box()
@@ -1399,6 +1451,7 @@ struct TestAuthSyncRunner {
                         bodyData: method == "GET" ? nil : Data("{}".utf8),
                         fallbackPolicy: fallbackPolicy,
                         includeSystemProxy: includeSystemProxy,
+                        preferSystemProxy: preferSystemProxy,
                         directSession: mockDirect,
                         standardSession: mockProxy
                     )
@@ -1462,6 +1515,99 @@ struct TestAuthSyncRunner {
         let loginFallbackRes = runSendData(method: "POST", path: "/api/v1/auth/login", fallbackPolicy: .full, includeSystemProxy: true)
         try expectEqual(try loginFallbackRes.get(), 200, "POST /auth/login with .full policy falls back on direct timeout")
         try expectEqual(MockControlPlaneProtocol.snapshotRequests().count, 2, "POST /auth/login advances to attempt 2 on timeout")
+
+        // 4d. C5: Connected-state POST /api/v1/auth/refresh falls back once from .systemProxy timeout/reset to .direct,
+        //     and stops if .direct also times out (never double-sends across alternate domains).
+        try expectEqual(
+            YGAuthClient.defaultFallbackPolicy(forMethod: "POST", path: "/api/v1/auth/refresh"),
+            .preConnectWithProxyFallback,
+            "POST /api/v1/auth/refresh uses .preConnectWithProxyFallback by default"
+        )
+        for proxyFailure: URLError.Code in [.timedOut, .networkConnectionLost, .cannotConnectToHost] {
+            let counterLock = NSLock()
+            var count = 0
+            MockControlPlaneProtocol.reset { _ in
+                counterLock.lock()
+                count += 1
+                let current = count
+                counterLock.unlock()
+                if current == 1 {
+                    return .failure(URLError(proxyFailure))
+                }
+                return .success((200, Data(#"{"ok":true}"#.utf8)))
+            }
+            let refreshRes = runSendData(
+                method: "POST",
+                path: "/api/v1/auth/refresh",
+                includeSystemProxy: true,
+                preferSystemProxy: true
+            )
+            try expectEqual(try refreshRes.get(), 200, "POST /auth/refresh falls back to .direct on proxy \(proxyFailure)")
+            try expectEqual(
+                MockControlPlaneProtocol.snapshotRequests().map(\.url),
+                [
+                    "https://vpn.zelya.ai/api/v1/auth/refresh",
+                    "https://vpn.zelya.ai/api/v1/auth/refresh",
+                ],
+                "POST /auth/refresh retries once via .direct on primary domain after proxy \(proxyFailure)"
+            )
+        }
+
+        // If both .systemProxy and .direct time out on /auth/refresh, stop after 2 attempts (do not hit workers.dev).
+        MockControlPlaneProtocol.reset { _ in .failure(URLError(.timedOut)) }
+        let refreshBothTimedOut = runSendData(
+            method: "POST",
+            path: "/api/v1/auth/refresh",
+            includeSystemProxy: true,
+            preferSystemProxy: true
+        )
+        if case .failure(let err as URLError) = refreshBothTimedOut {
+            try expectEqual(err.code, .timedOut, "POST /auth/refresh surfaces .timedOut after direct fallback also times out")
+        } else {
+            throw TestFailure(description: "POST /auth/refresh double timeout should fail")
+        }
+        try expectEqual(
+            MockControlPlaneProtocol.snapshotRequests().map(\.url),
+            [
+                "https://vpn.zelya.ai/api/v1/auth/refresh",
+                "https://vpn.zelya.ai/api/v1/auth/refresh",
+            ],
+            "POST /auth/refresh stops after 1 .direct fallback on timeout without retrying alternate domain"
+        )
+
+        // 4e. C7: Non-JSON HTML 401 from proxy triggers fallback to .direct and succeeds; valid JSON 401 does NOT retry.
+        let html401Lock = NSLock()
+        var html401Calls = 0
+        MockControlPlaneProtocol.reset { _ in
+            html401Lock.lock()
+            html401Calls += 1
+            let current = html401Calls
+            html401Lock.unlock()
+            if current == 1 {
+                return .success((401, Data("<html><body>401 Captive Portal</body></html>".utf8)))
+            }
+            return .success((200, Data(#"{"ok":true}"#.utf8)))
+        }
+        let htmlFallbackRes = runSendData(
+            method: "GET",
+            path: "/api/v1/client/sync",
+            includeSystemProxy: true,
+            preferSystemProxy: true
+        )
+        try expectEqual(try htmlFallbackRes.get(), 200, "HTML 401 on proxy triggers fallback to .direct")
+        try expectEqual(MockControlPlaneProtocol.snapshotRequests().count, 2, "HTML 401 retried on .direct")
+
+        MockControlPlaneProtocol.reset { _ in
+            .success((401, Data(#"{"error":{"code":"token_expired","message":"expired"}}"#.utf8)))
+        }
+        let json401Res = runSendData(
+            method: "GET",
+            path: "/api/v1/client/sync",
+            includeSystemProxy: true,
+            preferSystemProxy: true
+        )
+        try expectEqual(try json401Res.get(), 401, "valid JSON 401 returns 401 immediately without transport fallback")
+        try expectEqual(MockControlPlaneProtocol.snapshotRequests().count, 1, "valid JSON 401 stops after 1st attempt")
     }
 
     static func testDecodeSyncLoginAndErrorJSON() throws {
@@ -1604,7 +1750,14 @@ struct TestAuthSyncRunner {
         try expectEqual(mappedQuota, .deviceQuotaExceeded("超过设备上限"), "device_quota_exceeded mapped")
 
         let bare401 = YGAuthClient.mapHTTPError(status: 401, data: Data())
-        try expectEqual(bare401, .sessionExpired, "bare 401 maps to sessionExpired")
+        try expectEqual(bare401.isTerminalRevocation, false, "bare empty 401 must NOT map to terminal sessionExpired")
+        let html401 = YGAuthClient.mapHTTPError(status: 401, data: Data("<html>401 Unauthorized</html>".utf8))
+        try expectEqual(html401.isTerminalRevocation, false, "HTML 401 must NOT map to terminal sessionExpired")
+        let validJSON401 = YGAuthClient.mapHTTPError(
+            status: 401,
+            data: Data(#"{"error":{"code":"token_expired","message":"expired"}}"#.utf8)
+        )
+        try expectEqual(validJSON401, .sessionExpired, "valid JSON 401 maps to sessionExpired")
     }
 
     static func testServerURLNormalizationAndDateParsing() throws {
@@ -2175,4 +2328,229 @@ struct TestAuthSyncRunner {
         try expectEqual(catalog.nodes.filter { $0.isCloudManaged == true }.map(\.id), ["tokyo3-001", "tokyo3-002"], "two company nodes")
         try expectEqual(catalog.nodes.filter { $0.isCloudManaged != true }.map(\.id), [localHKID], "duplicate local copy deduplicated cleanly")
     }
+
+    static func testNonJSON401AndConcurrentLogoutGuards() throws {
+        final class InMemorySessionStore: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: YGAuthSession?
+
+            init(_ initial: YGAuthSession?) {
+                self.current = initial
+            }
+
+            func load() -> YGAuthSession? {
+                lock.lock()
+                defer { lock.unlock() }
+                return current
+            }
+
+            func save(_ session: YGAuthSession) {
+                lock.lock()
+                current = session
+                lock.unlock()
+            }
+
+            func clear() {
+                lock.lock()
+                current = nil
+                lock.unlock()
+            }
+
+            var storage: YGAuthClient.SessionStorage {
+                YGAuthClient.SessionStorage(
+                    load: { self.load() },
+                    save: { self.save($0) },
+                    clear: { self.clear() }
+                )
+            }
+        }
+
+        final class MockLifecycleProtocol: URLProtocol, @unchecked Sendable {
+            private static let lock = NSLock()
+            nonisolated(unsafe) static var handler: ((URLRequest) -> Result<(Int, Data), Error>)?
+
+            static func setHandler(_ block: @escaping (URLRequest) -> Result<(Int, Data), Error>) {
+                lock.lock()
+                handler = block
+                lock.unlock()
+            }
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.lock.lock()
+                let active = Self.handler
+                Self.lock.unlock()
+                guard let active, let url = request.url else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                switch active(request) {
+                case .success(let (status, data)):
+                    let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: data)
+                    client?.urlProtocolDidFinishLoading(self)
+                case .failure(let err):
+                    client?.urlProtocol(self, didFailWithError: err)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockLifecycleProtocol.self]
+        let mockSession = URLSession(configuration: sessionConfig)
+        defer { mockSession.invalidateAndCancel() }
+
+        let initialSession = YGAuthSession(
+            serverURL: "http://127.0.0.1:8787",
+            accessToken: "acc-1",
+            refreshToken: "ref-1",
+            user: YGAuthUser(id: "usr-A", username: "alice"),
+            sessionExpired: false
+        )
+        let store = InMemorySessionStore(initialSession)
+        let client = YGAuthClient(
+            service: "com.winjay.personalvpn.unit-test.\(UUID().uuidString)",
+            directSession: mockSession,
+            standardSession: mockSession,
+            sessionStorage: store.storage
+        )
+
+        // 1. C7: mapAndPersistAuthError ignores non-JSON / HTML / malformed 401 and keeps session active.
+        for badPayload in [
+            Data("<html><body>401 Captive Portal</body></html>".utf8),
+            Data("Unauthorized".utf8),
+            Data(#"{"status":401}"#.utf8),
+            Data(),
+        ] {
+            let err = client.mapAndPersistAuthError(status: 401, data: badPayload, session: initialSession)
+            try expectEqual(err.isTerminalRevocation, false, "non-JSON 401 must not be terminal revocation")
+            try expect(err != .sessionExpired, "non-JSON 401 must not map to .sessionExpired")
+            try expectEqual(store.load()?.sessionExpired, false, "non-JSON 401 must not persist sessionExpired")
+        }
+
+        // Valid JSON 401 maps to .sessionExpired and persists sessionExpired = true.
+        let valid401Payload = Data(#"{"error":{"code":"token_expired","message":"expired"}}"#.utf8)
+        let terminalErr = client.mapAndPersistAuthError(status: 401, data: valid401Payload, session: initialSession)
+        try expectEqual(terminalErr, .sessionExpired, "valid JSON 401 maps to .sessionExpired")
+        try expectEqual(terminalErr.isTerminalRevocation, true, "valid JSON 401 is terminal revocation")
+        try expectEqual(store.load()?.sessionExpired, true, "valid JSON 401 persists sessionExpired = true")
+
+        // Restore active session for end-to-end async tests.
+        store.save(initialSession)
+
+        func runAsync<T>(_ work: @escaping @Sendable () async throws -> T) -> Result<T, Error> {
+            let box = AsyncResultBox<T>()
+            let sem = DispatchSemaphore(value: 0)
+            Task {
+                do {
+                    box.result = .success(try await work())
+                } catch {
+                    box.result = .failure(error)
+                }
+                sem.signal()
+            }
+            sem.wait()
+            return box.result!
+        }
+
+        // 2. End-to-end sync() receiving HTML 401 must surface non-terminal error and never expire session.
+        MockLifecycleProtocol.setHandler { _ in
+            .success((401, Data("<html>401 Proxy Auth Required</html>".utf8)))
+        }
+        let htmlSyncRes = runAsync { try await client.sync(session: initialSession) }
+        if case .failure(let err as YGAuthError) = htmlSyncRes {
+            try expectEqual(err.isTerminalRevocation, false, "HTML 401 during sync must remain non-terminal")
+        } else {
+            throw TestFailure(description: "HTML 401 during sync should fail with non-terminal YGAuthError")
+        }
+        try expectEqual(store.load()?.sessionExpired, false, "HTML 401 during sync must not mark Keychain session expired")
+
+        // 3. R8: sync() racing with concurrent logout (clearSession) must NOT resurrect the logged-out session.
+        let syncOKJSON = Data("""
+        {
+          "user": { "id": "usr-A", "username": "alice", "syncVersion": 2 },
+          "syncVersion": 2,
+          "syncedAt": "2026-12-11T10:00:00Z",
+          "nodes": [],
+          "devices": []
+        }
+        """.utf8)
+        store.save(initialSession)
+        MockLifecycleProtocol.setHandler { _ in
+            // Simulate user signing out while /api/v1/client/sync is in flight.
+            client.clearSession()
+            return .success((200, syncOKJSON))
+        }
+        let syncAfterLogout = runAsync { try await client.sync(session: initialSession) }
+        if case .failure(let err as YGAuthError) = syncAfterLogout {
+            try expectEqual(err, .sessionExpired, "sync() after concurrent logout throws .sessionExpired")
+        } else {
+            throw TestFailure(description: "sync() after concurrent logout must not succeed")
+        }
+        try expectEqual(store.load(), nil, "sync() must NOT resurrect logged-out Keychain session")
+
+        // 4. R8: sync() racing with concurrent account switch must NOT overwrite the new account's session.
+        let otherAccountSession = YGAuthSession(
+            serverURL: "http://127.0.0.1:8787",
+            accessToken: "acc-B",
+            refreshToken: "ref-B",
+            user: YGAuthUser(id: "usr-B", username: "bob"),
+            sessionExpired: false
+        )
+        store.save(initialSession)
+        MockLifecycleProtocol.setHandler { _ in
+            store.save(otherAccountSession)
+            return .success((200, syncOKJSON))
+        }
+        let syncAfterSwitch = runAsync { try await client.sync(session: initialSession) }
+        if case .failure(let err as YGAuthError) = syncAfterSwitch {
+            try expectEqual(err, .sessionExpired, "sync() after concurrent account switch throws .sessionExpired")
+        } else {
+            throw TestFailure(description: "sync() after concurrent account switch must not succeed")
+        }
+        try expectEqual(store.load()?.user.id, "usr-B", "sync() must preserve newly signed-in account")
+
+        // 5. R8: changePassword() racing with concurrent logout must NOT resurrect the logged-out session.
+        let passwordOKJSON = Data(#"{"ok":true,"revokedOtherDevices":1,"devices":[]}"#.utf8)
+        store.save(initialSession)
+        MockLifecycleProtocol.setHandler { _ in
+            client.clearSession()
+            return .success((200, passwordOKJSON))
+        }
+        let pwAfterLogout = runAsync {
+            try await client.changePassword(currentPassword: "old", newPassword: "new-password", session: initialSession)
+        }
+        if case .failure(let err as YGAuthError) = pwAfterLogout {
+            try expectEqual(err, .sessionExpired, "changePassword() after concurrent logout throws .sessionExpired")
+        } else {
+            throw TestFailure(description: "changePassword() after concurrent logout must not succeed")
+        }
+        try expectEqual(store.load(), nil, "changePassword() must NOT resurrect logged-out Keychain session")
+
+        // 6. Control check: without concurrent logout, sync() and changePassword() persist normally.
+        store.save(initialSession)
+        MockLifecycleProtocol.setHandler { req in
+            if req.url?.path == "/api/v1/client/sync" {
+                return .success((200, syncOKJSON))
+            }
+            return .success((200, passwordOKJSON))
+        }
+        let normalSync = runAsync { try await client.sync(session: initialSession) }
+        try expectEqual(try normalSync.get().session.syncVersion, 2, "normal sync() persists updated syncVersion")
+        try expectEqual(store.load()?.syncVersion, 2, "normal sync() updates stored session")
+        let normalPw = runAsync {
+            try await client.changePassword(currentPassword: "old", newPassword: "new-password", session: initialSession)
+        }
+        try expectEqual(try normalPw.get().revokedOtherDevices, 1, "normal changePassword() succeeds")
+        try expectEqual(store.load()?.user.id, "usr-A", "normal changePassword() keeps session stored")
+    }
+}
+
+private final class AsyncResultBox<T>: @unchecked Sendable {
+    var result: Result<T, Error>?
 }

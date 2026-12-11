@@ -492,7 +492,11 @@ struct YGSubscriptionsView: View {
                         .fill(YGGlassTokens.wellBackground)
                         .overlay(alignment: .leading) {
                             Capsule()
-                                .fill(barColor)
+                                .fill(
+                                    (usage.isExpired || usage.usageFraction >= 1.0 || usage.usageFraction >= 0.8)
+                                        ? AnyShapeStyle(barColor)
+                                        : AnyShapeStyle(ygTheme.barGradient)
+                                )
                                 .frame(width: max(usage.usedBytes > 0 ? 4 : 0, geo.size.width * usage.usageFraction))
                         }
                 }

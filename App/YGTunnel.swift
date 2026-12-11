@@ -27,8 +27,10 @@ struct YGMeasurement: Decodable {
     var httpPort: Int?
     var mixedPort: Int?
     var error: String?
+    var consecutiveProbeFailures: Int?
 
     func hasFreshHandshake(at now: Date) -> Bool {
+        if (consecutiveProbeFailures ?? 0) >= 3 { return false }
         guard let handshake, handshake > 0 else { return false }
         return abs(now.timeIntervalSince1970 - Double(handshake)) < 195
     }

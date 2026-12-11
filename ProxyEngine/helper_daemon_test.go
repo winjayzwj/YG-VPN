@@ -800,6 +800,48 @@ func TestHelperSystemProxyPreservesAndRestoresClash(t *testing.T) {
 	}
 }
 
+func TestHelperSystemProxyRestoresDisabledClashEndpoints(t *testing.T) {
+	// Clash TUN can leave its mixed port configured on every scheme with all switches off.
+	clash := macProxyEndpoint{Server: "127.0.0.1", Port: 7890}
+	initial := macServiceProxyState{Web: clash, SecureWeb: clash, SOCKS: clash}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Ethernet": initial}, []string{"Ethernet"})
+	srv := newHelperServer(context.Background(), helperOptions{RunNetworkSetup: fake.run})
+	if err := srv.setSystemProxy(7897, 7897, peerCredentials{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.clearSystemProxy(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.state("Ethernet"); !reflect.DeepEqual(got, initial) {
+		t.Fatalf("saved endpoints after disconnect: got %+v, want %+v", got, initial)
+	}
+}
+
+func TestHelperSystemProxyRejectsIncompleteTakeoverSnapshot(t *testing.T) {
+	clash := macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890}
+	initial := macServiceProxyState{Web: clash, SecureWeb: clash, SOCKS: clash}
+	order := []string{"Ethernet", "Wi-Fi"}
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{"Ethernet": initial, "Wi-Fi": initial}, order)
+	readErr := errors.New("could not read HTTPS proxy")
+	var writes atomic.Int32
+	srv := newHelperServer(context.Background(), helperOptions{
+		LoopbackPortAlive: func(port int) bool { return port == 7890 },
+		RunNetworkSetup: func(args ...string) ([]byte, error) {
+			if args[0] == "-getsecurewebproxy" && args[1] == "Wi-Fi" {
+				return nil, readErr
+			}
+			if strings.HasPrefix(args[0], "-set") {
+				writes.Add(1)
+			}
+			return fake.run(args...)
+		},
+	})
+	err := srv.setSystemProxy(7897, 7897, peerCredentials{})
+	if !errors.Is(err, readErr) || writes.Load() != 0 || len(srv.proxySnapshots) != 0 {
+		t.Fatalf("incomplete takeover: err=%v writes=%d snapshots=%d", err, writes.Load(), len(srv.proxySnapshots))
+	}
+}
+
 func TestHelperSystemProxyOwnerWatchdogRestoresClashOnCrash(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2283,6 +2325,489 @@ func TestHelperCodeSignVerification(t *testing.T) {
 		}
 		if err := verifyCodeSignMetadata(parseCodeSignInfo("code object is not signed at all"), "TEAM123456", ""); err == nil {
 			t.Fatal("expected unsigned output rejected")
+		}
+	})
+}
+
+func TestHelperFlushDNSActionAndBypassDomains(t *testing.T) {
+	fakeHome := shortTempDir(t, "ygfd-")
+	appExec, _ := createFakeAppBundle(t, fakeHome)
+	sockPath := filepath.Join(fakeHome, "helper.sock")
+	snapPath := filepath.Join(fakeHome, "proxy.json")
+
+	fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+		"Wi-Fi": {},
+	}, []string{"Wi-Fi"})
+
+	var dnsFlushes atomic.Int32
+	var rejectCaller atomic.Bool
+	creds := peerCredentials{
+		PID:      os.Getpid(),
+		UID:      uint32(os.Getuid()),
+		GID:      uint32(os.Getgid()),
+		ExecPath: appExec,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := newHelperServer(ctx, helperOptions{
+		SocketPath:        sockPath,
+		ProxySnapshotPath: snapPath,
+		PeerCreds:         func(*net.UnixConn) (peerCredentials, error) { return creds, nil },
+		LookupHomeDir:     func(uint32) (string, error) { return fakeHome, nil },
+		ValidateCaller: func(peerCredentials, string) error {
+			if rejectCaller.Load() {
+				return errors.New("denied")
+			}
+			return nil
+		},
+		ProcessAlive:    func(int) bool { return true },
+		RunNetworkSetup: fake.run,
+		FlushDNSCache:   func() { dnsFlushes.Add(1) },
+	})
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.serve(ctx) }()
+	waitForSocket(t, sockPath)
+
+	resp := sendHelperRequest(t, sockPath, helperRequest{Action: "flush-dns"})
+	if !resp.OK {
+		t.Fatalf("flush-dns failed: %+v", resp)
+	}
+	if dnsFlushes.Load() != 1 {
+		t.Fatalf("expected 1 DNS flush, got %d", dnsFlushes.Load())
+	}
+
+	rejectCaller.Store(true)
+	unauth := sendHelperRequest(t, sockPath, helperRequest{Action: "flush-dns"})
+	if unauth.OK || !strings.Contains(unauth.Error, "unauthorized caller") {
+		t.Fatalf("expected unauthorized flush-dns rejected, got: %+v", unauth)
+	}
+	if dnsFlushes.Load() != 1 {
+		t.Fatalf("unauthorized flush-dns must not flush DNS, got %d", dnsFlushes.Load())
+	}
+	rejectCaller.Store(false)
+
+	proxyResp := sendHelperRequest(t, sockPath, helperRequest{
+		Action:    "set-system-proxy",
+		HTTPPort:  7894,
+		SOCKSPort: 7895,
+	})
+	if !proxyResp.OK {
+		t.Fatalf("set-system-proxy failed: %+v", proxyResp)
+	}
+	bypass := fake.state("Wi-Fi").BypassDomains
+	bypassSet := make(map[string]bool, len(bypass))
+	for _, d := range bypass {
+		bypassSet[d] = true
+	}
+	for _, want := range []string{"169.254.0.0/16", "::1", "fe80::/10", "fc00::/7"} {
+		if !bypassSet[want] {
+			t.Fatalf("BypassDomains missing %q: %v", want, bypass)
+		}
+	}
+
+	cancel()
+	if err := <-serveDone; err != nil {
+		t.Fatalf("serve exited with error: %v", err)
+	}
+}
+
+func TestHelperClearSystemProxySkipsDeletedServices(t *testing.T) {
+	clashInitial := macServiceProxyState{
+		Web:           macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SecureWeb:     macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		SOCKS:         macProxyEndpoint{Enabled: true, Server: "127.0.0.1", Port: 7890},
+		BypassDomains: []string{"127.0.0.1", "localhost"},
+	}
+	creds := peerCredentials{PID: 42424, ExecPath: "/Applications/YG VPN.app/Contents/MacOS/YG VPN"}
+
+	t.Run("partial_deleted_service_skipped_and_remaining_restored", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+			"Ethernet": clashInitial,
+			"USB LAN":  {},
+		}, []string{"Ethernet", "USB LAN"})
+		snapPath := filepath.Join(t.TempDir(), "proxy.json")
+
+		var queriedDeleted atomic.Bool
+		srv := newHelperServer(ctx, helperOptions{
+			ProxySnapshotPath: snapPath,
+			ProcessAlive:      func(int) bool { return true },
+			LoopbackPortAlive: func(port int) bool { return port == 7890 },
+			FlushDNSCache:     func() {},
+			RunNetworkSetup: func(args ...string) ([]byte, error) {
+				if len(args) > 1 && args[1] == "USB LAN" {
+					fake.mu.Lock()
+					_, exists := fake.services["USB LAN"]
+					fake.mu.Unlock()
+					if !exists {
+						queriedDeleted.Store(true)
+						return nil, errors.New("USB LAN is not a recognized network service")
+					}
+				}
+				return fake.run(args...)
+			},
+		})
+
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+
+		// Delete USB LAN before disconnecting.
+		fake.mu.Lock()
+		fake.order = []string{"Ethernet"}
+		delete(fake.services, "USB LAN")
+		fake.mu.Unlock()
+
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy should succeed when deleted service is skipped, got: %v", err)
+		}
+		if queriedDeleted.Load() {
+			t.Fatal("clearSystemProxy should skip deleted service without querying it")
+		}
+		if got := fake.state("Ethernet"); !reflect.DeepEqual(got, clashInitial) {
+			t.Fatalf("Ethernet not restored: got=%+v want=%+v", got, clashInitial)
+		}
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("expected snapshot removed after clear, err=%v", err)
+		}
+	})
+
+	t.Run("all_services_deleted_clears_snapshot_without_error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fake := newFakeNetworkSetup(map[string]macServiceProxyState{
+			"USB LAN": {},
+		}, []string{"USB LAN"})
+		snapPath := filepath.Join(t.TempDir(), "proxy.json")
+
+		srv := newHelperServer(ctx, helperOptions{
+			ProxySnapshotPath: snapPath,
+			ProcessAlive:      func(int) bool { return true },
+			RunNetworkSetup:   fake.run,
+			FlushDNSCache:     func() {},
+		})
+		if err := srv.setSystemProxy(7894, 7894, creds); err != nil {
+			t.Fatalf("setSystemProxy failed: %v", err)
+		}
+
+		fake.mu.Lock()
+		fake.order = nil
+		delete(fake.services, "USB LAN")
+		fake.mu.Unlock()
+
+		if err := srv.clearSystemProxy(); err != nil {
+			t.Fatalf("clearSystemProxy with all services deleted failed: %v", err)
+		}
+		if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+			t.Fatalf("expected snapshot removed when all services deleted, err=%v", err)
+		}
+	})
+}
+
+func TestRunMacNetworkSetupTimeout(t *testing.T) {
+	origBin := macNetworkSetupBinary
+	origTimeout := macNetworkSetupTimeout
+	macNetworkSetupBinary = "/bin/sleep"
+	macNetworkSetupTimeout = 80 * time.Millisecond
+	t.Cleanup(func() {
+		macNetworkSetupBinary = origBin
+		macNetworkSetupTimeout = origTimeout
+	})
+
+	start := time.Now()
+	_, err := runMacNetworkSetup("5")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from hung networksetup, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("runMacNetworkSetup timeout took too long: %v", elapsed)
+	}
+}
+
+func TestDefaultLoopbackPortAliveIPv6(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	defer ln.Close()
+
+	if !defaultLoopbackPortAlive(port) {
+		t.Fatalf("expected defaultLoopbackPortAlive(%d) = true for IPv6 listener", port)
+	}
+	_ = ln.Close()
+	if defaultLoopbackPortAlive(port) {
+		t.Fatalf("expected defaultLoopbackPortAlive(%d) = false after IPv6 listener closed", port)
+	}
+}
+
+func TestHelperMihomoStatePersistenceAndOrphanReclaim(t *testing.T) {
+	t.Run("persists_0600_and_clears_on_stop", func(t *testing.T) {
+		fakeHome := shortTempDir(t, "ygms-")
+		appExec, mihomoPath := createFakeAppBundle(t, fakeHome)
+		workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+		sockPath := filepath.Join(fakeHome, "helper.sock")
+		statePath := filepath.Join(fakeHome, "helper-mihomo.json")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		creds := peerCredentials{
+			PID:      os.Getpid(),
+			UID:      uint32(os.Getuid()),
+			GID:      uint32(os.Getgid()),
+			ExecPath: appExec,
+		}
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:          sockPath,
+			MihomoStatePath:     statePath,
+			PeerCreds:           func(*net.UnixConn) (peerCredentials, error) { return creds, nil },
+			LookupHomeDir:       func(uint32) (string, error) { return fakeHome, nil },
+			ValidateCaller:      func(peerCredentials, string) error { return nil },
+			ProcessAlive:        processAlive,
+			WatchdogInterval:    50 * time.Millisecond,
+			StopTimeout:         2 * time.Second,
+			ControlReadyTimeout: 4 * time.Second,
+			SkipChown:           true,
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		startResp := sendHelperRequest(t, sockPath, helperRequest{
+			Action:        "start",
+			MihomoPath:    mihomoPath,
+			WorkDir:       workDir,
+			ConfigPath:    configPath,
+			ControlSocket: controlSocket,
+			OwnerPid:      os.Getpid(),
+		})
+		if !startResp.OK || !startResp.Running || startResp.PID <= 0 {
+			t.Fatalf("start failed: %+v", startResp)
+		}
+
+		fi, err := os.Lstat(statePath)
+		if err != nil {
+			t.Fatalf("expected mihomo state file at %s: %v", statePath, err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("state file mode = %o, want 0600", fi.Mode().Perm())
+		}
+		st, ok := loadMihomoStateFile(statePath)
+		if !ok || st.PID != startResp.PID || st.ControlSocket == "" || st.StartedAtUnix <= 0 {
+			t.Fatalf("unexpected persisted mihomo state: ok=%v st=%+v", ok, st)
+		}
+
+		stopResp := sendHelperRequest(t, sockPath, helperRequest{Action: "stop"})
+		if !stopResp.OK || stopResp.Running {
+			t.Fatalf("stop failed: %+v", stopResp)
+		}
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Fatalf("expected mihomo state file removed on stop, err=%v", err)
+		}
+
+		cancel()
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	})
+
+	t.Run("reclaims_orphan_process_and_socket_on_startup", func(t *testing.T) {
+		fakeHome := shortTempDir(t, "ygor-")
+		_, mihomoPath := createFakeAppBundle(t, fakeHome)
+		workDir, configPath, controlSocket := createFakeAppSupport(t, fakeHome)
+		sockPath := filepath.Join(fakeHome, "helper.sock")
+		statePath := filepath.Join(fakeHome, "helper-mihomo.json")
+
+		orphanCmd := exec.Command(mihomoPath, "-d", workDir, "-f", configPath, "-ext-ctl-unix", controlSocket)
+		if err := orphanCmd.Start(); err != nil {
+			t.Fatalf("start orphan mock yg-mihomo: %v", err)
+		}
+		orphanPID := orphanCmd.Process.Pid
+		orphanReaped := make(chan struct{})
+		go func() {
+			_ = orphanCmd.Wait()
+			close(orphanReaped)
+		}()
+		t.Cleanup(func() {
+			if processAlive(orphanPID) {
+				_ = syscall.Kill(orphanPID, syscall.SIGKILL)
+			}
+			select {
+			case <-orphanReaped:
+			case <-time.After(time.Second):
+			}
+		})
+		waitForSocket(t, controlSocket)
+
+		execPath, err := procPIDPath(orphanPID)
+		if err != nil {
+			execPath = mihomoPath
+		}
+		var startSec, startUsec int64
+		if platformProcessStartTime != nil {
+			if sec, usec, ok := platformProcessStartTime(orphanPID); ok {
+				startSec, startUsec = sec, usec
+			}
+		}
+		raw, err := json.Marshal(persistedMihomoState{
+			Version:       1,
+			PID:           orphanPID,
+			MihomoPath:    mihomoPath,
+			ExecPath:      execPath,
+			StartedAtUnix: time.Now().Unix(),
+			StartTimeSec:  startSec,
+			StartTimeUsec: startUsec,
+			WorkDir:       workDir,
+			ConfigPath:    configPath,
+			ControlSocket: controlSocket,
+		})
+		if err != nil {
+			t.Fatalf("marshal orphan state: %v", err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			t.Fatalf("write orphan state: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		srv := newHelperServer(ctx, helperOptions{
+			SocketPath:      sockPath,
+			MihomoStatePath: statePath,
+			ProcessExecPath: procPIDPath,
+			StopTimeout:     2 * time.Second,
+			SkipChown:       true,
+		})
+		serveDone := make(chan error, 1)
+		go func() { serveDone <- srv.serve(ctx) }()
+		waitForSocket(t, sockPath)
+
+		select {
+		case <-orphanReaped:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("orphan yg-mihomo PID %d was not reclaimed on helper startup", orphanPID)
+		}
+		if _, err := os.Lstat(controlSocket); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan control socket removed, err=%v", err)
+		}
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Fatalf("expected mihomo state file removed after reclaim, err=%v", err)
+		}
+
+		cancel()
+		if err := <-serveDone; err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	})
+
+	t.Run("skips_kill_on_pid_reuse_mismatch", func(t *testing.T) {
+		dir := shortTempDir(t, "ygpr-")
+		statePath := filepath.Join(dir, "helper-mihomo.json")
+
+		otherCmd := exec.Command("/bin/sleep", "30")
+		if err := otherCmd.Start(); err != nil {
+			t.Fatalf("start unrelated sleep: %v", err)
+		}
+		otherPID := otherCmd.Process.Pid
+		t.Cleanup(func() {
+			if otherCmd.Process != nil {
+				_ = otherCmd.Process.Kill()
+				_ = otherCmd.Wait()
+			}
+		})
+
+		raw, err := json.Marshal(persistedMihomoState{
+			Version:       1,
+			PID:           otherPID,
+			MihomoPath:    "/Applications/YG VPN.app/Contents/MacOS/yg-mihomo",
+			ExecPath:      "/Applications/YG VPN.app/Contents/MacOS/yg-mihomo",
+			StartedAtUnix: time.Now().Unix(),
+			StartTimeSec:  1,
+			StartTimeUsec: 1,
+		})
+		if err != nil {
+			t.Fatalf("marshal state: %v", err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			t.Fatalf("write state: %v", err)
+		}
+
+		var signaled atomic.Bool
+		srv := newHelperServer(context.Background(), helperOptions{
+			MihomoStatePath: statePath,
+			ProcessAlive:    processAlive,
+			ProcessExecPath: procPIDPath,
+			SignalProcess: func(int, syscall.Signal) error {
+				signaled.Store(true)
+				return nil
+			},
+		})
+		srv.reclaimPersistedMihomo()
+
+		if signaled.Load() {
+			t.Fatal("reclaimPersistedMihomo must NOT signal a reused/unrelated PID")
+		}
+		if !processAlive(otherPID) {
+			t.Fatal("unrelated process was unexpectedly terminated")
+		}
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Fatalf("expected stale state file removed, err=%v", err)
+		}
+	})
+
+	t.Run("removes_orphan_control_socket_even_when_process_already_dead", func(t *testing.T) {
+		dir := shortTempDir(t, "ygos-")
+		statePath := filepath.Join(dir, "helper-mihomo.json")
+		orphanSock := filepath.Join(dir, "c.sock")
+
+		ln, err := net.Listen("unix", orphanSock)
+		if err != nil {
+			t.Fatalf("listen orphan unix socket: %v", err)
+		}
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		_ = ln.Close()
+		if fi, err := os.Lstat(orphanSock); err != nil || fi.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("expected orphan socket file on disk, err=%v", err)
+		}
+
+		deadCmd := exec.Command("/usr/bin/true")
+		if err := deadCmd.Run(); err != nil {
+			t.Fatalf("run /usr/bin/true: %v", err)
+		}
+		raw, err := json.Marshal(persistedMihomoState{
+			Version:       1,
+			PID:           deadCmd.Process.Pid,
+			MihomoPath:    "/Applications/YG VPN.app/Contents/MacOS/yg-mihomo",
+			ExecPath:      "/Applications/YG VPN.app/Contents/MacOS/yg-mihomo",
+			StartedAtUnix: time.Now().Unix(),
+			ControlSocket: orphanSock,
+		})
+		if err != nil {
+			t.Fatalf("marshal state: %v", err)
+		}
+		if err := os.WriteFile(statePath, raw, 0o600); err != nil {
+			t.Fatalf("write state: %v", err)
+		}
+
+		srv := newHelperServer(context.Background(), helperOptions{
+			MihomoStatePath: statePath,
+			ProcessAlive:    processAlive,
+			SkipChown:       true,
+		})
+		srv.reclaimPersistedMihomo()
+
+		if _, err := os.Lstat(orphanSock); !os.IsNotExist(err) {
+			t.Fatalf("expected orphan socket %s removed, err=%v", orphanSock, err)
+		}
+		if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+			t.Fatalf("expected state file removed, err=%v", err)
 		}
 	})
 }

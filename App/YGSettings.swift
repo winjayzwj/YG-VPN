@@ -379,9 +379,8 @@ struct YGSettingsView: View {
         let rule: YGRule
     }
 
-    private static let sidebarSections: [(title: String, pages: [Page])] = [
-        ("连接", [.overview, .subscriptions, .proxies, .rules]),
-        ("通用", [.diagnostics, .releases, .settings])
+    private static let horizonNavPages: [Page] = [
+        .overview, .subscriptions, .proxies, .rules, .diagnostics, .releases, .settings
     ]
 
     private static let routeModes: [(id: String, title: String)] = [
@@ -400,9 +399,9 @@ struct YGSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Namespace private var sidebarNavNS
     @Namespace private var routeSegmentNS
-    @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.blue.rawValue
+    @AppStorage(YGThemeStore.colorKey) private var themeRaw: String = YGThemeColor.aurora.rawValue
     @AppStorage(YGThemeStore.selectionInkKey) private var selectionInkRaw: String = YGSelectionInk.accent.rawValue
-    private var ygTheme: YGThemeColor { YGThemeColor(rawValue: themeRaw) ?? .blue }
+    private var ygTheme: YGThemeColor { YGThemeColor(rawValue: themeRaw) ?? .aurora }
     private var selectedInk: Color { selectionInkRaw == YGSelectionInk.label.rawValue ? Color.primary : ygTheme.accentInk }
 
     private var page: Page {
@@ -479,28 +478,25 @@ struct YGSettingsView: View {
     private var hasPortEdits: Bool { portEdits != nil }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle()
-                .fill(YGGlassTokens.hairlineSubtle)
-                .frame(width: 1)
-                .ignoresSafeArea(.container, edges: .vertical)
+        VStack(spacing: 10) {
+            horizonTopBar
 
-            VStack(spacing: 10) {
+            if page != .overview {
                 rightTopBar
-                contentBody
-                    .id(page == .appearance ? Page.settings : page)
-                    .transition(.opacity)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding(.horizontal, 14)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(YGMotion.pageSwitch(reduced: reduceMotion), value: page)
+
+            contentBody
+                .id(page == .appearance ? Page.settings : page)
+                .transition(.opacity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(YGMotion.pageSwitch(reduced: reduceMotion), value: page)
         .font(.yg(12.5))
         .ignoresSafeArea(.container, edges: .top)
-        .frame(minWidth: 740, idealWidth: 880, minHeight: 560, idealHeight: 650)
+        .frame(minWidth: 800, idealWidth: 960, minHeight: 580, idealHeight: 650)
         .modifier(YGWindowSurface())
         .disabled(applying || applyingPorts)
         .sheet(item: $editor) { selection in
@@ -625,7 +621,9 @@ struct YGSettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     overviewPage
                 }
-                .padding(.bottom, 2)
+                .padding(.top, 5)
+                .padding(.horizontal, 3)
+                .padding(.bottom, 4)
             }
         case .subscriptions:
             YGSubscriptionsView(
@@ -764,96 +762,77 @@ struct YGSettingsView: View {
         }
     }
 
-    // MARK: - Sidebar
+    // MARK: - Aurora Horizon Floating Top Navigation Bar
 
-    private var sidebar: some View {
+    private var horizonTopBar: some View {
         let effectivePage: Page = page == .appearance ? .settings : page
-        return VStack(alignment: .leading, spacing: 0) {
-            // Brand header below traffic lights
+        return ZStack {
+            // Left: Brand lockup clear of macOS traffic lights
             HStack(spacing: 7) {
                 YGLogo()
-                    .frame(width: 17, height: 17)
+                    .frame(width: 22, height: 22)
                 Text("意构加速")
-                    .font(.yg(13.5, weight: .semibold))
+                    .font(.yg(13.5, weight: .bold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 38)
-            .padding(.bottom, 12)
+            .padding(.leading, 64)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            ForEach(Self.sidebarSections, id: \.title) { section in
-                Text(section.title)
-                    .font(.yg(10.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 12)
-                    .padding(.top, section.title == "连接" ? 2 : 14)
-                    .padding(.bottom, 4)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(section.pages, id: \.self) { item in
-                        let isSelected = effectivePage == item
-                        Button {
-                            withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
-                                page = item
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: item.symbol)
-                                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? ygTheme.accentInk : Color.secondary)
-                                    .frame(width: 17, alignment: .center)
-                                Text(item.rawValue)
-                                    .font(.yg(12.5, weight: isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? selectedInk : Color.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background {
-                                if isSelected {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(ygTheme.accent.opacity(0.14))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(ygTheme.accent.opacity(0.24), lineWidth: 0.65)
-                                        )
-                                        .matchedGeometryEffect(id: "sidebarSelection", in: sidebarNavNS)
-                                }
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            // Center: Floating glass capsule with electric aurora selected tab
+            HStack(spacing: 2) {
+                ForEach(Self.horizonNavPages, id: \.self) { item in
+                    let isSelected = effectivePage == item
+                    Button {
+                        withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
+                            page = item
                         }
-                        .buttonStyle(YGSidebarRowStyle(selected: false, accent: ygTheme.accent))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? ygTheme.buttonText : Color.secondary)
+                            Text(item.rawValue)
+                                .font(.yg(12, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? ygTheme.buttonText : Color.primary.opacity(0.86))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 27)
+                        .background {
+                            if isSelected {
+                                YGAuroraSurface(shape: Capsule(), style: .accent, theme: ygTheme)
+                                    .matchedGeometryEffect(id: "horizonNavSelection", in: sidebarNavNS)
+                            }
+                        }
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(HorizonNavTabButtonStyle(selected: isSelected, theme: ygTheme))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                .padding(.horizontal, 8)
             }
+            .padding(3)
+            .background(
+                YGAuroraSurface(shape: Capsule(), style: .elevated, theme: ygTheme)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("主导航")
 
-            Spacer(minLength: 8)
-
-            VStack(spacing: 6) {
+            // Right: Optional update badge + Account pill
+            HStack(spacing: 7) {
                 if appUpdater.shouldShowSidebarBadge {
-                    sidebarUpdateCapsule
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    horizonUpdateCapsule
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
-                sidebarAccountCapsule
+                horizonAccountCapsule
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
-        .frame(width: 126)
-        .frame(maxHeight: .infinity)
-        .background {
-            YGGlassTokens.canvasBackground
-                .ignoresSafeArea()
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("导航栏")
+        .padding(.top, 9)
+        .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38, alignment: .center)
     }
 
-    private var sidebarUpdateCapsule: some View {
+    private var horizonUpdateCapsule: some View {
         let release = appUpdater.activeRelease
         let accent: Color = {
             switch appUpdater.phase {
@@ -862,21 +841,21 @@ struct YGSettingsView: View {
             case .available(let r) where r.forceUpdate:
                 return YGAuthPalette.amber
             default:
-                return ygTheme.accent
+                return ygTheme.accentInk
             }
         }()
         let title: String = {
             switch appUpdater.phase {
             case .available(let r):
-                return "新版 v\(r.version)"
+                return "v\(r.version)"
             case let .downloading(_, progress, _, total):
-                return total > 0 ? "下载 \(Int((progress * 100).rounded()))%" : "下载中…"
+                return total > 0 ? "\(Int((progress * 100).rounded()))%" : "下载中"
             case .verifying:
-                return "校验中…"
+                return "校验"
             case .installing:
-                return "安装中…"
+                return "安装"
             case .failed:
-                return "重试更新"
+                return "重试"
             case .idle:
                 return ""
             }
@@ -902,69 +881,34 @@ struct YGSettingsView: View {
         return Button {
             model.showingUpdateSheet = true
         } label: {
-            VStack(spacing: 4) {
-                HStack(spacing: 6) {
-                    if case .verifying = appUpdater.phase {
-                        ProgressView().controlSize(.mini).scaleEffect(0.75)
-                    } else if case .installing = appUpdater.phase {
-                        ProgressView().controlSize(.mini).scaleEffect(0.75)
-                    } else {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: appUpdater.phase == .idle ? "arrow.down.circle" : "arrow.down.circle.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(accent)
-                                .frame(width: 16, alignment: .center)
-                            if case .available = appUpdater.phase {
-                                Circle()
-                                    .fill(release?.forceUpdate == true ? YGAuthPalette.amber : Color.green)
-                                    .frame(width: 5.5, height: 5.5)
-                                    .overlay(Circle().strokeBorder(YGGlassTokens.canvasBackground, lineWidth: 1))
-                                    .offset(x: 2, y: -1)
-                            }
-                        }
-                    }
-
-                    Text(title)
-                        .font(.yg(11.5, weight: .semibold))
+            HStack(spacing: 4) {
+                if case .verifying = appUpdater.phase {
+                    ProgressView().controlSize(.mini).scaleEffect(0.68)
+                } else if case .installing = appUpdater.phase {
+                    ProgressView().controlSize(.mini).scaleEffect(0.68)
+                } else {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .monospacedDigit()
-                    Spacer(minLength: 0)
                 }
-
-                if case let .downloading(_, progress, _, total) = appUpdater.phase, total > 0 {
-                    GeometryReader { geo in
-                        Capsule()
-                            .fill(accent.opacity(0.18))
-                            .overlay(alignment: .leading) {
-                                Capsule()
-                                    .fill(accent)
-                                    .frame(width: max(4, geo.size.width * progress))
-                            }
-                    }
-                    .frame(height: 3)
-                }
+                Text(title)
+                    .font(.ygMono(11, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .frame(minHeight: 32)
+            .frame(height: 28)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(accent.opacity(0.12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(accent.opacity(0.24), lineWidth: 0.75)
-                    )
+                YGAuroraSurface(shape: Capsule(), style: .tinted, theme: ygTheme)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(Capsule())
         }
-        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.98))
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
         .accessibilityLabel(helpText)
         .help(helpText)
     }
 
-    private var sidebarAccountCapsule: some View {
+    private var horizonAccountCapsule: some View {
         let account = model.state.account
         let isSelected = page == .account
         return Button {
@@ -972,81 +916,57 @@ struct YGSettingsView: View {
                 page = .account
             }
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 if account.hasSession {
                     ZStack(alignment: .bottomTrailing) {
                         YGAvatarView(
                             avatarID: account.avatarId,
                             fallbackInitial: account.avatarInitial,
-                            size: 22
+                            size: 20
                         )
                         if account.isExpired {
                             Circle()
                                 .fill(YGAuthPalette.amber)
-                                .frame(width: 7, height: 7)
+                                .frame(width: 6.5, height: 6.5)
                                 .overlay(Circle().strokeBorder(YGGlassTokens.canvasBackground, lineWidth: 1))
-                                .offset(x: 1.5, y: 1.5)
+                                .offset(x: 1, y: 1)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(account.username.isEmpty ? "账号" : account.username)
-                            .font(.yg(12, weight: .semibold))
-                            .foregroundStyle(isSelected ? selectedInk : Color.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text(account.isExpired ? "登录已过期" : (account.isSyncing ? "同步中…" : account.role))
-                            .font(.yg(10))
-                            .foregroundStyle(account.isExpired ? YGAuthPalette.amber : Color.secondary)
-                            .lineLimit(1)
-                    }
+                    Text(account.username.isEmpty ? "账号" : account.username)
+                        .font(.yg(11.5, weight: .semibold))
+                        .foregroundStyle(isSelected ? ygTheme.buttonText : selectedInk)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 74, alignment: .leading)
                 } else {
                     Image(systemName: "person.crop.circle")
-                        .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? ygTheme.accentInk : ygTheme.accent)
-                        .frame(width: 22, alignment: .center)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("登录账号")
-                            .font(.yg(12, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? selectedInk : Color.primary)
-                            .lineLimit(1)
-                        Text("同步专属节点")
-                            .font(.yg(10))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(isSelected ? ygTheme.buttonText : ygTheme.accentInk)
+                    Text("登录")
+                        .font(.yg(11.5, weight: .semibold))
+                        .foregroundStyle(isSelected ? ygTheme.buttonText : selectedInk)
+                        .lineLimit(1)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minHeight: 36)
+            .padding(.leading, account.hasSession ? 5 : 9)
+            .padding(.trailing, 10)
+            .frame(height: 28)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? ygTheme.accent.opacity(0.16)
-                            : (account.hasSession ? YGGlassTokens.insetCardBackground : YGGlassTokens.wellBackground.opacity(0.8))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                isSelected ? ygTheme.accent.opacity(0.32) : YGGlassTokens.hairlineSubtle,
-                                lineWidth: 0.75
-                            )
-                    )
+                YGAuroraSurface(
+                    shape: Capsule(),
+                    style: isSelected ? .accent : .tinted,
+                    theme: ygTheme
+                )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Capsule())
         }
-        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.98))
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
         .accessibilityLabel(account.hasSession ? "账号：\(account.username)" : "登录账号")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(account.isExpired ? "登录已过期，点击查看账号状态" : "账号与多机同步")
     }
 
-    // MARK: - Top Window Bar
+    // MARK: - Secondary Page Toolbar
 
     private var rightTopBar: some View {
         let effectivePage: Page = page == .appearance ? .settings : page
@@ -1055,8 +975,7 @@ struct YGSettingsView: View {
             Spacer(minLength: 8)
             headerTools
         }
-        .padding(.top, 10)
-        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 30, alignment: .center)
     }
 
     @ViewBuilder
@@ -1252,7 +1171,7 @@ struct YGSettingsView: View {
                 )
 
                 YGSearchField(text: $nodeQuery, placeholder: "搜索节点/组")
-                    .frame(width: 118, height: 26)
+                    .frame(width: 176, height: 26)
 
                 activeSubscriptionBadge
 
@@ -1486,12 +1405,7 @@ struct YGSettingsView: View {
     private func glassCapsule<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         content()
             .background(
-                Capsule()
-                    .fill(YGGlassTokens.cardBackground)
-                    .overlay(
-                        Capsule().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75)
-                    )
-                    .shadow(color: .black.opacity(0.05), radius: 2, y: 1)
+                YGAuroraSurface(shape: Capsule(), style: .elevated, theme: ygTheme)
             )
     }
 
@@ -1511,42 +1425,38 @@ struct YGSettingsView: View {
                     }
                 } label: {
                     Text(option[keyPath: title])
-                        .font(.yg(12, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? selectedInk : Color.primary)
+                        .font(.yg(12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? ygTheme.buttonText : Color.primary.opacity(0.84))
                         .padding(.horizontal, 10)
                         .frame(height: 22)
                         .background {
                             if isSelected {
-                                Capsule()
-                                    .fill(YGGlassTokens.segmentedActiveBackground)
-                                    .overlay(
-                                        Capsule().strokeBorder(YGGlassTokens.hairlineSubtle, lineWidth: 0.5)
-                                    )
-                                    .shadow(color: .black.opacity(0.08), radius: 1.5, y: 0.5)
+                                YGAuroraSurface(shape: Capsule(), style: .accent, theme: ygTheme)
                                     .matchedGeometryEffect(id: "routeSegPill", in: routeSegmentNS)
                             }
                         }
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .frame(height: 26)
+        .padding(2.5)
+        .frame(height: 27)
         .background(
             Capsule()
                 .fill(YGGlassTokens.wellBackground)
-                .overlay(Capsule().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.5))
+                .overlay(Capsule().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.6))
         )
         .animation(YGMotion.indicator(reduced: reduceMotion), value: selection.wrappedValue)
     }
 
-    // MARK: - Overview Page
+    // MARK: - Overview Page (Plan A · Aurora Horizon)
 
     @ViewBuilder
     private var overviewPage: some View {
         let state = model.state
+        let isBusy = state.phase != .idle && state.phase != .connected
         let proxyAddr = YGDisplay.address(state.mixedPort)
             ?? YGDisplay.address(state.socksPort)
             ?? YGDisplay.address(state.httpPort)
@@ -1576,105 +1486,162 @@ struct YGSettingsView: View {
             overviewNoTakeoverBanner(state: state)
         }
 
-        // 1. Hero 连接台 + 双接管胶囊 + 3 跳链路条
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        if state.showsProgress && !state.isConnected && !reduceMotion {
-                            ProgressView()
-                                .controlSize(.small)
-                                .accessibilityHidden(true)
-                        } else {
-                            Circle()
-                                .fill(state.isConnected ? YGPalette.connected : Color.secondary)
-                                .frame(width: 8, height: 8)
-                                .accessibilityHidden(true)
+        // 1. 极光视界首屏双栏：左极光主控台（大极光环 + 电光蓝紫光环外框 + 双接管） + 右实时吞吐曲线
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 14) {
+                    YGAuroraConnectOrb(state: state) {
+                        onToggle?()
+                    }
+                    .disabled(!state.canToggle || onToggle == nil)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            if state.showsProgress && !state.isConnected {
+                                YGAuroraMiniSpinner(size: 13, lineWidth: 2.0)
+                                    .accessibilityHidden(true)
+                            } else {
+                                Circle()
+                                    .fill(state.isConnected ? YGPalette.connected : Color.secondary)
+                                    .frame(width: 8, height: 8)
+                                    .shadow(
+                                        color: state.isConnected ? YGPalette.connected.opacity(0.55) : .clear,
+                                        radius: 4
+                                    )
+                                    .accessibilityHidden(true)
+                            }
+                            Text(state.publicStatus)
+                                .font(.yg(17, weight: .bold))
+                                .lineLimit(1)
+                            if state.isConnected {
+                                YGTelemetryDurationView(isConnected: state.isConnected, telemetry: model.telemetry)
+                                    .font(.ygMono(11.5, weight: .semibold))
+                                    .foregroundStyle(selectedInk)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule()
+                                            .fill(ygTheme.softGradient)
+                                            .overlay(Capsule().strokeBorder(ygTheme.accent.opacity(0.26), lineWidth: 0.6))
+                                    )
+                                    .help("本次连接时长")
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Text(state.publicStatus)
-                            .font(.yg(16, weight: .semibold))
-                        if state.isConnected {
-                            YGTelemetryDurationView(isConnected: state.isConnected, telemetry: model.telemetry)
-                                .font(.ygMono(12.5, weight: .medium))
+
+                        HStack(spacing: 5) {
+                            YGNodeFlagBadge(regionCode: state.activeDisplayRegionCode)
+                            Text("\(state.activeDisplayTitle) · \(overviewSubtitle(state: state))")
+                                .font(.yg(11.5))
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Capsule().fill(YGGlassTokens.wellBackground))
-                                .help("本次连接时长")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        HStack(spacing: 7) {
+                            segmentedControl(
+                                options: Self.routeModes,
+                                selection: routeModeBinding,
+                                id: \.id,
+                                title: \.title
+                            )
+
+                            glassCapsule {
+                                Button {
+                                    NotificationCenter.default.post(name: NSNotification.Name("YGProbeNow"), object: nil)
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(YGCapsuleButtonStyle(circular: true))
+                                .disabled(!state.isConnected)
+                                .help("重新测速")
+                                .accessibilityLabel("重新测速")
+                            }
                         }
                     }
-                    Text(overviewSubtitle(state: state))
-                        .font(.yg(12))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 16)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                Spacer(minLength: 8)
-
-                YGConnectionButton(state: state, compact: false) {
-                    onToggle?()
-                }
-                .frame(width: 126)
-                .disabled(!state.canToggle || onToggle == nil)
+                // 双交互接管胶囊（Tun 虚拟网卡 / 系统代理）
+                overviewTakeoverCapsules(state: state)
             }
-
-            // 双交互接管胶囊（TUN 透明代理 / 系统代理）
-            overviewTakeoverCapsules(state: state)
-
-            Rectangle()
-                .fill(YGGlassTokens.hairlineSubtle)
-                .frame(height: 1)
-
-            // 3 跳链路条：本机 -> 节点 -> 出口
-            HStack(alignment: .top, spacing: 0) {
-                routeEndpoint(
-                    title: "本机",
-                    sub: localEndpointSub
-                ) {
-                    Image(systemName: "laptopcomputer")
-                        .font(.system(size: 13.5, weight: .medium))
-                }
-                .frame(width: 84)
-
-                YGOverviewRouteLatencySegment(
-                    isConnected: state.isConnected,
-                    telemetry: model.telemetry
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .modifier(YGCard(radius: 14))
+            .overlay {
+                YGElectricAuraBorder(
+                    shape: RoundedRectangle(cornerRadius: 14, style: .continuous),
+                    active: isBusy || state.isConnected,
+                    busy: isBusy,
+                    connected: state.isConnected,
+                    theme: ygTheme,
+                    lineWidth: 1.6
                 )
-
-                routeEndpoint(
-                    title: state.isCompanyAssignedActive ? (state.selectedNode?.displayName ?? "—") : state.activeDisplayTitle,
-                    sub: regionName
-                ) {
-                    YGNodeCircleFlag(regionCode: state.activeDisplayRegionCode)
-                }
-                .frame(width: 96)
-
-                YGOverviewHandshakeSegment(telemetry: model.telemetry)
-
-                routeEndpoint(
-                    title: "出口",
-                    sub: state.publicExitIP ?? "—"
-                ) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 13.5, weight: .medium))
-                }
-                .frame(width: 96)
             }
+            .layoutPriority(1.2)
+
+            YGThroughputAreaCard(isConnected: state.isConnected, telemetry: model.telemetry)
+                .frame(minWidth: 270, idealWidth: 320, maxWidth: 370)
+        }
+        .frame(height: 186)
+
+        // 2. 3 跳极光流光拓扑条：本机 —[流光特效]— 节点 —[流光特效]— 出口
+        HStack(alignment: .top, spacing: 0) {
+            routeEndpoint(
+                title: "本机",
+                sub: localEndpointSub,
+                accented: state.isConnected
+            ) {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(state.isConnected ? ygTheme.accentInk : Color.primary)
+            }
+            .frame(width: 96)
+
+            YGOverviewRouteLatencySegment(
+                isConnected: state.isConnected,
+                isBusy: isBusy,
+                telemetry: model.telemetry
+            )
+
+            routeEndpoint(
+                title: state.isCompanyAssignedActive ? (state.selectedNode?.displayName ?? "—") : state.activeDisplayTitle,
+                sub: regionName,
+                accented: state.isConnected
+            ) {
+                YGNodeCircleFlag(regionCode: state.activeDisplayRegionCode)
+            }
+            .frame(width: 112)
+
+            YGOverviewHandshakeSegment(
+                isConnected: state.isConnected,
+                isBusy: isBusy,
+                telemetry: model.telemetry
+            )
+
+            routeEndpoint(
+                title: "出口",
+                sub: state.publicExitIP ?? "—",
+                accented: state.isConnected
+            ) {
+                Image(systemName: "globe")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(state.isConnected ? ygTheme.accentInk : Color.primary)
+            }
+            .frame(width: 108)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .modifier(YGCard(radius: 12))
+        .padding(.vertical, 10)
+        .modifier(YGCard(radius: 13))
 
-        // 2. 左右双卡：实时吞吐面积图 & 真高度链路延迟 Sparkline（独立订阅 telemetry，零整窗重绘）
-        HStack(spacing: 10) {
-            YGThroughputAreaCard(isConnected: state.isConnected, telemetry: model.telemetry)
-            YGLatencySparklineCard(isConnected: state.isConnected, telemetry: model.telemetry)
-        }
-        .frame(height: 156)
+        // 3. 首屏 4 列常用节点快切（免跳转一键切换节点）
+        overviewQuickNodesCard(state: state)
 
-        // 3. 底部左右并排：本地代理端口卡 + 当前节点/配额卡
+        // 4. 底部左右并排：本地代理端口卡 + 当前节点/配额卡
         HStack(alignment: .top, spacing: 10) {
             overviewLocalProxyCard(state: state, proxyAddr: proxyAddr)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -1683,11 +1650,242 @@ struct YGSettingsView: View {
         }
         .fixedSize(horizontal: false, vertical: true)
 
+        // 5. 链路延迟波形详情卡
+        YGLatencySparklineCard(isConnected: state.isConnected, telemetry: model.telemetry)
+            .frame(height: 128)
+
         if let applyError {
             Text(applyError)
                 .font(.yg(11.5))
                 .foregroundStyle(.red)
         }
+    }
+
+    @ViewBuilder
+    private func overviewQuickNodesCard(state: VPNPanelState) -> some View {
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+        if state.isCompanyAssignedActive {
+            let candidates = quickCompanyNodes(from: state)
+            if !candidates.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("常用节点快切")
+                            .font(.yg(12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text("\(state.nodes.filter(\.isConfigured).count) 可用")
+                            .font(.yg(10.5, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(YGGlassTokens.wellBackground))
+                        Spacer(minLength: 4)
+                        Button {
+                            withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
+                                page = .proxies
+                            }
+                        } label: {
+                            Text("全部节点 ›")
+                                .font(.yg(11, weight: .medium))
+                                .foregroundStyle(selectedInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(candidates) { node in
+                            let selected = node.id == state.selectedID
+                            let timing = state.timing(node)
+                            let isLive = state.isLive(node)
+                            let canTap = node.isConfigured && !node.isMaintenance && state.canManageNodes
+                            Button {
+                                onSelect?(node.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    YGRegionFlag(regionCode: node.resolvedRegionCode, compact: true)
+                                        .frame(width: 22, height: 15)
+                                    Text(node.displayName)
+                                        .font(.yg(12.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? selectedInk : Color.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 2)
+                                    if isLive {
+                                        YGTelemetryLatencyText(
+                                            isConnected: true,
+                                            telemetry: model.telemetry,
+                                            font: .ygMono(11, weight: .semibold)
+                                        )
+                                    } else {
+                                        Text(timing.value)
+                                            .font(.ygMono(11, weight: .semibold))
+                                            .monospacedDigit()
+                                            .foregroundStyle(timing.color)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 36)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    YGAuroraSurface(
+                                        shape: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                                        style: selected ? .tinted : .elevated,
+                                        theme: ygTheme
+                                    )
+                                )
+                                .overlay {
+                                    if selected && state.isConnected {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(ygTheme.barGradient, lineWidth: 1.15)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.975))
+                            .disabled(!canTap)
+                            .opacity(canTap ? 1 : 0.55)
+                        }
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .modifier(YGCard(radius: 13))
+            }
+        } else if let parsed = state.activeSubscriptionParsed,
+                  let primaryName = state.activePrimaryGroupName,
+                  let group = parsed.proxyGroups.first(where: { $0.name == primaryName }) {
+            let current = state.currentSelection(for: group)
+            let members = quickSubscriptionMembers(group: group, state: state, current: current)
+            let selectable = group.type.lowercased() == "select"
+            if !members.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("常用节点快切")
+                            .font(.yg(12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        Text(group.name)
+                            .font(.yg(10.5, weight: .medium))
+                            .foregroundStyle(ygTheme.accentInk)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(ygTheme.softGradient))
+                        Spacer(minLength: 4)
+                        Button {
+                            withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
+                                page = .proxies
+                            }
+                        } label: {
+                            Text("全部分组 ›")
+                                .font(.yg(11, weight: .medium))
+                                .foregroundStyle(selectedInk)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(members, id: \.self) { member in
+                            let selected = member == current
+                            let regionCode = YGRegion.infer(alias: member, serverLabel: "", id: "")
+                            let delay = state.delay(for: member, in: group.name)
+                            Button {
+                                if selectable {
+                                    onSelectProxyInGroup?(group.name, member)
+                                } else {
+                                    withAnimation(YGMotion.indicator(reduced: reduceMotion)) {
+                                        page = .proxies
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if let regionCode {
+                                        YGRegionFlag(regionCode: regionCode, compact: true)
+                                            .frame(width: 22, height: 15)
+                                    } else {
+                                        Image(systemName: "network")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(selected ? selectedInk : .secondary)
+                                    }
+                                    Text(member)
+                                        .font(.yg(12.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? selectedInk : Color.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 2)
+                                    if let delay {
+                                        switch delay {
+                                        case .ms(let ms):
+                                            Text("\(ms) ms")
+                                                .font(.ygMono(11, weight: .semibold))
+                                                .foregroundStyle(YGPalette.latency(Double(ms)))
+                                                .fixedSize()
+                                        case .timeout:
+                                            Text("超时")
+                                                .font(.yg(10.5, weight: .semibold))
+                                                .foregroundStyle(YGPalette.latency(nil, timedOut: true))
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 36)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    YGAuroraSurface(
+                                        shape: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                                        style: selected ? .tinted : .elevated,
+                                        theme: ygTheme
+                                    )
+                                )
+                                .overlay {
+                                    if selected && state.isConnected {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(ygTheme.barGradient, lineWidth: 1.15)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.975))
+                        }
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .modifier(YGCard(radius: 13))
+            }
+        }
+    }
+
+    private func quickCompanyNodes(from state: VPNPanelState) -> [VPNNodeOption] {
+        let usable = state.nodes.filter { $0.isConfigured && !$0.isMaintenance }
+        guard !usable.isEmpty else { return [] }
+        var picked: [VPNNodeOption] = []
+        if let active = usable.first(where: { $0.id == state.selectedID }) {
+            picked.append(active)
+        }
+        for node in usable where !picked.contains(where: { $0.id == node.id }) {
+            picked.append(node)
+            if picked.count >= 4 { break }
+        }
+        return picked
+    }
+
+    private func quickSubscriptionMembers(
+        group: YGYAMLProxyGroup,
+        state: VPNPanelState,
+        current: String?
+    ) -> [String] {
+        let usable = state.proxyMembers(for: group).filter { !VPNPanelState.isBuiltinAction($0) }
+        guard !usable.isEmpty else { return [] }
+        var picked: [String] = []
+        if let current, usable.contains(current) {
+            picked.append(current)
+        }
+        for item in usable where !picked.contains(item) {
+            picked.append(item)
+            if picked.count >= 4 { break }
+        }
+        return picked
     }
 
     private func overviewNoTakeoverBanner(state: VPNPanelState) -> some View {
@@ -1702,13 +1900,14 @@ struct YGSettingsView: View {
             Button {
                 triggerOverviewTunToggle()
             } label: {
-                Text(state.tunInstalling ? "授权中…" : "一键开启 TUN")
+                Text(state.tunInstalling ? "授权中…" : "一键开启 Tun")
                     .font(.yg(11.5, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(Capsule().fill(YGAuthPalette.amber.opacity(0.18)))
+                    .padding(.horizontal, 10)
+                    .frame(height: 23)
+                    .background(Capsule().fill(YGAuthPalette.amber.opacity(0.20)))
+                    .overlay(Capsule().strokeBorder(YGAuthPalette.amber.opacity(0.36), lineWidth: 0.7))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
             .disabled(state.tunInstalling || applying)
 
             Button {
@@ -1716,11 +1915,11 @@ struct YGSettingsView: View {
             } label: {
                 Text("开启系统代理")
                     .font(.yg(11.5, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(Capsule().fill(YGGlassTokens.cardBackground.opacity(0.85)))
+                    .padding(.horizontal, 10)
+                    .frame(height: 23)
+                    .background(YGAuroraSurface(shape: Capsule(), style: .elevated, theme: ygTheme))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
             .disabled(applying)
         }
         .foregroundStyle(YGAuthPalette.amber)
@@ -1767,8 +1966,8 @@ struct YGSettingsView: View {
 
         return HStack(spacing: 8) {
             overviewTakeoverPill(
-                symbol: "network.badge.shield.half.filled",
-                title: "TUN 透明代理",
+                symbol: "shield.lefthalf.filled",
+                title: "Tun 虚拟网卡",
                 subtitle: tunSubtitle,
                 badge: tunBadge,
                 active: tunEnabled,
@@ -1805,13 +2004,22 @@ struct YGSettingsView: View {
         disabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         return Button(action: action) {
             HStack(spacing: 9) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(live ? YGPalette.connected.opacity(0.14) : (active ? ygTheme.accent.opacity(0.14) : YGGlassTokens.wellBackground))
+                    if active {
+                        YGAuroraSurface(
+                            shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                            style: .accent,
+                            theme: ygTheme
+                        )
                         .frame(width: 28, height: 28)
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(YGGlassTokens.wellBackground)
+                            .frame(width: 28, height: 28)
+                    }
                     if busy && !reduceMotion {
                         ProgressView()
                             .controlSize(.mini)
@@ -1819,7 +2027,7 @@ struct YGSettingsView: View {
                     } else {
                         Image(systemName: symbol)
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(live ? YGPalette.connected : (active ? ygTheme.accentInk : Color.secondary))
+                            .foregroundStyle(active ? ygTheme.buttonText : Color.secondary)
                     }
                 }
 
@@ -1847,24 +2055,29 @@ struct YGSettingsView: View {
                             live ? YGAuthPalette.greenSoft : (active ? ygTheme.accent.opacity(0.14) : YGGlassTokens.wellBackground)
                         )
                     )
+                    .overlay(
+                        Capsule().strokeBorder(
+                            live ? YGPalette.connected.opacity(0.24) : .clear,
+                            lineWidth: 0.6
+                        )
+                    )
                     .fixedSize()
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                shape
-                    .fill(active ? ygTheme.accent.opacity(0.08) : YGGlassTokens.insetCardBackground)
-                    .overlay(
-                        shape.strokeBorder(
-                            active ? ygTheme.accent.opacity(0.36) : YGGlassTokens.hairlineSubtle,
-                            lineWidth: active ? 0.9 : 0.75
-                        )
-                    )
-            )
+            .background {
+                if active {
+                    YGAuroraSurface(shape: shape, style: .tinted, theme: ygTheme)
+                } else {
+                    shape
+                        .fill(YGGlassTokens.insetCardBackground)
+                        .overlay(shape.strokeBorder(YGGlassTokens.hairlineSubtle, lineWidth: 0.75))
+                }
+            }
             .contentShape(shape)
         }
-        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.985))
+        .buttonStyle(YGSelectableCardButtonStyle(scale: 0.98))
         .disabled(disabled)
         .opacity(disabled && !busy ? 0.6 : 1)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -2027,11 +2240,11 @@ struct YGSettingsView: View {
                                 .font(.yg(10.5, weight: .medium))
                         }
                         .foregroundStyle(copiedShellEnv ? YGPalette.connected : Color.secondary)
-                        .padding(.horizontal, 7)
-                        .frame(height: 22)
-                        .background(Capsule().fill(YGGlassTokens.wellBackground))
+                        .padding(.horizontal, 8)
+                        .frame(height: 23)
+                        .background(YGAuroraSurface(shape: Capsule(), style: .elevated, theme: ygTheme))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(YGSelectableCardButtonStyle(scale: 0.96))
                     .help("复制 export https_proxy / http_proxy / all_proxy 命令到终端")
                     .task(id: copyShellEnvCount) {
                         guard copiedShellEnv else { return }
@@ -2115,11 +2328,15 @@ struct YGSettingsView: View {
                                 .fill(YGGlassTokens.wellBackground)
                                 .overlay(alignment: .leading) {
                                     Capsule()
-                                        .fill(barColor)
+                                        .fill(
+                                            (usage.isExpired || usage.usageFraction >= 1.0 || usage.usageFraction >= 0.8)
+                                                ? AnyShapeStyle(barColor)
+                                                : AnyShapeStyle(ygTheme.barGradient)
+                                        )
                                         .frame(width: max(usage.usedBytes > 0 ? 4 : 0, geo.size.width * usage.usageFraction))
                                 }
                         }
-                        .frame(height: 5)
+                        .frame(height: 5.5)
                     }
                 } else {
                     HStack(spacing: 8) {
@@ -2200,11 +2417,15 @@ struct YGSettingsView: View {
                                 .fill(YGGlassTokens.wellBackground)
                                 .overlay(alignment: .leading) {
                                     Capsule()
-                                        .fill(barColor)
+                                        .fill(
+                                            (mt?.isExceeded == true || mt?.isWarning == true)
+                                                ? AnyShapeStyle(barColor)
+                                                : AnyShapeStyle(ygTheme.barGradient)
+                                        )
                                         .frame(width: max(usedBytes > 0 ? 4 : 0, geo.size.width * fraction))
                                 }
                         }
-                        .frame(height: 5)
+                        .frame(height: 5.5)
                     }
                     .help(mt.map {
                         "本月下行 \(YGDisplay.bytes(Double($0.rxBytes))) · 上行 \(YGDisplay.bytes(Double($0.txBytes)))"
@@ -2261,16 +2482,27 @@ struct YGSettingsView: View {
         return "\(modeTitle) · 指定应用经本地代理出站"
     }
 
-    private func routeEndpoint<Icon: View>(title: String, sub: String, @ViewBuilder icon: () -> Icon) -> some View {
+    private func routeEndpoint<Icon: View>(
+        title: String,
+        sub: String,
+        accented: Bool = false,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
         VStack(spacing: 3.5) {
             ZStack {
-                Circle()
-                    .fill(colorScheme == .dark ? Color(white: 0.24) : Color.white)
-                    .overlay(Circle().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75))
-                    .shadow(color: .black.opacity(0.08), radius: 2.5, y: 1)
+                YGAuroraSurface(
+                    shape: Circle(),
+                    style: accented ? .tinted : .elevated,
+                    theme: ygTheme
+                )
+                if accented {
+                    Circle()
+                        .strokeBorder(ygTheme.barGradient, lineWidth: 1.0)
+                        .opacity(0.65)
+                }
                 icon()
             }
-            .frame(width: 30, height: 30)
+            .frame(width: 32, height: 32)
 
             Text(title)
                 .font(.yg(11.5, weight: .semibold))
@@ -2451,7 +2683,7 @@ struct YGSettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("外观与主题")
                     .font(.yg(10.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
                     .padding(.top, 0)
                     .padding(.bottom, 4)
@@ -2480,7 +2712,7 @@ struct YGSettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(section.title)
                 .font(.yg(10.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
                 .padding(.top, isFirst ? 0 : 14)
                 .padding(.bottom, 4)
@@ -2649,15 +2881,15 @@ struct YGSettingsView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("TUN 模式")
+                    Text("Tun 虚拟网卡")
                         .font(.yg(13))
                     Text("接管终端和不走系统代理的应用，首次需要授权")
                         .font(.yg(11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 tunStatusControl
-                Toggle("TUN 模式", isOn: Binding(
+                Toggle("Tun 虚拟网卡", isOn: Binding(
                     get: { settings.tunEnabled },
                     set: { enabled in
                         var updated = settings
@@ -3515,85 +3747,268 @@ private struct YGNodeFlagBadge: View {
     let regionCode: String?
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-        if regionCode == "JP" {
-            shape.fill(.white)
-                .overlay(YGJapanFlagDot(diameter: 5.5))
-                .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
-                .frame(width: 15, height: 10.5)
-        } else if let flag = YGRegion.flag(for: regionCode) {
-            shape.fill(.white)
-                .overlay {
-                    Text(flag)
-                        .font(.system(size: 11))
-                        .minimumScaleFactor(0.5)
-                }
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5))
-                .frame(width: 15, height: 10.5)
-        } else {
-            Image(systemName: "globe")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
+        YGRegionFlag(regionCode: regionCode, compact: true)
+            .frame(width: 22, height: 15)
     }
 }
 
 private struct YGNodeCircleFlag: View {
     let regionCode: String?
+    @Environment(\.ygTheme) private var ygTheme
 
     var body: some View {
-        if regionCode == "JP" {
-            Circle()
-                .fill(.white)
-                .overlay(YGJapanFlagDot(diameter: 13))
-        } else if let flag = YGRegion.flag(for: regionCode) {
-            Text(flag)
-                .font(.system(size: 20))
+        let code = YGRegion.normalizedCode(regionCode)
+        if let code, code != "OTHER" {
+            Text(code)
+                .font(.ygMono(11.5, weight: .bold))
+                .foregroundStyle(ygTheme.accentInk)
         } else {
             Image(systemName: "server.rack")
-                .font(.system(size: 14, weight: .medium))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(ygTheme.accentInk)
         }
     }
 }
 
 // MARK: - Isolated Live Telemetry Subviews (Overview & Diagnostics)
 
-private struct YGOverviewRouteLatencySegment: View {
+/// Tactile hover & press button style for the Aurora Horizon top navigation pill items.
+private struct HorizonNavTabButtonStyle: ButtonStyle {
+    let selected: Bool
+    let theme: YGThemeColor
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        configuration.label
+            .background {
+                if !selected && (hovering || pressed) {
+                    Capsule()
+                        .fill(YGGlassTokens.wellBackground.opacity(pressed ? 1.5 : 1.0))
+                }
+            }
+            .scaleEffect(pressed && !reduceMotion ? 0.965 : 1.0)
+            .animation(YGMotion.hover(reduced: reduceMotion), value: hovering)
+            .animation(pressed ? nil : YGMotion.pressRelease(reduced: reduceMotion), value: pressed)
+            .onHover { hovering = $0 }
+    }
+}
+
+/// Animated electric blue-violet flowing data track between 本机 -> 节点 -> 出口.
+private struct YGFlowingRouteTrack: View {
     let isConnected: Bool
-    @ObservedObject var telemetry: YGTelemetryModel
-    @Environment(\.ygTheme) private var ygTheme
+    let isBusy: Bool
+    let phaseOffset: Double
+    let theme: YGThemeColor
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let pillText = isConnected ? telemetry.latestLatencyText : "—"
-        let pillColor: Color = isConnected ? telemetry.latencyColor : .secondary
+        if isConnected || isBusy {
+            if reduceMotion {
+                staticAuroraLine
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { tick in
+                    let t = tick.date.timeIntervalSinceReferenceDate
+                    Canvas { context, size in
+                        let w = size.width
+                        let midY = size.height * 0.5
+                        guard w > 16 else { return }
+
+                        let startPt = CGPoint(x: 6, y: midY)
+                        let endPt = CGPoint(x: w - 6, y: midY)
+                        var basePath = Path()
+                        basePath.move(to: startPt)
+                        basePath.addLine(to: endPt)
+
+                        let railColors: [Color] = [
+                            theme.gradientStart.opacity(0.35),
+                            YGThemeColor.auroraIce.opacity(0.75),
+                            YGThemeColor.auroraLavender.opacity(0.75),
+                            theme.gradientEnd.opacity(0.45)
+                        ]
+
+                        // 1. Soft neon underglow when connected
+                        if isConnected {
+                            context.drawLayer { glow in
+                                glow.addFilter(.blur(radius: 3.2))
+                                glow.stroke(
+                                    basePath,
+                                    with: .linearGradient(
+                                        Gradient(colors: railColors),
+                                        startPoint: startPt,
+                                        endPoint: endPt
+                                    ),
+                                    style: StrokeStyle(lineWidth: 4.0, lineCap: .round)
+                                )
+                            }
+                        }
+
+                        // 2. Crisp core track
+                        context.stroke(
+                            basePath,
+                            with: .linearGradient(
+                                Gradient(colors: railColors),
+                                startPoint: startPt,
+                                endPoint: endPt
+                            ),
+                            style: StrokeStyle(lineWidth: isConnected ? 2.0 : 1.6, lineCap: .round)
+                        )
+
+                        // 3. Flowing electric comet beams & micro data particles from left -> right
+                        let speed: Double = isBusy ? 0.95 : 0.62
+                        let beamCount = isConnected ? 2 : 1
+                        let inset: CGFloat = 14
+                        let span = max(8, w - inset * 2)
+
+                        for i in 0..<beamCount {
+                            let progress = (t * speed + phaseOffset + Double(i) * (1.0 / Double(beamCount)))
+                                .truncatingRemainder(dividingBy: 1.0)
+                            let edgeAlpha = min(1.0, min(progress / 0.12, (1.0 - progress) / 0.12))
+                            guard edgeAlpha > 0.02 else { continue }
+
+                            let headX = inset + CGFloat(progress) * span
+                            let tailLen = min(span * (isBusy ? 0.32 : 0.26), 66)
+                            let tailX = max(inset, headX - tailLen)
+
+                            if headX > tailX + 2 {
+                                var comet = Path()
+                                comet.move(to: CGPoint(x: tailX, y: midY))
+                                comet.addLine(to: CGPoint(x: headX, y: midY))
+
+                                let cometGradient: Gradient = colorScheme == .dark
+                                    ? Gradient(stops: [
+                                        .init(color: theme.gradientStart.opacity(0.0), location: 0.0),
+                                        .init(color: YGThemeColor.auroraIce.opacity(0.76 * edgeAlpha), location: 0.55),
+                                        .init(color: YGThemeColor.auroraLavender.opacity(0.95 * edgeAlpha), location: 0.85),
+                                        .init(color: Color.white.opacity(0.98 * edgeAlpha), location: 1.0),
+                                    ])
+                                    : Gradient(stops: [
+                                        .init(color: theme.gradientStart.opacity(0.0), location: 0.0),
+                                        .init(color: theme.gradientStart.opacity(0.72 * edgeAlpha), location: 0.45),
+                                        .init(color: YGThemeColor.auroraPeriwinkle.opacity(0.92 * edgeAlpha), location: 0.78),
+                                        .init(color: theme.gradientEnd.opacity(0.98 * edgeAlpha), location: 1.0),
+                                    ])
+
+                                // Glowing aura around comet
+                                context.drawLayer { layer in
+                                    layer.addFilter(.blur(radius: colorScheme == .dark ? 2.4 : 1.8))
+                                    layer.stroke(
+                                        comet,
+                                        with: .linearGradient(
+                                            cometGradient,
+                                            startPoint: CGPoint(x: tailX, y: midY),
+                                            endPoint: CGPoint(x: headX, y: midY)
+                                        ),
+                                        style: StrokeStyle(lineWidth: colorScheme == .dark ? 4.2 : 3.6, lineCap: .round)
+                                    )
+                                }
+
+                                // Razor bright beam core
+                                context.stroke(
+                                    comet,
+                                    with: .linearGradient(
+                                        cometGradient,
+                                        startPoint: CGPoint(x: tailX, y: midY),
+                                        endPoint: CGPoint(x: headX, y: midY)
+                                    ),
+                                    style: StrokeStyle(lineWidth: 2.4, lineCap: .round)
+                                )
+
+                                // Bright spark head dot
+                                let dotRect = CGRect(x: headX - 2.3, y: midY - 2.3, width: 4.6, height: 4.6)
+                                context.fill(
+                                    Path(ellipseIn: dotRect),
+                                    with: .color((colorScheme == .dark ? Color.white : YGThemeColor.auroraViolet).opacity(edgeAlpha))
+                                )
+                            }
+                        }
+
+                        // 4. Breathing terminal anchor nodes
+                        let pulse = 0.72 + 0.28 * sin(t * 3.0 + phaseOffset * 6.0)
+                        for anchorX in [CGFloat(10), w - 10] {
+                            let haloRect = CGRect(x: anchorX - 4.8, y: midY - 4.8, width: 9.6, height: 9.6)
+                            context.fill(
+                                Path(ellipseIn: haloRect),
+                                with: .color(YGThemeColor.auroraIce.opacity(0.28 * pulse))
+                            )
+                            let coreRect = CGRect(x: anchorX - 2.6, y: midY - 2.6, width: 5.2, height: 5.2)
+                            context.fill(
+                                Path(ellipseIn: coreRect),
+                                with: .color(anchorX < w * 0.5 ? theme.gradientStart : theme.gradientEnd)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Calm dashed standby line when disconnected
+            Canvas { context, size in
+                let midY = size.height * 0.5
+                var line = Path()
+                line.move(to: CGPoint(x: 6, y: midY))
+                line.addLine(to: CGPoint(x: max(6, size.width - 6), y: midY))
+                context.stroke(
+                    line,
+                    with: .color(YGGlassTokens.hairline),
+                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 4])
+                )
+            }
+        }
+    }
+
+    private var staticAuroraLine: some View {
+        ZStack {
+            Capsule()
+                .fill(theme.barGradient)
+                .frame(height: 2)
+                .padding(.horizontal, 6)
+            HStack {
+                Circle().fill(theme.gradientStart).frame(width: 5.5, height: 5.5)
+                Spacer()
+                Circle().fill(theme.gradientEnd).frame(width: 5.5, height: 5.5)
+            }
+            .padding(.horizontal, 10)
+        }
+    }
+}
+
+private struct YGOverviewRouteLatencySegment: View {
+    let isConnected: Bool
+    let isBusy: Bool
+    @ObservedObject var telemetry: YGTelemetryModel
+    @Environment(\.ygTheme) private var ygTheme
+
+    var body: some View {
+        let pillText = isConnected ? telemetry.latestLatencyText : (isBusy ? "连接中…" : "—")
+        let pillColor: Color = isConnected ? telemetry.latencyColor : (isBusy ? ygTheme.accentInk : .secondary)
         VStack(spacing: 4) {
             ZStack {
-                Rectangle()
-                    .fill(ygTheme.accent.opacity(0.40))
-                    .frame(height: 2)
-                HStack {
-                    Circle().fill(ygTheme.accent).frame(width: 5.5, height: 5.5)
-                    Spacer()
-                    Circle().fill(ygTheme.accent).frame(width: 5.5, height: 5.5)
-                }
-                .padding(.horizontal, 10)
+                YGFlowingRouteTrack(
+                    isConnected: isConnected,
+                    isBusy: isBusy,
+                    phaseOffset: 0.0,
+                    theme: ygTheme
+                )
 
                 Text(pillText)
                     .font(.ygMono(10.5, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(pillColor)
-                    .padding(.horizontal, 8)
-                    .frame(height: 19)
+                    .padding(.horizontal, 9)
+                    .frame(height: 20)
                     .background(
-                        Capsule()
-                            .fill(colorScheme == .dark ? Color(white: 0.24) : Color.white)
-                            .overlay(Capsule().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75))
-                            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                        YGAuroraSurface(
+                            shape: Capsule(),
+                            style: .elevated,
+                            theme: ygTheme
+                        )
                     )
             }
-            .frame(height: 30)
+            .frame(height: 32)
 
             Text("隧道往返")
                 .font(.yg(10))
@@ -3606,37 +4021,36 @@ private struct YGOverviewRouteLatencySegment: View {
 }
 
 private struct YGOverviewHandshakeSegment: View {
+    let isConnected: Bool
+    let isBusy: Bool
     @ObservedObject var telemetry: YGTelemetryModel
     @Environment(\.ygTheme) private var ygTheme
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
-                Rectangle()
-                    .fill(ygTheme.accent.opacity(0.40))
-                    .frame(height: 2)
-                HStack {
-                    Circle().fill(ygTheme.accent).frame(width: 5.5, height: 5.5)
-                    Spacer()
-                    Circle().fill(ygTheme.accent).frame(width: 5.5, height: 5.5)
-                }
-                .padding(.horizontal, 10)
+                YGFlowingRouteTrack(
+                    isConnected: isConnected,
+                    isBusy: isBusy,
+                    phaseOffset: 0.42,
+                    theme: ygTheme
+                )
 
                 Text(telemetry.localTimeText)
                     .font(.ygMono(10.5, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(.primary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 19)
+                    .padding(.horizontal, 9)
+                    .frame(height: 20)
                     .background(
-                        Capsule()
-                            .fill(colorScheme == .dark ? Color(white: 0.24) : Color.white)
-                            .overlay(Capsule().strokeBorder(YGGlassTokens.hairline, lineWidth: 0.75))
-                            .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
+                        YGAuroraSurface(
+                            shape: Capsule(),
+                            style: .elevated,
+                            theme: ygTheme
+                        )
                     )
             }
-            .frame(height: 30)
+            .frame(height: 32)
 
             Text("最近握手")
                 .font(.yg(10))
@@ -3730,10 +4144,10 @@ private struct YGThroughputAreaCard: View {
                         size: size,
                         values: telemetry.downHistory,
                         maxY: maxY,
-                        strokeColor: ygTheme.accent,
-                        topFill: ygTheme.accent.opacity(0.26),
-                        bottomFill: ygTheme.accent.opacity(0.01),
-                        lineWidth: 1.75
+                        strokeGradient: [ygTheme.gradientStart, YGThemeColor.auroraIce, ygTheme.gradientEnd],
+                        topFill: ygTheme.gradientStart.opacity(0.28),
+                        bottomFill: ygTheme.gradientEnd.opacity(0.02),
+                        lineWidth: 2.0
                     )
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3742,14 +4156,14 @@ private struct YGThroughputAreaCard: View {
                     Text("峰值 \(YGDisplay.bytes(peakBytes))/s")
                         .font(.ygMono(9.5, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(YGGlassTokens.cardBackground.opacity(0.78)))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(YGGlassTokens.cardBackground.opacity(0.86)))
                 } else if !isConnected {
                     Text("连接后实时绘制")
                         .font(.yg(10.5))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
             }
@@ -3759,12 +4173,12 @@ private struct YGThroughputAreaCard: View {
                 Text("累计下行 \(isConnected || telemetry.rxBytes > 0 ? YGDisplay.bytes(Double(telemetry.rxBytes)) : "—")")
                     .font(.yg(10.5))
                     .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 Text("累计上行 \(isConnected || telemetry.txBytes > 0 ? YGDisplay.bytes(Double(telemetry.txBytes)) : "—")")
                     .font(.yg(10.5))
                     .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
             .lineLimit(1)
         }
@@ -3779,16 +4193,17 @@ private struct YGThroughputAreaCard: View {
         size: CGSize,
         values: [Double],
         maxY: Double,
-        strokeColor: Color,
+        strokeColor: Color? = nil,
+        strokeGradient: [Color]? = nil,
         topFill: Color,
         bottomFill: Color,
         lineWidth: CGFloat
     ) {
         let count = values.count
         guard count >= 2, maxY > 0 else { return }
-        let slots = max(YGTelemetryModel.maxHistoryCount - 1, count - 1)
+        let slots = max(count - 1, 1)
         let stepX = size.width / CGFloat(slots)
-        let startX = size.width - CGFloat(count - 1) * stepX
+        let startX: CGFloat = 0
         let bottomY = size.height - 1.5
         let usableH = max(4, size.height - 8)
 
@@ -3827,11 +4242,23 @@ private struct YGThroughputAreaCard: View {
                 endPoint: CGPoint(x: 0, y: size.height)
             )
         )
-        context.stroke(
-            line,
-            with: .color(strokeColor),
-            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
-        )
+        if let strokeGradient {
+            context.stroke(
+                line,
+                with: .linearGradient(
+                    Gradient(colors: strokeGradient),
+                    startPoint: CGPoint(x: 0, y: 0),
+                    endPoint: CGPoint(x: size.width, y: 0)
+                ),
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+            )
+        } else if let strokeColor {
+            context.stroke(
+                line,
+                with: .color(strokeColor),
+                style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+            )
+        }
     }
 }
 
@@ -3873,7 +4300,7 @@ private struct YGLatencySparklineCard: View {
                 Text("波动 \(rangeText)")
                     .font(.yg(10.5))
                     .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 Text("超时 \(window.timeouts)")
                     .font(.yg(10.5, weight: fails > 0 ? .semibold : .regular))
@@ -3930,11 +4357,12 @@ private struct YGLatencySparklineCanvas: View {
                     }
                 }
 
-                let spacing: CGFloat = 2
-                let barWidth = max(2, (w - CGFloat(slotCount - 1) * spacing) / CGFloat(slotCount))
-                let leadingEmptySlots = max(0, slotCount - recent.count)
+                let visibleSlots = recent.isEmpty ? slotCount : min(slotCount, max(recent.count, 18))
+                let spacing: CGFloat = 2.5
+                let barWidth = max(2, (w - CGFloat(visibleSlots - 1) * spacing) / CGFloat(visibleSlots))
+                let leadingEmptySlots = max(0, visibleSlots - recent.count)
 
-                for slot in 0..<slotCount {
+                for slot in 0..<visibleSlots {
                     let x = CGFloat(slot) * (barWidth + spacing)
                     if slot < leadingEmptySlots {
                         let placeholderRect = CGRect(x: x, y: bottomY - 3, width: barWidth, height: 3)
@@ -4202,7 +4630,7 @@ private struct YGDiagnostics: View {
             checkDivider
             checkRow(
                 ok: state.tunActive,
-                title: "TUN 透明代理",
+                title: "Tun 虚拟网卡",
                 value: tunStatusText
             )
         }

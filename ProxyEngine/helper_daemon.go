@@ -27,7 +27,8 @@ const (
 	helperDefaultSocketPath        = "/var/run/com.winjay.personalvpn.helper.sock"
 	helperDefaultProxySnapshotPath = "/var/db/com.winjay.personalvpn.helper-proxy.json"
 	helperLegacyProxySnapshotPath  = "/var/run/com.winjay.personalvpn.helper-proxy.json"
-	helperProtocolVersion          = "2"
+	helperDefaultMihomoStatePath   = "/var/db/com.winjay.personalvpn.helper-mihomo.json"
+	helperProtocolVersion          = "3"
 	helperCallerBundleID           = "com.winjay.personalvpn"
 	helperInstalledAppExec         = "/Applications/YG VPN.app/Contents/MacOS/YG VPN"
 	helperAppExecSuffix            = "/YG VPN.app/Contents/MacOS/YG VPN"
@@ -36,6 +37,12 @@ const (
 	helperMaxUnixPathBytes         = 103
 	helperConnReadTimeout          = 5 * time.Second
 	helperConnWriteTimeout         = 5 * time.Second
+)
+
+var (
+	macNetworkSetupBinary    = "/usr/sbin/networksetup"
+	macNetworkSetupTimeout   = 3 * time.Second
+	platformProcessStartTime func(pid int) (sec int64, usec int64, ok bool)
 )
 
 type peerCredentials struct {
@@ -69,12 +76,15 @@ type helperResponse struct {
 type helperOptions struct {
 	SocketPath          string
 	ProxySnapshotPath   string
+	MihomoStatePath     string
 	PeerCreds           func(*net.UnixConn) (peerCredentials, error)
 	LookupHomeDir       func(uid uint32) (string, error)
 	ValidateCaller      func(creds peerCredentials, callerHome string) error
 	VerifyCodeSign      func(targetPath, expectedIdentifier string) error
 	ProcessAlive        func(pid int) bool
 	ProcessExecPath     func(pid int) (string, error)
+	ProcessStartTime    func(pid int) (sec int64, usec int64, ok bool)
+	SignalProcess       func(pid int, sig syscall.Signal) error
 	WaitProcessExit     func(ctx context.Context, pid int) (exited bool, supported bool)
 	WatchdogInterval    time.Duration
 	StopTimeout         time.Duration
@@ -131,6 +141,23 @@ type persistedProxySnapshot struct {
 	Services      map[string]managedServiceProxy `json:"services"`
 }
 
+type persistedMihomoState struct {
+	Version       int    `json:"version"`
+	PID           int    `json:"pid"`
+	MihomoPath    string `json:"mihomoPath"`
+	ExecPath      string `json:"execPath,omitempty"`
+	StartedAtUnix int64  `json:"startedAtUnix"`
+	StartTimeSec  int64  `json:"startTimeSec,omitempty"`
+	StartTimeUsec int64  `json:"startTimeUsec,omitempty"`
+	WorkDir       string `json:"workDir,omitempty"`
+	ConfigPath    string `json:"configPath,omitempty"`
+	ControlSocket string `json:"controlSocket,omitempty"`
+	CallerUID     uint32 `json:"callerUid,omitempty"`
+	CallerGID     uint32 `json:"callerGid,omitempty"`
+	OwnerPid      int    `json:"ownerPid,omitempty"`
+	OwnerExecPath string `json:"ownerExecPath,omitempty"`
+}
+
 type helperServer struct {
 	opts      helperOptions
 	daemonCtx context.Context
@@ -138,6 +165,8 @@ type helperServer struct {
 	procMu                sync.Mutex
 	proxyMu               sync.Mutex
 	stateMu               sync.RWMutex
+	mihomoStateMu         sync.Mutex
+	mihomoStateGen        uint64
 	nextGen               uint64
 	current               *managedMihomo
 	proxySnapshots        map[string]managedServiceProxy
@@ -191,38 +220,61 @@ func defaultHelperOptions() helperOptions {
 	return helperOptions{
 		SocketPath:          helperDefaultSocketPath,
 		ProxySnapshotPath:   helperDefaultProxySnapshotPath,
+		MihomoStatePath:     helperDefaultMihomoStatePath,
 		PeerCreds:           peerCredentialsFromConn,
 		LookupHomeDir:       lookupUserHomeDir,
 		VerifyCodeSign:      verifyCodeSign,
 		ProcessAlive:        processAlive,
 		ProcessExecPath:     procPIDPath,
+		ProcessStartTime:    platformProcessStartTime,
+		SignalProcess:       syscall.Kill,
 		WaitProcessExit:     waitProcessExit,
 		WatchdogInterval:    1 * time.Second,
 		StopTimeout:         5 * time.Second,
 		ControlReadyTimeout: 5 * time.Second,
 		RunNetworkSetup:     runMacNetworkSetup,
 		LoopbackPortAlive:   defaultLoopbackPortAlive,
-		FlushDNSCache:       defaultFlushMacDNSCache,
+		FlushDNSCache:       flushMacDNSCache,
 	}
 }
 
 func runMacNetworkSetup(args ...string) ([]byte, error) {
-	return exec.Command("/usr/sbin/networksetup", args...).Output()
+	return runMacNetworkSetupWithTimeout(macNetworkSetupTimeout, args...)
+}
+
+func runMacNetworkSetupWithTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, macNetworkSetupBinary, args...)
+	cmd.WaitDelay = 500 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return out, fmt.Errorf("networksetup timed out after %v: %w", timeout, context.DeadlineExceeded)
+	}
+	return out, err
 }
 
 func defaultLoopbackPortAlive(port int) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 180*time.Millisecond)
-	if err != nil {
-		return false
+	for _, addr := range []string{
+		fmt.Sprintf("127.0.0.1:%d", port),
+		fmt.Sprintf("[::1]:%d", port),
+	} {
+		conn, err := net.DialTimeout("tcp", addr, 180*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
 	}
-	_ = conn.Close()
-	return true
+	return false
 }
 
-func defaultFlushMacDNSCache() {
+func flushMacDNSCache() {
 	if runtime.GOOS != "darwin" {
 		return
 	}
@@ -275,6 +327,19 @@ func newHelperServer(ctx context.Context, opts helperOptions) *helperServer {
 	if opts.LoopbackPortAlive == nil {
 		opts.LoopbackPortAlive = def.LoopbackPortAlive
 	}
+	if opts.SignalProcess == nil {
+		opts.SignalProcess = def.SignalProcess
+	}
+	if opts.ProcessStartTime == nil {
+		opts.ProcessStartTime = def.ProcessStartTime
+	}
+	if strings.TrimSpace(opts.MihomoStatePath) == "" {
+		if p := strings.TrimSpace(opts.ProxySnapshotPath); p != "" {
+			opts.MihomoStatePath = filepath.Join(filepath.Dir(p), "helper-mihomo.json")
+		} else if opts.SocketPath != "" && opts.SocketPath != helperDefaultSocketPath {
+			opts.MihomoStatePath = filepath.Join(filepath.Dir(opts.SocketPath), "helper-mihomo.json")
+		}
+	}
 	loaded, fromLegacy := loadProxySnapshots(opts.ProxySnapshotPath)
 	return &helperServer{
 		opts:                  opts,
@@ -290,6 +355,7 @@ func (s *helperServer) serve(ctx context.Context) error {
 	if len(s.opts.SocketPath) == 0 || len(s.opts.SocketPath) > helperMaxUnixPathBytes {
 		return errors.New("invalid helper socket path")
 	}
+	s.reclaimPersistedMihomo()
 	s.reconcilePersistedProxySnapshots()
 	if err := removeStaleSocket(s.opts.SocketPath); err != nil {
 		s.stopProxyWatchdog()
@@ -476,6 +542,14 @@ func (s *helperServer) dispatch(req helperRequest, creds peerCredentials, caller
 			Running: running,
 			PID:     pid,
 		}
+	case "flush-dns":
+		s.flushDNSCache()
+		running, pid, _, _ := s.snapshotState()
+		return helperResponse{
+			OK:      true,
+			Running: running,
+			PID:     pid,
+		}
 	default:
 		return s.errorResponse("unknown action")
 	}
@@ -516,6 +590,35 @@ func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, cal
 	gen := s.nextGen
 	s.stateMu.Unlock()
 
+	var startSec, startUsec int64
+	if s.opts.ProcessStartTime != nil {
+		if sec, usec, ok := s.opts.ProcessStartTime(cmd.Process.Pid); ok {
+			startSec, startUsec = sec, usec
+		}
+	}
+	procExecPath := paths.mihomoPath
+	if s.opts.ProcessExecPath != nil {
+		if p, err := s.opts.ProcessExecPath(cmd.Process.Pid); err == nil && p != "" {
+			procExecPath = p
+		}
+	}
+	s.saveMihomoState(gen, persistedMihomoState{
+		Version:       1,
+		PID:           cmd.Process.Pid,
+		MihomoPath:    paths.mihomoPath,
+		ExecPath:      procExecPath,
+		StartedAtUnix: time.Now().Unix(),
+		StartTimeSec:  startSec,
+		StartTimeUsec: startUsec,
+		WorkDir:       paths.workDir,
+		ConfigPath:    paths.configPath,
+		ControlSocket: paths.controlSocket,
+		CallerUID:     creds.UID,
+		CallerGID:     creds.GID,
+		OwnerPid:      paths.ownerPid,
+		OwnerExecPath: paths.ownerExecPath,
+	})
+
 	watchCtx, stopWatchdog := context.WithCancel(s.daemonCtx)
 	proc := &managedMihomo{
 		gen:           gen,
@@ -536,6 +639,7 @@ func (s *helperServer) handleStart(req helperRequest, creds peerCredentials, cal
 		_ = cmd.Wait()
 		s.restoreWorkDirOwnership(proc)
 		_ = removeStaleSocket(paths.controlSocket)
+		s.clearMihomoStateIfGen(gen)
 		close(done)
 		stopWatchdog()
 		s.stateMu.Lock()
@@ -787,7 +891,12 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredent
 	if len(services) == 0 {
 		return errors.New("no active network service found")
 	}
-	bypass := []string{"127.0.0.1", "localhost", "*.local", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "<local>"}
+	bypass := []string{
+		"127.0.0.1", "localhost", "*.local",
+		"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+		"::1", "fe80::/10", "fc00::/7",
+		"<local>",
+	}
 	nextSnapshots := make(map[string]managedServiceProxy, len(services)+len(s.proxySnapshots))
 	for svc, prev := range s.proxySnapshots {
 		nextSnapshots[svc] = prev
@@ -809,10 +918,13 @@ func (s *helperServer) setSystemProxy(httpPort, socksPort int, creds peerCredent
 		live := lives[i]
 		prev, hadPrev := s.proxySnapshots[svc]
 		var orig macServiceProxyState
-		if hadPrev && (serviceOwnedByYG(live, prev.WrittenHTTPPort, prev.WrittenSOCKSPort) || (prev.Partial && !serviceTakenOverByThirdParty(live, prev))) {
+		if hadPrev && (serviceOwnedByYG(live, prev.WrittenHTTPPort, prev.WrittenSOCKSPort) || (liveErrs[i] == nil && prev.Partial && !serviceTakenOverByThirdParty(live, prev))) {
 			// Preserve the true pre-takeover owner (e.g., Clash 7890 / PAC) across YG port updates or partial-write retries.
 			orig = prev.Original
 		} else {
+			if err := liveErrs[i]; err != nil {
+				return fmt.Errorf("cannot snapshot proxy settings for %s: %w", svc, err)
+			}
 			orig = s.sanitizeServiceProxyState(live)
 		}
 		// Diff-skip: only write items whose live value differs; a failed read disables skipping.
@@ -930,12 +1042,28 @@ func (s *helperServer) clearSystemProxyLocked() error {
 	}
 	sort.Strings(services)
 
+	// Skip services that no longer exist (e.g. removed USB/Thunderbolt interface)
+	// so they are dropped from remaining and never block disconnect permanently.
+	presentServices := services
+	if existing, ok := s.existingMacNetworkServices(); ok {
+		presentServices = make([]string, 0, len(services))
+		for _, svc := range services {
+			if _, exists := existing[svc]; exists {
+				presentServices = append(presentServices, svc)
+			}
+		}
+	}
+
 	remaining := make(map[string]managedServiceProxy)
 	restoredAny := false
 	var lastErr error
 	// Writes below only target items whose live value proves YG ownership, so they are never redundant.
-	lives, readErrs := s.readServicesProxy(services, "-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy")
-	for i, svc := range services {
+	var lives []macServiceProxyState
+	var readErrs []error
+	if len(presentServices) > 0 {
+		lives, readErrs = s.readServicesProxy(presentServices, "-getwebproxy", "-getsecurewebproxy", "-getsocksfirewallproxy")
+	}
+	for i, svc := range presentServices {
 		snap := s.proxySnapshots[svc]
 		live, readErr := lives[i], readErrs[i]
 		svcErr := readErr
@@ -1059,7 +1187,8 @@ func (s *helperServer) restoreProxyEndpoint(svc, setFlag, stateFlag string, orig
 		}
 		return lastErr
 	}
-	if orig.Server != "" && orig.Port > 0 && !isLoopbackHost(orig.Server) {
+	// A disabled endpoint may still have a saved address that the user will re-enable later.
+	if orig.Server != "" && orig.Port > 0 && (!orig.Enabled || !isLoopbackHost(orig.Server)) {
 		if _, err := s.opts.RunNetworkSetup(setFlag, svc, orig.Server, strconv.Itoa(orig.Port)); err != nil {
 			lastErr = err
 		}
@@ -1414,6 +1543,25 @@ func parseNetworkSetupBypassDomains(raw string) []string {
 	return domains
 }
 
+func (s *helperServer) existingMacNetworkServices() (map[string]struct{}, bool) {
+	out, err := s.opts.RunNetworkSetup("-listallnetworkservices")
+	if err != nil {
+		return nil, false
+	}
+	existing := make(map[string]struct{})
+	for _, raw := range strings.Split(string(out), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "An asterisk") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		if line != "" {
+			existing[line] = struct{}{}
+		}
+	}
+	return existing, true
+}
+
 func (s *helperServer) activeMacNetworkServices() []string {
 	out, err := s.opts.RunNetworkSetup("-listallnetworkservices")
 	if err != nil {
@@ -1432,6 +1580,176 @@ func (s *helperServer) activeMacNetworkServices() []string {
 		services = append(services, line)
 	}
 	return services
+}
+
+func loadMihomoStateFile(path string) (persistedMihomoState, bool) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return persistedMihomoState{}, false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return persistedMihomoState{}, false
+	}
+	if fi.Size() <= 0 || fi.Size() > 64<<10 {
+		return persistedMihomoState{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return persistedMihomoState{}, false
+	}
+	var st persistedMihomoState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return persistedMihomoState{}, false
+	}
+	if st.Version != 1 || st.PID <= 0 {
+		return persistedMihomoState{}, false
+	}
+	return st, true
+}
+
+func (s *helperServer) saveMihomoState(gen uint64, st persistedMihomoState) {
+	s.mihomoStateMu.Lock()
+	defer s.mihomoStateMu.Unlock()
+	s.mihomoStateGen = gen
+	path := strings.TrimSpace(s.opts.MihomoStatePath)
+	if path == "" {
+		return
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return
+		}
+	} else if !os.IsNotExist(err) {
+		return
+	}
+	payload, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".helper-mihomo-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return
+	}
+	cleanupTmp = false
+}
+
+func (s *helperServer) clearMihomoStateIfGen(gen uint64) {
+	s.mihomoStateMu.Lock()
+	defer s.mihomoStateMu.Unlock()
+	if s.mihomoStateGen != gen {
+		return
+	}
+	removeRegularFileIfSafe(strings.TrimSpace(s.opts.MihomoStatePath))
+}
+
+func pathsEqualResolved(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	cleanA, cleanB := filepath.Clean(a), filepath.Clean(b)
+	if cleanA == cleanB {
+		return true
+	}
+	realA, errA := filepath.EvalSymlinks(cleanA)
+	realB, errB := filepath.EvalSymlinks(cleanB)
+	return errA == nil && errB == nil && realA == realB
+}
+
+func (s *helperServer) reclaimPersistedMihomo() {
+	s.mihomoStateMu.Lock()
+	path := strings.TrimSpace(s.opts.MihomoStatePath)
+	st, ok := loadMihomoStateFile(path)
+	s.mihomoStateMu.Unlock()
+	if !ok {
+		return
+	}
+	defer func() {
+		s.mihomoStateMu.Lock()
+		if s.mihomoStateGen == 0 {
+			removeRegularFileIfSafe(path)
+		}
+		s.mihomoStateMu.Unlock()
+	}()
+
+	if st.PID > 0 && st.PID != os.Getpid() &&
+		st.MihomoPath != "" && filepath.IsAbs(st.MihomoPath) &&
+		strings.HasSuffix(filepath.Clean(st.MihomoPath), helperMihomoSuffix) &&
+		s.opts.ProcessAlive(st.PID) {
+		matches := true
+		verified := false
+		if st.StartTimeSec > 0 && s.opts.ProcessStartTime != nil {
+			sec, usec, ok := s.opts.ProcessStartTime(st.PID)
+			if !ok || sec != st.StartTimeSec || usec != st.StartTimeUsec {
+				matches = false
+			} else {
+				verified = true
+			}
+		}
+		if matches && s.opts.ProcessExecPath != nil {
+			expected := st.ExecPath
+			if expected == "" {
+				expected = st.MihomoPath
+			}
+			curPath, err := s.opts.ProcessExecPath(st.PID)
+			if err != nil || curPath == "" || (!pathsEqualResolved(curPath, expected) && !pathsEqualResolved(curPath, st.MihomoPath)) {
+				matches = false
+			} else {
+				verified = true
+			}
+		}
+		if matches && verified && s.opts.SignalProcess != nil {
+			_ = s.opts.SignalProcess(st.PID, syscall.SIGTERM)
+			deadline := time.Now().Add(s.opts.StopTimeout)
+			for time.Now().Before(deadline) && s.opts.ProcessAlive(st.PID) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if s.opts.ProcessAlive(st.PID) {
+				_ = s.opts.SignalProcess(st.PID, syscall.SIGKILL)
+				killDeadline := time.Now().Add(500 * time.Millisecond)
+				for time.Now().Before(killDeadline) && s.opts.ProcessAlive(st.PID) {
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+		}
+	}
+
+	if st.WorkDir != "" && filepath.IsAbs(st.WorkDir) && !hasControlChars(st.WorkDir) {
+		s.restoreWorkDirOwnership(&managedMihomo{
+			workDir:   st.WorkDir,
+			callerUID: st.CallerUID,
+			callerGID: st.CallerGID,
+		})
+	}
+	if st.ControlSocket != "" && filepath.IsAbs(st.ControlSocket) && !hasControlChars(st.ControlSocket) && len(st.ControlSocket) <= helperMaxUnixPathBytes {
+		_ = removeStaleSocket(st.ControlSocket)
+	}
 }
 
 func (s *helperServer) stopCurrent() {
