@@ -44,6 +44,7 @@ type fallbackPolicy int
 const (
 	fallbackFull fallbackPolicy = iota
 	fallbackPreConnectOnly
+	fallbackPreConnectWithLocalProxy
 )
 
 type ControlPlaneAttempt struct {
@@ -84,6 +85,7 @@ func bad(message string) error   { return &problem{400, "bad_request", message} 
 
 var unauthorized = &problem{401, "login_required", "请重新登录账户"}
 var invalidResponse = &problem{502, "invalid_response", "控制面响应不完整"}
+var gatewayUnauthorized = &problem{502, "gateway_401", "认证网关返回异常（HTTP 401），请检查网络或代理设置后重试"}
 var uuidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var nameRE = regexp.MustCompile(`^[A-Za-z0-9._@-]{2,64}$`)
 var avatarRE = regexp.MustCompile(`^(|A(0[1-9]|[12][0-9]|30))$`)
@@ -386,6 +388,16 @@ func defaultFallbackPolicy(method string) fallbackPolicy {
 	}
 }
 
+func defaultFallbackPolicyForRequest(method, path string) fallbackPolicy {
+	if strings.EqualFold(strings.TrimSpace(method), http.MethodPost) {
+		cleanPath := strings.TrimPrefix(strings.TrimSpace(path), "/")
+		if cleanPath == "auth/refresh" || strings.HasPrefix(cleanPath, "auth/refresh?") {
+			return fallbackPreConnectWithLocalProxy
+		}
+	}
+	return defaultFallbackPolicy(method)
+}
+
 func isTimeoutError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -457,13 +469,41 @@ func shouldFallback(ctx context.Context, err error, policy fallbackPolicy, wrote
 	switch policy {
 	case fallbackFull:
 		return true
-	case fallbackPreConnectOnly:
+	case fallbackPreConnectOnly, fallbackPreConnectWithLocalProxy:
 		if wroteHeaders {
 			return false
 		}
 		return isPreConnectError(err)
 	default:
 		return false
+	}
+}
+
+func shouldFallbackAttempt(ctx context.Context, err error, policy fallbackPolicy, current, next ControlPlaneAttempt, wroteHeaders, usedLocalProxyFallback bool) (allow bool, consumesLocalProxyFallback bool) {
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return false, false
+	}
+	switch policy {
+	case fallbackFull:
+		return true, false
+	case fallbackPreConnectOnly:
+		if wroteHeaders {
+			return false, false
+		}
+		return isPreConnectError(err), false
+	case fallbackPreConnectWithLocalProxy:
+		if usedLocalProxyFallback {
+			return false, false
+		}
+		if !wroteHeaders && isPreConnectError(err) {
+			return true, false
+		}
+		if current.Transport == TransportLocalProxy && next.Transport == TransportDirect {
+			return true, true
+		}
+		return false, false
+	default:
+		return false, false
 	}
 }
 
@@ -520,16 +560,33 @@ func newControlPlaneRequest(ctx context.Context, method, fullURL, bearer string,
 func decodeControlPlaneResponse(resp *http.Response, out any) (err error, transportErr bool) {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var failure struct{ Error problem }
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&failure)
-		failure.Error.status = resp.StatusCode
-		if failure.Error.status < 400 {
-			failure.Error.status = 502
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 65536))
+		if readErr == nil && len(bytes.TrimSpace(raw)) > 0 {
+			var failure struct {
+				Error *problem `json:"error"`
+			}
+			if json.Unmarshal(raw, &failure) == nil && failure.Error != nil && strings.TrimSpace(failure.Error.Code) != "" {
+				failure.Error.Code = strings.TrimSpace(failure.Error.Code)
+				failure.Error.status = resp.StatusCode
+				if failure.Error.status < 400 {
+					failure.Error.status = 502
+				}
+				if failure.Error.Message == "" {
+					failure.Error.Message = fmt.Sprintf("控制面返回 HTTP %d", resp.StatusCode)
+				}
+				return failure.Error, false
+			}
 		}
-		if failure.Error.Message == "" {
-			failure.Error.Message = fmt.Sprintf("控制面返回 HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized {
+			// Non-JSON / HTML 401 (Captive Portal or proxy error page) is not a real control-plane revocation.
+			// Treat as a non-terminal gateway/transport error so eligible paths can fall back without logging out.
+			return gatewayUnauthorized, true
 		}
-		return &failure.Error, false
+		status := resp.StatusCode
+		if status < 400 {
+			status = 502
+		}
+		return &problem{status: status, Message: fmt.Sprintf("控制面返回 HTTP %d", resp.StatusCode)}, false
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
 	if readErr != nil {
@@ -542,7 +599,7 @@ func decodeControlPlaneResponse(resp *http.Response, out any) (err error, transp
 }
 
 func (c *Client) request(ctx context.Context, base, method, path, bearer string, body, out any) error {
-	return c.requestWithPolicy(ctx, base, method, path, bearer, body, out, defaultFallbackPolicy(method))
+	return c.requestWithPolicy(ctx, base, method, path, bearer, body, out, defaultFallbackPolicyForRequest(method, path))
 }
 
 func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bearer string, body, out any, policy fallbackPolicy) error {
@@ -565,6 +622,10 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		}
 		err, transportErr := decodeControlPlaneResponse(resp, out)
 		if transportErr {
+			var p *problem
+			if errors.As(err, &p) {
+				return p
+			}
 			return invalidResponse
 		}
 		return err
@@ -574,6 +635,7 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		return err
 	}
 	var lastErr error
+	usedLocalProxyFallback := false
 	for i, attempt := range attempts {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
@@ -598,8 +660,14 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			lastErr = doErr
-			if i+1 < len(attempts) && shouldFallback(ctx, doErr, policy, wroteHeaders.Load()) {
-				continue
+			if i+1 < len(attempts) {
+				allow, consumes := shouldFallbackAttempt(ctx, doErr, policy, attempt, attempts[i+1], wroteHeaders.Load(), usedLocalProxyFallback)
+				if allow {
+					if consumes {
+						usedLocalProxyFallback = true
+					}
+					continue
+				}
 			}
 			break
 		}
@@ -609,12 +677,22 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		}
 		if transportErr {
 			lastErr = decErr
-			if i+1 < len(attempts) && shouldFallback(ctx, decErr, policy, true) {
-				continue
+			if i+1 < len(attempts) {
+				allow, consumes := shouldFallbackAttempt(ctx, decErr, policy, attempt, attempts[i+1], true, usedLocalProxyFallback)
+				if allow {
+					if consumes {
+						usedLocalProxyFallback = true
+					}
+					continue
+				}
 			}
 			break
 		}
 		return decErr
+	}
+	var p *problem
+	if errors.As(lastErr, &p) {
+		return p
 	}
 	return &problem{502, "network_error", ControlPlaneNetworkErrorMessage(ctx, lastErr, "控制面")}
 }
@@ -693,7 +771,7 @@ func (c *Client) refresh(ctx context.Context, s *state) error {
 		return unauthorized
 	}
 	var p *problem
-	if errors.As(err, &p) && (p.status == 401 || p.status == 403) {
+	if errors.As(err, &p) && (p.status == 401 || p.status == 403) && strings.TrimSpace(p.Code) != "" {
 		return errors.Join(err, c.clear(s))
 	}
 	if err != nil {

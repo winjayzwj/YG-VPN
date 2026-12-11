@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -394,5 +395,219 @@ func TestPropertySafePublicHostRejectsNonPublicIPs(t *testing.T) {
 	raw, err := json.Marshal(map[string]string{"k": "v"})
 	if err != nil || len(raw) == 0 {
 		t.Fatal(err)
+	}
+}
+
+func htmlResp(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+	}
+}
+
+func TestPropertyNonJSON401NoFalseLogoutAndRefreshLocalProxyFallback(t *testing.T) {
+	newLoggedInClient := func(t *testing.T) *Client {
+		t.Helper()
+		dir, seal, unseal := openRawStore(t)
+		c, err := open(dir, seal, unseal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.proxyCheck = func(*url.URL) bool { return true }
+		c.s.Session = &session{
+			AccessToken:  "ACC-OLD",
+			RefreshToken: "REF-OLD",
+			User:         u,
+			Device:       dev,
+			Devices:      []device{dev},
+			Cloud:        []source{{SourceInfo: SourceInfo{ID: "node:jp", Kind: "node", Name: "Japan", Status: "online"}, Data: "{}"}},
+		}
+		c.wasActive = true
+		if err := c.save(c.s, false); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// 1. Non-JSON HTML 401 (Captive Portal / proxy error page) or JSON 401 without error.code must NEVER log out.
+	for _, tc := range []struct {
+		name string
+		resp func() *http.Response
+	}{
+		{"captive_portal_html_401", func() *http.Response { return htmlResp(401, "<html><body>401 Portal Login</body></html>") }},
+		{"empty_body_401", func() *http.Response { return htmlResp(401, "") }},
+		{"json_without_error_code_401", func() *http.Response {
+			return jsonResp(401, map[string]any{"error": map[string]string{"message": "gateway"}})
+		}},
+	} {
+		t.Run("refresh_"+tc.name+"_no_false_logout", func(t *testing.T) {
+			c := newLoggedInClient(t)
+			c.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				return tc.resp(), nil
+			})
+			c.systemProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				t.Fatal("direct non-JSON 401 on non-idempotent refresh must not replay to system proxy")
+				return nil, errors.New("unexpected")
+			})
+
+			err := c.Refresh(context.Background())
+			var p *problem
+			if !errors.As(err, &p) || p.Code != "gateway_401" || p.status != 502 {
+				t.Fatalf("expected non-terminal gateway_401 problem, got %v", err)
+			}
+			if c.BillingIdentity() == "" || c.snapshot().Session == nil || c.snapshot().Session.AccessToken != "ACC-OLD" {
+				t.Fatalf("non-JSON 401 unexpectedly cleared session: %+v", c.snapshot().Session)
+			}
+		})
+	}
+
+	// 2. GET /client/sync hitting HTML 401 via localProxy falls back to direct and succeeds;
+	// if all routes return HTML 401 it still preserves the session without calling auth/refresh.
+	t.Run("sync_html_401_falls_back_and_never_logs_out", func(t *testing.T) {
+		c := newLoggedInClient(t)
+		c.proxyCheck = func(*url.URL) bool { return false }
+		c.SetLocalProxyProvider(func() string { return "http://127.0.0.1:7897" })
+		var trace []string
+		c.localProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			trace = append(trace, "local:"+r.URL.Host+r.URL.Path)
+			return htmlResp(401, "<html>401 Proxy Auth</html>"), nil
+		})
+		c.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			trace = append(trace, "direct:"+r.URL.Host+r.URL.Path)
+			return jsonResp(200, syncData([]wireNode{}, []wireSubscription{})), nil
+		})
+		if err := c.Sync(context.Background()); err != nil {
+			t.Fatalf("sync failed after HTML 401 fallback: %v", err)
+		}
+		want := []string{"local:vpn.zelya.ai/api/v1/client/sync", "direct:vpn.zelya.ai/api/v1/client/sync"}
+		if !slices.Equal(trace, want) {
+			t.Fatalf("sync fallback trace = %v, want %v", trace, want)
+		}
+
+		// All routes return HTML 401 -> must not call auth/refresh and must keep session alive.
+		c2 := newLoggedInClient(t)
+		c2.proxyCheck = func(*url.URL) bool { return false }
+		var paths []string
+		c2.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			paths = append(paths, r.URL.Path)
+			return htmlResp(401, "<html>Captive Portal</html>"), nil
+		})
+		err := c2.Sync(context.Background())
+		var p *problem
+		if !errors.As(err, &p) || p.Code != "gateway_401" {
+			t.Fatalf("expected gateway_401, got %v", err)
+		}
+		if slices.Contains(paths, "/api/v1/auth/refresh") {
+			t.Fatalf("HTML 401 must not trigger auth/refresh: %v", paths)
+		}
+		if c2.BillingIdentity() == "" {
+			t.Fatal("all-route HTML 401 must not log out the user")
+		}
+	})
+
+	// 3. Valid control-plane JSON 401 (with error.code) MUST revoke session cleanly and never fall back.
+	t.Run("valid_json_401_revokes_session", func(t *testing.T) {
+		c := newLoggedInClient(t)
+		c.SetLocalProxyProvider(func() string { return "http://127.0.0.1:7897" })
+		var localCalls atomic.Int32
+		c.localProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			localCalls.Add(1)
+			return jsonResp(401, failure("token_expired")), nil
+		})
+		c.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			t.Fatal("valid control-plane JSON 401 must not fall back to direct")
+			return nil, errors.New("unexpected")
+		})
+		err := c.Refresh(context.Background())
+		var p *problem
+		if !errors.As(err, &p) || p.status != 401 || p.Code != "token_expired" {
+			t.Fatalf("expected terminal 401 token_expired, got %v", err)
+		}
+		if localCalls.Load() != 1 || c.BillingIdentity() != "" || c.snapshot().Session != nil {
+			t.Fatalf("valid JSON 401 did not revoke session cleanly: calls=%d id=%q", localCalls.Load(), c.BillingIdentity())
+		}
+	})
+
+	// 4. Connected POST /auth/refresh via TransportLocalProxy timing out or disconnecting
+	// falls back ONCE to TransportDirect, and succeeds.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"deadline_exceeded", context.DeadlineExceeded},
+		{"net_timeout", fakeTimeoutError{}},
+		{"conn_reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"unexpected_eof", io.ErrUnexpectedEOF},
+	} {
+		t.Run("connected_refresh_local_proxy_"+tc.name+"_falls_back_to_direct", func(t *testing.T) {
+			c := newLoggedInClient(t)
+			c.SetLocalProxyProvider(func() string { return "http://127.0.0.1:7897" })
+			var trace []string
+			c.localProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				trace = append(trace, "local:"+r.URL.Host+r.URL.Path)
+				return nil, tc.err
+			})
+			c.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				trace = append(trace, "direct:"+r.URL.Host+r.URL.Path)
+				return jsonResp(200, loginData("ACC-DIRECT", "REF-DIRECT")), nil
+			})
+			c.systemProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				t.Fatal("system proxy must not be called when direct fallback succeeds")
+				return nil, errors.New("unexpected")
+			})
+
+			if err := c.Refresh(context.Background()); err != nil {
+				t.Fatalf("refresh fallback failed for %s: %v", tc.name, err)
+			}
+			want := []string{"local:vpn.zelya.ai/api/v1/auth/refresh", "direct:vpn.zelya.ai/api/v1/auth/refresh"}
+			if !slices.Equal(trace, want) {
+				t.Fatalf("trace(%s) = %v, want %v", tc.name, trace, want)
+			}
+			if c.snapshot().Session == nil || c.snapshot().Session.AccessToken != "ACC-DIRECT" {
+				t.Fatalf("session not updated after direct fallback: %+v", c.snapshot().Session)
+			}
+		})
+	}
+
+	// 5. Connected POST /auth/refresh: after falling back once from localProxy timeout to direct,
+	// any direct failure (timeout / reset / even DNS error) MUST NOT replay further.
+	for _, tc := range []struct {
+		name      string
+		directErr error
+	}{
+		{"direct_timeout", context.DeadlineExceeded},
+		{"direct_reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+		{"direct_dns_error", &net.DNSError{Err: "no such host", Name: primaryControlPlaneHost}},
+	} {
+		t.Run("connected_refresh_stops_after_single_direct_fallback/"+tc.name, func(t *testing.T) {
+			c := newLoggedInClient(t)
+			c.SetLocalProxyProvider(func() string { return "http://127.0.0.1:7897" })
+			var trace []string
+			c.localProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				trace = append(trace, "local:"+r.URL.Host)
+				return nil, fakeTimeoutError{}
+			})
+			c.directHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				trace = append(trace, "direct:"+r.URL.Host)
+				return nil, tc.directErr
+			})
+			c.systemProxyHTTP.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				trace = append(trace, "sysproxy:"+r.URL.Host)
+				t.Fatalf("must not replay to system proxy after direct fallback failed (%s)", tc.name)
+				return nil, errors.New("unexpected")
+			})
+
+			if err := c.Refresh(context.Background()); err == nil {
+				t.Fatalf("expected refresh error when both local proxy and direct failed (%s)", tc.name)
+			}
+			want := []string{"local:vpn.zelya.ai", "direct:vpn.zelya.ai"}
+			if !slices.Equal(trace, want) {
+				t.Fatalf("trace(%s) = %v, want %v", tc.name, trace, want)
+			}
+			if c.BillingIdentity() == "" {
+				t.Fatal("network failure during refresh must not clear session")
+			}
+		})
 	}
 }

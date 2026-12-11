@@ -74,7 +74,7 @@ func TestNodeRelayAndFallback(t *testing.T) {
 		t.Fatal("bundle fallback or relay")
 	}
 	g := cfg["proxy-groups"].([]any)[0].(obj)
-	if g["type"] != "url-test" || g["interval"] != 60 || g["tolerance"] != 80 || g["timeout"] != 3000 || g["lazy"] != false || g["proxies"].([]any)[1] != "YG-WG" {
+	if g["type"] != "url-test" || g["interval"] != 30 || g["tolerance"] != 80 || g["timeout"] != 3000 || g["expected-status"] != "204" || g["max-failed-times"] != 2 || g["lazy"] != false || g["proxies"].([]any)[1] != "YG-WG" {
 		t.Fatalf("incorrect multi-protocol url-test group: %+v", g)
 	}
 	r, _ = compileOK(t, strings.Replace(fixtureWG, "[2001:db8::3]", "peer.example.org", 1), DefaultOptions())

@@ -183,7 +183,13 @@ func (e *Engine) relayCredentials(dir string, plan *profiles.BridgePlan) (relayC
 	if err != nil {
 		return relayConfig{}, errors.New("请先为此 SSH 用户、主机和端口保存私钥与已核对的 known_hosts")
 	}
-	cfg := relayConfig{host, plan.User, plan.Port, filepath.Join(dir, "identity"), filepath.Join(dir, "known_hosts")}
+	cfg := relayConfig{
+		Host:           host,
+		User:           plan.User,
+		Port:           plan.Port,
+		IdentityFile:   filepath.Join(dir, "identity"),
+		KnownHostsFile: filepath.Join(dir, "known_hosts"),
+	}
 	if _, _, err = validateRelayConfig(cfg); err != nil {
 		return relayConfig{}, err
 	}

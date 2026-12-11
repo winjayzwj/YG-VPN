@@ -427,7 +427,7 @@ func (c *Client) Refresh(ctx context.Context) error {
 		c.inflightRefresh = nil
 	}
 	c.refreshMu.Unlock()
-	if c.sessionGen.Load() != gen {
+	if err == nil && c.sessionGen.Load() != gen {
 		return unauthorized
 	}
 	return err

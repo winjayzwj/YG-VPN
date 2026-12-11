@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -762,5 +764,468 @@ func TestDiagnosticsReportRebrandAndFields(t *testing.T) {
 	}
 	if !strings.Contains(payload.Report, "TUN 运行中") || !strings.Contains(payload.Report, "DNS 缓存刷新") {
 		t.Fatalf("missing TUN or DNS flush status in report: %q", payload.Report)
+	}
+}
+
+func TestRelaySSHArgsHostKeyAliasAndKeepAlive(t *testing.T) {
+	tmp := t.TempDir()
+	idFile := filepath.Join(tmp, "identity")
+	khFile := filepath.Join(tmp, "known_hosts")
+
+	base := relayConfig{
+		Host:           "relay-us.example.net",
+		User:           "wg_relay",
+		Port:           2222,
+		IdentityFile:   idFile,
+		KnownHostsFile: khFile,
+	}
+	host, port, err := validateRelayConfig(base)
+	if err != nil || host != "relay-us.example.net" || port != 2222 {
+		t.Fatalf("validateRelayConfig(base) = (%q, %d, %v)", host, port, err)
+	}
+	joined := strings.Join(relaySSHArgs(base, host, port), " ")
+	for _, want := range []string{
+		"-o TCPKeepAlive=yes",
+		"-o ServerAliveInterval=10",
+		"-o ServerAliveCountMax=3",
+		"-p 2222",
+		"-l wg_relay",
+		"-- relay-us.example.net",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("ssh args missing %q: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "HostKeyAlias=") {
+		t.Fatalf("unexpected HostKeyAlias when omitted: %s", joined)
+	}
+
+	pinned := base
+	pinned.Host = "198.51.100.10"
+	pinned.HostKeyAlias = "relay-us.example.net"
+	pHost, pPort, err := validateRelayConfig(pinned)
+	if err != nil {
+		t.Fatalf("validateRelayConfig(pinned) failed: %v", err)
+	}
+	pinnedJoined := strings.Join(relaySSHArgs(pinned, pHost, pPort), " ")
+	for _, want := range []string{"-o HostKeyAlias=relay-us.example.net", "-- 198.51.100.10"} {
+		if !strings.Contains(pinnedJoined, want) {
+			t.Fatalf("pinned ssh args missing %q: %s", want, pinnedJoined)
+		}
+	}
+
+	sameAlias := base
+	sameAlias.HostKeyAlias = base.Host
+	if strings.Contains(strings.Join(relaySSHArgs(sameAlias, host, port), " "), "HostKeyAlias=") {
+		t.Fatalf("HostKeyAlias must be omitted when identical to Host")
+	}
+
+	for _, badAlias := range []string{"-oProxyCommand=id", "bad host", "relay.example\n"} {
+		badCfg := pinned
+		badCfg.HostKeyAlias = badAlias
+		if _, _, err := validateRelayConfig(badCfg); err == nil {
+			t.Fatalf("expected invalid HostKeyAlias %q to be rejected", badAlias)
+		}
+	}
+}
+
+type stubRelayReadEvent struct {
+	data []byte
+	from netip.AddrPort
+	err  error
+}
+
+type stubRelayUDPConn struct {
+	local      *net.UDPAddr
+	reads      []stubRelayReadEvent
+	readIdx    int
+	writeErrs  []error
+	writeIdx   int
+	written    [][]byte
+	writtenDst []netip.AddrPort
+}
+
+func (s *stubRelayUDPConn) LocalAddr() net.Addr { return s.local }
+
+func (s *stubRelayUDPConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	if s.readIdx >= len(s.reads) {
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	ev := s.reads[s.readIdx]
+	s.readIdx++
+	if ev.err != nil {
+		return 0, netip.AddrPort{}, ev.err
+	}
+	n := copy(b, ev.data)
+	return n, ev.from, nil
+}
+
+func (s *stubRelayUDPConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	if s.writeIdx < len(s.writeErrs) {
+		err := s.writeErrs[s.writeIdx]
+		s.writeIdx++
+		if err != nil {
+			return 0, err
+		}
+	}
+	s.written = append(s.written, append([]byte(nil), b...))
+	s.writtenDst = append(s.writtenDst, addr)
+	return len(b), nil
+}
+
+func TestRelayUploadDownloadUnmapAndTransientUDPErrors(t *testing.T) {
+	// 1. relayUpload unmaps IPv4-in-IPv6 addresses and survives transient UDP errors.
+	initPkt := make([]byte, 148)
+	binary.LittleEndian.PutUint32(initPkt[:4], 1)
+	initPkt[4] = 0x5a
+	dataPkt := []byte("wg-after-transient")
+
+	mappedPeer := netip.MustParseAddrPort("[::ffff:127.0.0.1]:54321")
+	mappedLocal := &net.UDPAddr{IP: net.ParseIP("::ffff:127.0.0.1"), Port: 41000}
+
+	conn := &stubRelayUDPConn{
+		local: mappedLocal,
+		reads: []stubRelayReadEvent{
+			{err: syscall.ENOBUFS},
+			{err: syscall.EAGAIN},
+			{err: syscall.EMSGSIZE},
+			{err: syscall.Errno(10040)}, // WSAEMSGSIZE
+			{data: initPkt, from: mappedPeer},
+			{err: syscall.EMSGSIZE},
+			{data: dataPkt, from: mappedPeer},
+		},
+	}
+	var out bytes.Buffer
+	var peer atomic.Pointer[relayPeer]
+	relayUpload(conn, &out, &peer)
+
+	gotPeer := peer.Load()
+	if gotPeer == nil || gotPeer.addr != netip.MustParseAddrPort("127.0.0.1:54321") {
+		t.Fatalf("expected unmapped peer 127.0.0.1:54321, got %+v", gotPeer)
+	}
+	var want bytes.Buffer
+	for _, pkt := range [][]byte{initPkt, dataPkt} {
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(pkt)))
+		want.Write(hdr[:])
+		want.Write(pkt)
+	}
+	if !bytes.Equal(out.Bytes(), want.Bytes()) {
+		t.Fatalf("relayUpload frames mismatch: got %d bytes, want %d bytes", out.Len(), want.Len())
+	}
+
+	// 2. relayDownload survives transient UDP write errors without killing the stream.
+	var downIn bytes.Buffer
+	for _, msg := range [][]byte{[]byte("drop-1"), []byte("drop-2"), []byte("drop-3"), []byte("drop-4"), []byte("deliver-ok")} {
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], uint16(len(msg)))
+		downIn.Write(hdr[:])
+		downIn.Write(msg)
+	}
+	downConn := &stubRelayUDPConn{
+		local: mappedLocal,
+		writeErrs: []error{
+			syscall.ENOBUFS,
+			syscall.EAGAIN,
+			syscall.EMSGSIZE,
+			syscall.Errno(10040), // WSAEMSGSIZE
+			nil,
+		},
+	}
+	var downPeer atomic.Pointer[relayPeer]
+	downPeer.Store(&relayPeer{addr: mappedPeer})
+	relayDownload(&downIn, downConn, &downPeer)
+	if len(downConn.written) != 1 || string(downConn.written[0]) != "deliver-ok" {
+		t.Fatalf("relayDownload written = %q, want [deliver-ok]", downConn.written)
+	}
+	if downConn.writtenDst[0] != netip.MustParseAddrPort("127.0.0.1:54321") {
+		t.Fatalf("relayDownload dst = %v, want unmapped 127.0.0.1:54321", downConn.writtenDst[0])
+	}
+
+	// Non-transient error still returns false from isRelayTransientUDPError.
+	if isRelayTransientUDPError(syscall.EINVAL) || isRelayTransientUDPError(errors.New("fatal")) {
+		t.Fatal("non-transient error misclassified as transient")
+	}
+}
+
+func TestRelaySSHBackoffReconnectAndRedial(t *testing.T) {
+	origBin := relayResolveSSHBinary
+	origLaunch := relayLaunchSSH
+	t.Cleanup(func() {
+		relayResolveSSHBinary = origBin
+		relayLaunchSSH = origLaunch
+	})
+	relayResolveSSHBinary = func() (string, error) { return "mock-ssh", nil }
+
+	tmp := t.TempDir()
+	cfg := relayConfig{
+		Host:           "198.51.100.20",
+		HostKeyAlias:   "relay.example.net",
+		User:           "wg",
+		Port:           22,
+		IdentityFile:   filepath.Join(tmp, "identity"),
+		KnownHostsFile: filepath.Join(tmp, "known_hosts"),
+	}
+
+	type mockProc struct {
+		attempt int
+		kill    func()
+	}
+
+	installMockSSH := func(failAttempts map[int]bool) (*atomic.Int32, chan mockProc, *atomic.Pointer[[]string]) {
+		var count atomic.Int32
+		procs := make(chan mockProc, 16)
+		var lastArgs atomic.Pointer[[]string]
+		relayLaunchSSH = func(ssh string, args []string) ([3]*os.File, *child, error) {
+			cp := slices.Clone(args)
+			lastArgs.Store(&cp)
+			n := int(count.Add(1))
+
+			inR, inW, err := os.Pipe()
+			if err != nil {
+				return [3]*os.File{}, nil, err
+			}
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				inR.Close()
+				inW.Close()
+				return [3]*os.File{}, nil, err
+			}
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				inR.Close()
+				inW.Close()
+				outR.Close()
+				outW.Close()
+				return [3]*os.File{}, nil, err
+			}
+
+			done := make(chan struct{})
+			var stopOnce sync.Once
+			stop := func() {
+				stopOnce.Do(func() {
+					inR.Close()
+					outW.Close()
+					errW.Close()
+				})
+			}
+
+			go func() {
+				defer func() {
+					stop()
+					close(done)
+				}()
+				if failAttempts[n] {
+					return
+				}
+				if _, err := io.WriteString(errW, relayReady); err != nil {
+					return
+				}
+				prefix := []byte("R" + strconv.Itoa(n) + ":")
+				var hdr [2]byte
+				buf := make([]byte, relayMaxDatagram)
+				for {
+					if _, err := io.ReadFull(inR, hdr[:]); err != nil {
+						return
+					}
+					sz := int(binary.BigEndian.Uint16(hdr[:]))
+					if _, err := io.ReadFull(inR, buf[:sz]); err != nil {
+						return
+					}
+					reply := append(append([]byte(nil), prefix...), buf[:sz]...)
+					var outHdr [2]byte
+					binary.BigEndian.PutUint16(outHdr[:], uint16(len(reply)))
+					if _, err := outW.Write(append(outHdr[:], reply...)); err != nil {
+						return
+					}
+				}
+			}()
+
+			procs <- mockProc{attempt: n, kill: stop}
+			return [3]*os.File{inW, outR, errR}, &child{pid: uint32(1000 + n), done: done, stop: stop}, nil
+		}
+		return &count, procs, &lastArgs
+	}
+
+	makeInit := func(tag byte) []byte {
+		pkt := make([]byte, 148)
+		binary.LittleEndian.PutUint32(pkt[:4], 1)
+		pkt[4] = tag
+		return pkt
+	}
+
+	t.Run("auto_reconnect_with_backoff_preserving_loopback_port", func(t *testing.T) {
+		count, procs, lastArgs := installMockSSH(map[int]bool{2: true, 3: true})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		h, err := setupRelayHandle(ctx, cfg, relayOptions{
+			startupTimeout:       2 * time.Second,
+			reconnectBaseBackoff: 20 * time.Millisecond,
+			reconnectMaxBackoff:  80 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("setupRelayHandle failed: %v", err)
+		}
+		defer h.Stop()
+
+		if args := lastArgs.Load(); args == nil || !strings.Contains(strings.Join(*args, " "), "-o HostKeyAlias=relay.example.net") {
+			t.Fatalf("expected HostKeyAlias in launched SSH args: %v", args)
+		}
+		first := <-procs
+
+		client, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(h.Endpoint())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		initPkt := makeInit(0x11)
+		if _, err := client.Write(initPkt); err != nil {
+			t.Fatal(err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 4096)
+		n, err := client.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], append([]byte("R1:"), initPkt...)) {
+			t.Fatalf("unexpected R1 reply: n=%d err=%v", n, err)
+		}
+
+		// Simulate unexpected SSH drop; attempts 2 and 3 fail before attempt 4 succeeds.
+		first.kill()
+
+		select {
+		case <-h.Done():
+			t.Fatal("relay exited on unexpected SSH crash instead of reconnecting")
+		default:
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		recovered := false
+		for time.Now().Before(deadline) {
+			_, _ = client.Write([]byte("after-crash"))
+			_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+			n, err := client.Read(buf)
+			if err == nil && string(buf[:n]) == "R4:after-crash" {
+				recovered = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !recovered {
+			t.Fatalf("SSH relay did not auto-reconnect through backoff to R4 (attempts=%d)", count.Load())
+		}
+		h.Stop()
+		select {
+		case <-h.Done():
+		default:
+			t.Fatal("relay still running after Stop()")
+		}
+	})
+
+	t.Run("redial_restarts_ssh_immediately_preserving_loopback_port", func(t *testing.T) {
+		_, _, _ = installMockSSH(nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		h, err := setupRelayHandle(ctx, cfg, relayOptions{
+			startupTimeout:       2 * time.Second,
+			reconnectBaseBackoff: 5 * time.Second,
+			reconnectMaxBackoff:  8 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("setupRelayHandle failed: %v", err)
+		}
+		defer h.Stop()
+
+		client, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, net.UDPAddrFromAddrPort(netip.MustParseAddrPort(h.Endpoint())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		buf := make([]byte, 4096)
+		initPkt := makeInit(0x22)
+		if _, err := client.Write(initPkt); err != nil {
+			t.Fatal(err)
+		}
+		_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := client.Read(buf)
+		if err != nil || !bytes.Equal(buf[:n], append([]byte("R1:"), initPkt...)) {
+			t.Fatalf("unexpected R1 reply: n=%d err=%v", n, err)
+		}
+
+		// Proactively trigger Redial(); must restart SSH promptly without waiting 5s backoff.
+		start := time.Now()
+		h.Redial()
+		deadline := start.Add(2 * time.Second)
+		gotR2 := false
+		for time.Now().Before(deadline) {
+			_, _ = client.Write([]byte("after-redial"))
+			_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+			n, err := client.Read(buf)
+			if err == nil && string(buf[:n]) == "R2:after-redial" {
+				gotR2 = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if !gotR2 {
+			t.Fatal("Redial() did not restart SSH to R2 on the same loopback UDP port")
+		}
+	})
+}
+
+func TestPinSSHRelayForTUN(t *testing.T) {
+	origLookup := lookupRelayIPAddrs
+	t.Cleanup(func() { lookupRelayIPAddrs = origLookup })
+
+	base := relayConfig{Host: "relay-hk.example.net", User: "wg", Port: 22}
+
+	// 1. Mixed IPv6 + IPv4 resolution pins IPv4, sets HostKeyAlias, and excludes all resolved IPs.
+	lookupRelayIPAddrs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host != "relay-hk.example.net" {
+			t.Fatalf("unexpected lookup host %q", host)
+		}
+		return []net.IPAddr{
+			{IP: net.ParseIP("2001:db8::5")},
+			{IP: net.ParseIP("198.51.100.7")},
+			{IP: net.ParseIP("198.51.100.7")},
+		}, nil
+	}
+	pinned, excludes, err := pinSSHRelayForTUN(context.Background(), base)
+	if err != nil {
+		t.Fatalf("pinSSHRelayForTUN failed: %v", err)
+	}
+	if pinned.Host != "198.51.100.7" || pinned.HostKeyAlias != "relay-hk.example.net" {
+		t.Fatalf("unexpected pinned relay config: %+v", pinned)
+	}
+	if !slices.Equal(excludes, []string{"2001:db8::5", "198.51.100.7"}) {
+		t.Fatalf("unexpected excludes: %v", excludes)
+	}
+
+	// 2. DNS failure or empty result must reject TUN startup to prevent routing loop.
+	lookupRelayIPAddrs = func(context.Context, string) ([]net.IPAddr, error) {
+		return nil, errors.New("dns failure")
+	}
+	if _, _, err := pinSSHRelayForTUN(context.Background(), base); err == nil {
+		t.Fatal("expected TUN startup rejection when SSH relay DNS lookup fails")
+	}
+	lookupRelayIPAddrs = func(context.Context, string) ([]net.IPAddr, error) {
+		return []net.IPAddr{}, nil
+	}
+	if _, _, err := pinSSHRelayForTUN(context.Background(), base); err == nil {
+		t.Fatal("expected TUN startup rejection when SSH relay DNS returns empty list")
+	}
+
+	// 3. Literal IP host skips DNS lookup and leaves HostKeyAlias empty.
+	lookupRelayIPAddrs = func(context.Context, string) ([]net.IPAddr, error) {
+		t.Fatal("literal IP must not invoke DNS lookup")
+		return nil, nil
+	}
+	ipCfg := relayConfig{Host: "203.0.113.9", User: "wg", Port: 22}
+	pinnedIP, ipExcludes, err := pinSSHRelayForTUN(context.Background(), ipCfg)
+	if err != nil || pinnedIP.Host != "203.0.113.9" || pinnedIP.HostKeyAlias != "" || !slices.Equal(ipExcludes, []string{"203.0.113.9"}) {
+		t.Fatalf("unexpected IP literal pin result: %+v %v %v", pinnedIP, ipExcludes, err)
 	}
 }

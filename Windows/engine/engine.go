@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,6 +33,9 @@ const (
 
 // flushDNSCache clears OS resolver caches after Mihomo/TUN teardown; tests may swap it.
 var flushDNSCache = platform.FlushDNSCache
+
+// lookupRelayIPAddrs resolves SSH relay hostnames for TUN route-exclusion and IP pinning; tests may swap it.
+var lookupRelayIPAddrs = net.DefaultResolver.LookupIPAddr
 
 type Status struct {
 	Running      bool      `json:"running"`
@@ -83,6 +87,7 @@ type session struct {
 	process               *child
 	bridgeDone            <-chan struct{}
 	bridgeStop            func()
+	bridgeRedial          func()
 	tun                   *platform.TUNSession
 	restoreProxy          func() error
 	sampleMu              sync.Mutex
@@ -123,6 +128,62 @@ func New(dir, assetsDir string) (*Engine, error) {
 	return &Engine{dir: dir, assets: assets, status: Status{Phase: "stopped"}}, nil
 }
 func (e *Engine) Status() Status { e.mu.RLock(); defer e.mu.RUnlock(); return e.status }
+
+// RedialBridge proactively restarts an active SSH relay process while preserving its local UDP port.
+func (e *Engine) RedialBridge() {
+	e.mu.RLock()
+	s := e.active
+	e.mu.RUnlock()
+	if s != nil && s.bridgeRedial != nil {
+		s.bridgeRedial()
+	}
+}
+
+func pinSSHRelayForTUN(ctx context.Context, cfg relayConfig) (relayConfig, []string, error) {
+	cleanHost := strings.Trim(strings.TrimSpace(cfg.Host), "[]")
+	if ip, err := netip.ParseAddr(cleanHost); err == nil {
+		ip = ip.Unmap()
+		return cfg, []string{ip.String()}, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := lookupRelayIPAddrs(lookupCtx, cleanHost)
+	if err != nil {
+		return relayConfig{}, nil, fmt.Errorf("TUN 模式下无法解析 SSH 中继域名「%s」，已阻止启动以防路由自环，请检查网络或 DNS 后重试: %w", cleanHost, err)
+	}
+	var excludes []string
+	var pinnedV4, pinnedV6 string
+	for _, item := range ips {
+		addr, ok := netip.AddrFromSlice(item.IP)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsUnspecified() || addr.IsMulticast() {
+			continue
+		}
+		s := addr.String()
+		if !slices.Contains(excludes, s) {
+			excludes = append(excludes, s)
+		}
+		if addr.Is4() && pinnedV4 == "" {
+			pinnedV4 = s
+		} else if addr.Is6() && pinnedV6 == "" {
+			pinnedV6 = s
+		}
+	}
+	pinnedIP := pinnedV4
+	if pinnedIP == "" {
+		pinnedIP = pinnedV6
+	}
+	if pinnedIP == "" {
+		return relayConfig{}, nil, fmt.Errorf("TUN 模式下无法解析 SSH 中继域名「%s」，已阻止启动以防路由自环，请检查网络或 DNS 后重试", cleanHost)
+	}
+	pinned := cfg
+	pinned.Host = pinnedIP
+	pinned.HostKeyAlias = cleanHost
+	return pinned, excludes, nil
+}
 
 // SetStatsCallback receives positive byte deltas (download, upload); keep the callback nonblocking.
 func (e *Engine) SetStatsCallback(f func(id string, rxDelta, txDelta int64)) {
@@ -314,18 +375,22 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			var cfg relayConfig
 			cfg, err = e.relayCredentials(s.dir, plan)
 			if err == nil && opts.TunEnabled {
-				var ips []net.IPAddr
-				ips, err = net.DefaultResolver.LookupIPAddr(ctx, cfg.Host)
-				for _, ip := range ips {
-					excludes = append(excludes, ip.IP.String())
+				var sshExcludes []string
+				cfg, sshExcludes, err = pinSSHRelayForTUN(ctx, cfg)
+				excludes = append(excludes, sshExcludes...)
+			}
+			if err == nil {
+				var handle *relayHandle
+				handle, err = setupRelayHandle(ctx, cfg, relayOptions{})
+				if err == nil {
+					endpoint = handle.Endpoint()
+					s.bridgeDone = handle.Done()
+					s.bridgeStop = handle.Stop
+					s.bridgeRedial = handle.Redial
 				}
 			}
-			if err == nil {
-				endpoint, s.bridgeDone, s.bridgeStop, err = setupRelay(ctx, cfg)
-			}
-			if err == nil {
-				err = errors.Join(os.Remove(cfg.IdentityFile), os.Remove(cfg.KnownHostsFile))
-			}
+			// Keep identity/known_hosts inside ACL-protected s.dir while the session is alive so
+			// SSH backoff reconnect and Redial() can authenticate; s.close() removes s.dir after stop.
 		default:
 			return errors.New("未知中继模式")
 		}

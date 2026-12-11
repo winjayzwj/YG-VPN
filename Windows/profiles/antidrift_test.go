@@ -58,39 +58,63 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 		t.Fatal("legacy YG-DNS-PROXY must not appear in compiled config")
 	}
 
-	// Verify multi-protocol YG group uses url-test with macOS v1.0.12 parameters.
+	// Verify multi-protocol YG group uses url-test with fast failover parameters.
 	groups, _ := cfg["proxy-groups"].([]any)
 	if len(groups) != 1 {
 		t.Fatalf("expected 1 YG group, got %d", len(groups))
 	}
 	yg := groups[0].(obj)
 	if yg["name"] != "YG" || yg["type"] != "url-test" || yg["url"] != probeURL ||
-		yg["interval"] != 60 || yg["tolerance"] != 80 || yg["timeout"] != 3000 || yg["lazy"] != false {
+		yg["interval"] != 30 || yg["tolerance"] != 80 || yg["timeout"] != 3000 ||
+		yg["expected-status"] != "204" || yg["max-failed-times"] != 2 || yg["lazy"] != false {
 		t.Fatalf("unexpected YG url-test config: %+v", yg)
 	}
 	if !slices.Equal(anyStrings(yg["proxies"]), []string{"Hysteria2", "Reality", "YG-WG"}) {
 		t.Fatalf("unexpected YG members: %v", yg["proxies"])
 	}
 
-	// Verify fast DNS config (no fallback, no fallback-filter, no nameserver-policy, ipv6=false).
+	// Verify fast DNS config with system nameserver-policy and DoH fallback (no fallback/fallback-filter, ipv6=false).
 	dnsCfg, _ := cfg["dns"].(obj)
 	wantCN := []string{"223.5.5.5", "119.29.29.29"}
+	wantCNFallback := []string{"223.5.5.5", "119.29.29.29", "system", "https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
 	if dnsCfg["enable"] != true || dnsCfg["ipv6"] != false || dnsCfg["enhanced-mode"] != "fake-ip" || dnsCfg["fake-ip-range"] != "198.18.0.1/16" {
 		t.Fatalf("unexpected dns header: %+v", dnsCfg)
 	}
-	for _, field := range []string{"default-nameserver", "proxy-server-nameserver", "direct-nameserver", "nameserver"} {
+	for _, field := range []string{"default-nameserver", "nameserver"} {
 		if !slices.Equal(anyStrings(dnsCfg[field]), wantCN) {
 			t.Fatalf("dns.%s = %v, want %v", field, dnsCfg[field], wantCN)
 		}
 	}
-	for _, forbidden := range []string{"fallback", "fallback-filter", "nameserver-policy"} {
+	for _, field := range []string{"proxy-server-nameserver", "direct-nameserver"} {
+		if !slices.Equal(anyStrings(dnsCfg[field]), wantCNFallback) {
+			t.Fatalf("dns.%s = %v, want %v", field, dnsCfg[field], wantCNFallback)
+		}
+	}
+	for _, forbidden := range []string{"fallback", "fallback-filter"} {
 		if dnsCfg[forbidden] != nil {
 			t.Fatalf("legacy dns.%s must be removed", forbidden)
 		}
 	}
+	nsPolicy, _ := dnsCfg["nameserver-policy"].(obj)
+	for _, domain := range []string{
+		"*.local", "*.internal", "*.home.arpa",
+		"captive.apple.com", "connectivitycheck.gstatic.com",
+		"+.msftconnecttest.com", "+.msftncsi.com",
+	} {
+		if !slices.Equal(anyStrings(nsPolicy[domain]), []string{"system"}) {
+			t.Fatalf("dns.nameserver-policy[%q] = %v, want [system]", domain, nsPolicy[domain])
+		}
+	}
+	if nsPolicy["vpn.zelya.ai"] != nil {
+		t.Fatalf("vpn.zelya.ai must not be forced into nameserver-policy: %+v", nsPolicy)
+	}
 	fakeIPFilters := anyStrings(dnsCfg["fake-ip-filter"])
-	if slices.Contains(fakeIPFilters, "vpn.zelya.ai") || slices.Contains(fakeIPFilters, "203.0.113.10") ||
-		!slices.Contains(fakeIPFilters, "hy2.example.org") || !slices.Contains(fakeIPFilters, "reality.example.org") {
+	for _, reqFilter := range []string{"*.internal", "*.home.arpa", "+.push.apple.com", "hy2.example.org", "reality.example.org"} {
+		if !slices.Contains(fakeIPFilters, reqFilter) {
+			t.Fatalf("fake-ip-filter missing %q: %v", reqFilter, fakeIPFilters)
+		}
+	}
+	if slices.Contains(fakeIPFilters, "vpn.zelya.ai") || slices.Contains(fakeIPFilters, "203.0.113.10") {
 		t.Fatalf("unexpected fake-ip-filter: %v", fakeIPFilters)
 	}
 
@@ -161,9 +185,11 @@ func TestControlHostWorkersDevNotForcedDirect(t *testing.T) {
 			hasDirect := slices.Contains(r.Rules, directRule)
 			filters := anyStrings(cfg["dns"].(obj)["fake-ip-filter"])
 			hasFilter := slices.Contains(filters, tc.host)
-			if hasDirect != tc.expectDirect || hasFilter != tc.expectDirect {
-				t.Fatalf("url=%s: hasDirect=%v hasFilter=%v want=%v (rules=%v filters=%v)",
-					tc.url, hasDirect, hasFilter, tc.expectDirect, r.Rules, filters)
+			nsPolicy, _ := cfg["dns"].(obj)["nameserver-policy"].(obj)
+			hasSystemPolicy := slices.Equal(anyStrings(nsPolicy[tc.host]), []string{"system"})
+			if hasDirect != tc.expectDirect || hasFilter != tc.expectDirect || hasSystemPolicy != tc.expectDirect {
+				t.Fatalf("url=%s: hasDirect=%v hasFilter=%v hasSystemPolicy=%v want=%v (rules=%v filters=%v policy=%v)",
+					tc.url, hasDirect, hasFilter, hasSystemPolicy, tc.expectDirect, r.Rules, filters, nsPolicy)
 			}
 		})
 	}

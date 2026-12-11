@@ -185,14 +185,16 @@ func (d *profileData) nodeBundle(b bundle, o Options, r *Result) error {
 	}
 	if len(names) > 1 {
 		d.groups = []obj{{
-			"name":      "YG",
-			"type":      "url-test",
-			"proxies":   names,
-			"url":       probeURL,
-			"interval":  60,
-			"tolerance": 80,
-			"timeout":   3000,
-			"lazy":      false,
+			"name":             "YG",
+			"type":             "url-test",
+			"proxies":          names,
+			"url":              probeURL,
+			"interval":         30,
+			"tolerance":        80,
+			"timeout":          3000,
+			"expected-status":  "204",
+			"max-failed-times": 2,
+			"lazy":             false,
 		}}
 	} else if len(names) == 1 {
 		d.groups = []obj{{"name": "YG", "type": "select", "proxies": names}}
@@ -410,8 +412,11 @@ func header(o Options, r *Result, controlHost string, proxies []obj, storeSelect
 		}
 	}
 	cfg["tun"] = tun
-	filters := strings.Fields("*.lan *.local localhost.ptlogin2.qq.com +.stun.*.* +.stun.*.*.* time.*.com ntp.*.com +.msftconnecttest.com +.msftncsi.com")
+	filters := strings.Fields("*.lan *.local *.internal *.home.arpa +.push.apple.com localhost.ptlogin2.qq.com +.stun.*.* +.stun.*.*.* time.*.com ntp.*.com captive.apple.com +.msftconnecttest.com +.msftncsi.com")
 	seen := map[string]bool{}
+	for _, f := range filters {
+		seen[f] = true
+	}
 	add := func(host string) {
 		host = strings.Trim(strings.TrimSpace(host), "[]")
 		if host == "" || seen[host] {
@@ -442,7 +447,22 @@ func header(o Options, r *Result, controlHost string, proxies []obj, storeSelect
 	if r.Bridge != nil {
 		add(r.Bridge.Host)
 	}
+	systemPolicy := obj{
+		"*.local":                       []string{"system"},
+		"*.internal":                    []string{"system"},
+		"*.home.arpa":                   []string{"system"},
+		"captive.apple.com":             []string{"system"},
+		"connectivitycheck.gstatic.com": []string{"system"},
+		"+.msftconnecttest.com":         []string{"system"},
+		"+.msftncsi.com":                []string{"system"},
+	}
+	if controlHost != "" {
+		if _, e := netip.ParseAddr(controlHost); e != nil {
+			systemPolicy[controlHost] = []string{"system"}
+		}
+	}
 	cn := []string{"223.5.5.5", "119.29.29.29"}
+	cnFallback := []string{"223.5.5.5", "119.29.29.29", "system", "https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
 	cfg["dns"] = obj{
 		"enable":                  true,
 		"ipv6":                    false,
@@ -450,8 +470,9 @@ func header(o Options, r *Result, controlHost string, proxies []obj, storeSelect
 		"fake-ip-range":           "198.18.0.1/16",
 		"fake-ip-filter":          filters,
 		"default-nameserver":      cn,
-		"proxy-server-nameserver": cn,
-		"direct-nameserver":       cn,
+		"nameserver-policy":       systemPolicy,
+		"proxy-server-nameserver": cnFallback,
+		"direct-nameserver":       cnFallback,
 		"nameserver":              cn,
 	}
 	return cfg

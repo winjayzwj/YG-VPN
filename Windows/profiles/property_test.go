@@ -245,3 +245,94 @@ func TestValidateProviderLongTextLine(t *testing.T) {
 		t.Fatalf("expected long text provider line to succeed, got count=%d err=%v", count, err)
 	}
 }
+
+func TestPropertyDNSResiliencePolicyAndFastURLTest(t *testing.T) {
+	wantPolicyDomains := []string{
+		"*.local",
+		"*.internal",
+		"*.home.arpa",
+		"captive.apple.com",
+		"connectivitycheck.gstatic.com",
+		"+.msftconnecttest.com",
+		"+.msftncsi.com",
+	}
+	wantDoH := []string{
+		"223.5.5.5",
+		"119.29.29.29",
+		"system",
+		"https://223.5.5.5/dns-query",
+		"https://1.12.12.12/dns-query",
+	}
+	cases := []struct {
+		name              string
+		controlURL        string
+		expectPolicyHost  string
+		forbidPolicyHosts []string
+	}{
+		{
+			name:              "primary_control_plane_not_in_policy",
+			controlURL:        "https://vpn.zelya.ai",
+			forbidPolicyHosts: []string{"vpn.zelya.ai"},
+		},
+		{
+			name:              "workers_dev_not_in_policy",
+			controlURL:        "https://yg-vpn.juvymark1.workers.dev",
+			forbidPolicyHosts: []string{"yg-vpn.juvymark1.workers.dev"},
+		},
+		{
+			name:             "private_domain_added_to_system_policy",
+			controlURL:       "https://cp.corp.example.net",
+			expectPolicyHost: "cp.corp.example.net",
+		},
+		{
+			name:              "ip_literal_not_added_to_system_policy",
+			controlURL:        "https://198.51.100.10",
+			forbidPolicyHosts: []string{"198.51.100.10"},
+		},
+	}
+
+	multiBundle := `{"id":"n-multi","wireGuardConfig":` + fmt.Sprintf("%q", fixtureWG) + `,"extraProxiesYAML":"  - {name: Hy2, type: socks5, server: hy2.example.org, port: 443}"}`
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := DefaultOptions()
+			o.ControlPlaneURL = tc.controlURL
+			_, cfg := compileOK(t, multiBundle, o)
+
+			dnsCfg, _ := cfg["dns"].(obj)
+			policy, _ := dnsCfg["nameserver-policy"].(obj)
+			for _, domain := range wantPolicyDomains {
+				if !slices.Equal(anyStrings(policy[domain]), []string{"system"}) {
+					t.Fatalf("nameserver-policy[%q] = %v, want [system]", domain, policy[domain])
+				}
+			}
+			if tc.expectPolicyHost != "" && !slices.Equal(anyStrings(policy[tc.expectPolicyHost]), []string{"system"}) {
+				t.Fatalf("private control host %q missing from nameserver-policy: %+v", tc.expectPolicyHost, policy)
+			}
+			for _, h := range tc.forbidPolicyHosts {
+				if policy[h] != nil {
+					t.Fatalf("forbidden host %q appeared in nameserver-policy: %+v", h, policy)
+				}
+			}
+			for _, field := range []string{"proxy-server-nameserver", "direct-nameserver"} {
+				if !slices.Equal(anyStrings(dnsCfg[field]), wantDoH) {
+					t.Fatalf("dns.%s = %v, want %v", field, dnsCfg[field], wantDoH)
+				}
+			}
+			filters := anyStrings(dnsCfg["fake-ip-filter"])
+			for _, required := range []string{"*.internal", "*.home.arpa", "+.push.apple.com"} {
+				if !slices.Contains(filters, required) {
+					t.Fatalf("fake-ip-filter missing %q: %v", required, filters)
+				}
+			}
+
+			groups, _ := cfg["proxy-groups"].([]any)
+			if len(groups) != 1 {
+				t.Fatalf("expected 1 YG group, got %d", len(groups))
+			}
+			yg := groups[0].(obj)
+			if yg["type"] != "url-test" || yg["interval"] != 30 || yg["expected-status"] != "204" || yg["max-failed-times"] != 2 || yg["tolerance"] != 80 || yg["timeout"] != 3000 || yg["lazy"] != false {
+				t.Fatalf("unexpected url-test parameters: %+v", yg)
+			}
+		})
+	}
+}
