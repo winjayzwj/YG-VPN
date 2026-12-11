@@ -474,7 +474,7 @@ private func testDiagnosticsSanitizeAndBuild() throws {
         systemProxyEnabled: false,
         tunEnabled: true,
         helperInstalled: true,
-        exitIP: "172.237.6.124",
+        exitIP: "203.0.113.10",
         latencyMS: 42,
         handshakeTime: handshake,
         geoDataFiles: [
@@ -500,7 +500,7 @@ private func testDiagnosticsSanitizeAndBuild() throws {
         "已连接",
         "Japan 01",
         "(JP)",
-        "172.237.6.124",
+        "203.0.113.10",
         "42 ms",
         "规则分流 (rule)",
         "自动分流（186 条）",

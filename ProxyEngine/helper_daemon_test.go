@@ -414,7 +414,7 @@ func TestHelperDaemonProtocolAndLifecycle(t *testing.T) {
 
 	// 1. ping when idle.
 	pingResp := sendHelperRequest(t, sockPath, helperRequest{Action: "ping"})
-	if !pingResp.OK || pingResp.Version != "2" || pingResp.Running || pingResp.PID != 0 {
+	if !pingResp.OK || pingResp.Version != "3" || pingResp.Running || pingResp.PID != 0 {
 		t.Fatalf("unexpected idle ping: %+v", pingResp)
 	}
 

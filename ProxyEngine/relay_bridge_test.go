@@ -23,7 +23,7 @@ import (
 
 func TestValidateRelayConfig(t *testing.T) {
 	validBase := relayConfig{
-		Host:           "172.237.6.124",
+		Host:           "203.0.113.10",
 		User:           "ygwgrelay",
 		IdentityFile:   "/Users/winjay/Library/Application Support/YG VPN/Relay/Japan01/id_ed25519",
 		KnownHostsFile: "/Users/winjay/Library/Application Support/YG VPN/Relay/Japan01/known_hosts",
@@ -38,7 +38,7 @@ func TestValidateRelayConfig(t *testing.T) {
 		{
 			name:     "ipv4 default port",
 			cfg:      validBase,
-			wantHost: "172.237.6.124",
+			wantHost: "203.0.113.10",
 			wantPort: 22,
 		},
 		{
