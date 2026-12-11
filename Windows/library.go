@@ -12,12 +12,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"ygvpn/windows/account"
 	"ygvpn/windows/platform"
 	"ygvpn/windows/profiles"
 )
@@ -89,32 +89,7 @@ func (l library) index(id string) int {
 }
 
 func saveLibrary(path string, lib library) error {
-	b, err := json.Marshal(lib)
-	if err != nil {
-		return err
-	}
-	defer clear(b)
-	protected, err := platform.Seal(b)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), "library-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(protected)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
+	return account.WriteSealedAtomic(path, lib, platform.Seal)
 }
 
 func displayName(raw string) string {
@@ -129,22 +104,18 @@ func displayName(raw string) string {
 
 func fetchSubscription(ctx context.Context, raw string, port int) ([]byte, string, map[string]uint64, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return nil, "", nil, errors.New("订阅地址须为 HTTP 或 HTTPS")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	if port > 0 {
-		transport.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
+	if port < 0 || port > 65535 {
+		return nil, "", nil, errors.New("本机代理端口无效")
 	}
-	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) > 5 || req.URL.User != nil || via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return errors.New("无效的订阅重定向")
+	if port > 0 {
+		if err := account.ValidateProxyTargetHost(u.Hostname()); err != nil {
+			return nil, "", nil, err
 		}
-		req.Header.Del("Referer")
-		return nil
-	}}
+	}
+	client := account.NewSafeHTTPClient(port, 30*time.Second)
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
 		return nil, "", nil, errors.New("订阅地址无效")
@@ -153,6 +124,11 @@ func fetchSubscription(ctx context.Context, raw string, port int) ([]byte, strin
 	req.Header.Set("Accept", "application/yaml, text/yaml, text/plain, */*")
 	resp, err := client.Do(req)
 	if err != nil {
+		if port == 0 {
+			if pubErr := account.ValidatePublicHost(ctx, u.Hostname()); pubErr != nil {
+				return nil, "", nil, pubErr
+			}
+		}
 		return nil, "", nil, errors.New("无法获取订阅，请检查地址或代理")
 	}
 	defer resp.Body.Close()

@@ -35,7 +35,7 @@ func newController(addr, secret string, p *child) controller {
 		}
 		return c, nil
 	}
-	return controller{"http://" + addr, secret, &http.Client{Transport: &http.Transport{DialContext: dial, MaxIdleConnsPerHost: 8, ResponseHeaderTimeout: 12 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return controller{"http://" + addr, secret, &http.Client{Transport: &http.Transport{DialContext: dial, MaxIdleConnsPerHost: 16, ResponseHeaderTimeout: 12 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (c controller) dialContext() func(context.Context, string, string) (net.Conn, error) {
 	if c.client == nil {
@@ -285,7 +285,7 @@ func (c controller) groupDelays(ctx context.Context, group string) (map[string]i
 	result := map[string]int{}
 	var mu sync.Mutex
 	var workers sync.WaitGroup
-	for i := 0; i < min(6, len(p.All)); i++ {
+	for i := 0; i < min(16, len(p.All)); i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
@@ -410,12 +410,23 @@ func (e *Engine) probe(s *session) {
 	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	defer cancel()
 	latency := -1
+	var ip string
+	var wg sync.WaitGroup
 	if s.primary != "" {
-		if delay, err := s.control.delay(ctx, s.primary, false); err == nil {
-			latency, _ = delay.(int)
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if delay, err := s.control.delay(ctx, s.primary, false); err == nil {
+				latency, _ = delay.(int)
+			}
+		}()
 	}
-	ip := probeExitIP(ctx, s)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ip = probeExitIP(ctx, s)
+	}()
+	wg.Wait()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if s == e.active {
@@ -425,14 +436,31 @@ func (e *Engine) probe(s *session) {
 		}
 	}
 }
-func probeExitIP(ctx context.Context, s *session) string {
+func (s *session) exitProbeClient() *http.Client {
 	if s.probe == 0 {
+		return nil
+	}
+	s.probeClientOnce.Do(func() {
+		proxy, _ := url.Parse("http://" + loopback(s.probe))
+		transport := &http.Transport{
+			Proxy:               http.ProxyURL(proxy),
+			DialContext:         s.control.dialContext(),
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		}
+		s.probeClient.Store(&http.Client{
+			Transport:     transport,
+			Timeout:       5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		})
+	})
+	return s.probeClient.Load()
+}
+func probeExitIP(ctx context.Context, s *session) string {
+	client := s.exitProbeClient()
+	if client == nil {
 		return ""
 	}
-	proxy, _ := url.Parse("http://" + loopback(s.probe))
-	transport := &http.Transport{Proxy: http.ProxyURL(proxy), DialContext: s.control.dialContext()}
-	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for _, address := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://api.ipify.org"} {
 		req, err := http.NewRequestWithContext(ctx, "GET", address, nil)
 		if err != nil {

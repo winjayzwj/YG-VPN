@@ -58,6 +58,7 @@ let state = null, stateRequest = 0, appliedRequest = 0, page = '', quit = false
 let sourceStamp = '', ruleStamp = '', selectStamp = '', settingsStamp = '', prefsStamp = '', updateStamp = ''
 let messageTimer, actionHandler, ruleEdit, moduleCleanup, navigation = 0
 let shellFormat = 'cmd', chartFrame = 0, pollTimer = 0, lastLatencySampleAt = 0
+let telemetryRev = 0, chartsDirty = true, lastChartSig = '', editDialogSeq = 0, prevAccountKey = ''
 const latency = new Map()
 const dirty = new Set()
 const takeoverButtons = ['toggle-tun', 'toggle-sysproxy', 'banner-enable-tun', 'banner-enable-sysproxy']
@@ -73,8 +74,14 @@ function showError(err) {
   target.textContent = errorMessage(err)
   target.hidden = false
 }
+function placeNotice() {
+  const notice = $('notice')
+  const host = document.querySelector('dialog[open]') || document.body
+  if (notice.parentElement !== host) host.append(notice)
+}
 function tell(text) {
   clearTimeout(messageTimer)
+  placeNotice()
   $('notice').textContent = text
   messageTimer = setTimeout(() => { $('notice').textContent = '' }, 4200)
 }
@@ -118,6 +125,7 @@ bindForm($('action-form'), async () => {
 })
 for (const dialog of document.querySelectorAll('dialog')) {
   dialog.addEventListener('cancel', e => { if (dialog.querySelector('[data-pending]')) e.preventDefault() })
+  dialog.addEventListener('close', placeNotice)
   dialog.querySelector('[data-close]').onclick = () => { if (!dialog.querySelector('[data-pending]')) dialog.close() }
 }
 
@@ -472,14 +480,15 @@ function drawLatencyChart(palette) {
   const barWidth = Math.max(2, (w - (slotCount - 1) * spacing) / slotCount)
   const leading = Math.max(0, slotCount - recent.length)
 
+  ctx.save()
+  ctx.lineWidth = 1.4
+  ctx.lineCap = 'round'
   for (let slot = 0; slot < slotCount; slot++) {
     const x = slot * (barWidth + spacing)
     if (slot < leading) {
-      ctx.save()
       ctx.fillStyle = palette.ink
       ctx.globalAlpha = 0.08
       drawRoundedBar(ctx, x, bottomY - 3, barWidth, 3, 1.5)
-      ctx.restore()
       continue
     }
     const ms = recent[slot - leading]
@@ -487,22 +496,17 @@ function drawLatencyChart(palette) {
       const ratio = Math.min(1, Math.max(0, ms / scaleMax))
       const barH = Math.max(3.5, ratio * usableH)
       const lvl = latencyLevel(ms)
-      ctx.save()
       ctx.fillStyle = lvl === 'fast' ? palette.good : lvl === 'moderate' ? palette.amber : palette.ink
       ctx.globalAlpha = 0.88
       drawRoundedBar(ctx, x, bottomY - barH, barWidth, barH, Math.min(2, barWidth * 0.45))
-      ctx.restore()
     } else {
       // Timeout bar + red cross mark
       const barH = Math.min(usableH * 0.44, 22)
-      ctx.save()
       ctx.fillStyle = palette.danger
       ctx.globalAlpha = 0.18
       drawRoundedBar(ctx, x, bottomY - barH, barWidth, barH, 1.5)
       ctx.globalAlpha = 1
       ctx.strokeStyle = palette.danger
-      ctx.lineWidth = 1.4
-      ctx.lineCap = 'round'
       const cx = x + barWidth * 0.5
       const cy = bottomY - barH * 0.5
       const arm = Math.max(1.8, Math.min(3.2, barWidth * 0.42))
@@ -512,16 +516,22 @@ function drawLatencyChart(palette) {
       ctx.moveTo(cx + arm, cy - arm)
       ctx.lineTo(cx - arm, cy + arm)
       ctx.stroke()
-      ctx.restore()
     }
   }
+  ctx.restore()
 }
 
-function scheduleChartsDraw() {
+function scheduleChartsDraw(force = false) {
+  if (force) chartsDirty = true
   if (chartFrame || page !== 'overview') return
   chartFrame = requestAnimationFrame(() => {
     chartFrame = 0
     if (page !== 'overview') return
+    const dark = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
+    const sig = `${telemetryRev}|${Boolean(state?.connected) && !quit}|${document.documentElement.dataset.mode || ''}|${document.documentElement.dataset.color || ''}|${dark}`
+    if (!chartsDirty && sig === lastChartSig) return
+    chartsDirty = false
+    lastChartSig = sig
     const palette = readCanvasPalette()
     drawThroughputChart(palette)
     drawLatencyChart(palette)
@@ -538,6 +548,16 @@ async function refresh({ fromPoll = false } = {}) {
   const prevConnected = Boolean(state?.connected)
   const prevStartedAt = state?.traffic?.startedAt || ''
   state = next
+  const validIds = new Set(next.sources.map(s => s.id))
+  for (const id of latency.keys()) if (!validIds.has(id)) latency.delete(id)
+  const accountKey = next.sources.filter(s => s.readOnly).map(s => s.id).sort().join('\x1f')
+  if (prevAccountKey && prevAccountKey !== accountKey) {
+    searchSources.value = ''
+    batchFilter.value = ''
+    groupFilter.value = ''
+    sourceStamp = ''
+  }
+  prevAccountKey = accountKey
 
   // Push telemetry sample on polls or connection state transitions
   const now = Date.now()
@@ -556,6 +576,7 @@ async function refresh({ fromPoll = false } = {}) {
       startedAt: traffic.startedAt,
       recordLatency: shouldSampleLatency
     })
+    telemetryRev++
   }
 
   if (next.update?.version && !quit) displayUpdate(next.update)
@@ -653,6 +674,7 @@ onButton('probe', async () => {
   if (Number.isFinite(value.latencyMS)) {
     lastLatencySampleAt = Date.now()
     telemetry.recordProbe(value.latencyMS)
+    telemetryRev++
   }
   await refresh()
   if (value.latencyMS < 0) tell('当前连接测速超时')
@@ -692,7 +714,7 @@ bindForm($('edit-form'), async () => {
   await refresh()
   tell('配置已更新')
 })
-$('edit-dialog').addEventListener('close', () => { $('edit-form').reset(); delete $('edit-form').dataset.id })
+$('edit-dialog').addEventListener('close', () => { editDialogSeq++; $('edit-form').reset(); delete $('edit-form').dataset.id })
 
 const searchSources = $('find-source'), sortSources = $('sort-source')
 const batchFilter = $('batch-filter'), groupFilter = $('group-filter')
@@ -797,9 +819,9 @@ function renderLibrary() {
         }))
       }
       tools.append(button('编辑配置', async () => {
-        const view = navigation
+        const view = navigation, req = ++editDialogSeq
         const out = await api('/api/source/export', { id: s.id })
-        if (navigation !== view) return
+        if (navigation !== view || req !== editDialogSeq || quit) return
         const form = $('edit-form')
         form.dataset.id = s.id
         form.elements.name.value = out.name || s.name
@@ -1070,7 +1092,12 @@ onButton('elevate', async () => { await api('/api/elevate', {}); tell('TUN 后�
 function stopped(message) {
   quit = true
   clearTimeout(pollTimer)
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close()
   renderTelemetry()
+  for (const link of document.querySelectorAll('nav a')) {
+    link.setAttribute('aria-disabled', 'true')
+    link.tabIndex = -1
+  }
   for (const control of document.querySelectorAll('main button,main input,main select,main textarea')) control.disabled = true
   $('error').textContent = message
   $('error').hidden = false
@@ -1125,7 +1152,7 @@ function applyTheme() {
   $('appearance-mode').value = appearance.mode
   $('ink').value = appearance.ink
   $('swatches').querySelectorAll('input').forEach(input => { input.checked = input.value === appearance.color })
-  scheduleChartsDraw()
+  scheduleChartsDraw(true)
 }
 function setTheme(key, value) {
   if (!themeChoices[key].includes(value)) return
@@ -1158,15 +1185,16 @@ $('ink').onchange = e => setTheme('ink', e.target.value)
 applyTheme()
 
 if (typeof window.matchMedia === 'function') {
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', scheduleChartsDraw)
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => scheduleChartsDraw(true))
 }
 if (typeof ResizeObserver === 'function') {
-  const ro = new ResizeObserver(scheduleChartsDraw)
+  const ro = new ResizeObserver(() => scheduleChartsDraw(true))
   for (const wrap of document.querySelectorAll('#overview .chart-wrap')) ro.observe(wrap)
 }
-window.addEventListener('resize', scheduleChartsDraw)
+window.addEventListener('resize', () => scheduleChartsDraw(true))
 
 async function navigate(moveFocus) {
+  if (quit) return
   const { page: resolved, target } = resolveRoute(location.hash)
   if (resolved === 'main') { $('main').focus(); return }
   function focusCard() {
@@ -1204,7 +1232,7 @@ async function navigate(moveFocus) {
   const host = $('module-body')
   host.replaceChildren()
   if (!mod) {
-    if (page === 'overview') { renderTelemetry(); scheduleChartsDraw() }
+    if (page === 'overview') { renderTelemetry(); scheduleChartsDraw(true) }
     if (page === 'library') renderLibrary()
     if (page === 'policies') renderRules()
     if (page === 'settings' && target === 'appearance') focusCard()

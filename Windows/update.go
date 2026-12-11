@@ -13,7 +13,9 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ygvpn/windows/account"
@@ -29,8 +31,9 @@ const (
 )
 
 var (
-	channelDirectHTTP = account.NewControlPlaneClient(account.TransportDirect, 10*time.Second, 12*time.Second)
-	channelProxyHTTP  = account.NewControlPlaneClient(account.TransportSystemProxy, 12*time.Second, 15*time.Second)
+	channelDirectHTTP     = account.NewControlPlaneClient(account.TransportDirect, 10*time.Second, 12*time.Second)
+	channelProxyHTTP      = account.NewControlPlaneClient(account.TransportSystemProxy, 12*time.Second, 15*time.Second)
+	channelLocalProxyHTTP = account.NewControlPlaneClient(account.TransportLocalProxy, 12*time.Second, 15*time.Second)
 )
 
 type updateInfo struct {
@@ -40,9 +43,28 @@ type updateInfo struct {
 	ForceUpdate bool   `json:"forceUpdate,omitempty"`
 }
 type updater struct {
-	checkMu sync.Mutex
-	mu      sync.Mutex
-	latest  updateInfo
+	checkMu            sync.Mutex
+	mu                 sync.Mutex
+	localProxyMu       sync.RWMutex
+	localProxyProvider func() string
+	installing         atomic.Bool
+	latest             updateInfo
+}
+
+func (u *updater) setLocalProxyProvider(fn func() string) {
+	u.localProxyMu.Lock()
+	u.localProxyProvider = fn
+	u.localProxyMu.Unlock()
+}
+
+func (u *updater) localProxyURL() string {
+	u.localProxyMu.RLock()
+	fn := u.localProxyProvider
+	u.localProxyMu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn())
 }
 
 var numericVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$`)
@@ -103,11 +125,12 @@ func (u *updater) info() updateInfo { u.mu.Lock(); defer u.mu.Unlock(); return u
 func fetchUpdateWithFallback(
 	ctx context.Context,
 	rawURL string,
-	directClient, proxyClient *http.Client,
+	localProxy string,
+	directClient, proxyClient, localProxyClient *http.Client,
 	targetName string,
 	onResponse func(*http.Response) (retryable bool, err error),
 ) error {
-	attempts, err := account.DownloadAttempts(rawURL)
+	attempts, err := account.DownloadAttemptsWithLocalProxy(rawURL, localProxy)
 	if err != nil {
 		return err
 	}
@@ -117,15 +140,23 @@ func fetchUpdateWithFallback(
 			lastErr = ctx.Err()
 			break
 		}
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, attempt.URL, nil)
+		reqCtx := ctx
+		client := directClient
+		switch attempt.Transport {
+		case account.TransportSystemProxy:
+			client = proxyClient
+		case account.TransportLocalProxy:
+			if localProxyClient == nil {
+				continue
+			}
+			client = localProxyClient
+			reqCtx = account.WithLocalProxy(ctx, attempt.ProxyURL)
+		}
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, attempt.URL, nil)
 		if reqErr != nil {
 			return reqErr
 		}
 		req.Header.Set("User-Agent", "YG-VPN/Windows")
-		client := directClient
-		if attempt.Transport == account.TransportSystemProxy {
-			client = proxyClient
-		}
 		resp, doErr := client.Do(req)
 		if doErr != nil {
 			lastErr = doErr
@@ -156,7 +187,7 @@ func (u *updater) check(ctx context.Context) (updateInfo, error) {
 	defer u.checkMu.Unlock()
 	var data []byte
 	url := fmt.Sprintf("%s?check=%d", channelURL, time.Now().UnixNano())
-	err := fetchUpdateWithFallback(ctx, url, channelDirectHTTP, channelProxyHTTP, "意构加速 Windows 更新渠道", func(resp *http.Response) (bool, error) {
+	err := fetchUpdateWithFallback(ctx, url, u.localProxyURL(), channelDirectHTTP, channelProxyHTTP, channelLocalProxyHTTP, "意构加速 Windows 更新渠道", func(resp *http.Response) (bool, error) {
 		if resp.StatusCode == http.StatusNotFound {
 			return false, errors.New("尚未发布意构加速 Windows 更新清单")
 		}
@@ -186,14 +217,23 @@ func (u *updater) check(ctx context.Context) (updateInfo, error) {
 }
 
 func (u *updater) install(ctx context.Context) error {
+	if !u.installing.CompareAndSwap(false, true) {
+		return errors.New("更新正在进行中")
+	}
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	r := u.latest
+	u.mu.Unlock()
 	if !r.Available || !newer(r.Version, version) {
+		u.installing.Store(false)
 		return errors.New("请先检查可安装的意构加速 Windows 更新")
 	}
 	if err := ctx.Err(); err != nil {
+		u.installing.Store(false)
 		return err
 	}
-	return runUpdate(r.Version)
+	if err := runUpdate(r.Version); err != nil {
+		u.installing.Store(false)
+		return err
+	}
+	return nil
 }

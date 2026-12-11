@@ -11,7 +11,7 @@ prepare 下载并校验 Mihomo v1.19.34、Wintun 0.14.1、Mihomo 源码及 NSIS 
 
 两个 Setup EXE 输出到 Windows/dist/。同时构建两种架构时，脚本在 Windows/dist/channel/ 生成两个架构的版本 ZIP、版本化 release.json 和兼容旧客户端的通道 ZIP。--arch 单架构构建只输出该架构的 Setup。--notes 可填写发布说明，--force-update 可设置打包清单的初始 forceUpdate，线上通道采用后台当前活动记录的值。通道清单记录每个 ZIP 内 Setup 的字节数和 SHA-256。
 
-对外品牌名为「意构加速」；为保持旧版本就地升级与卸载兼容，安装路径固定为原生 Program Files 下的 `YG VPN`，主程序名维持 `YG-VPN.exe`（默认本地混合代理端口为 `127.0.0.1:7897`）。`YG-VPN.exe` 的同级 `assets/` 内包含 `mihomo.exe`、`wintun.dll`、`GeoData/`、`ai-policy.json`、`Fonts/`、`AvatarsRuntime/`、`Brand/`、`YG-VPN.ico` 和许可文件。数据来自显式文件清单。登录身份与设备节点由应用单独配置，包内无预置节点。Mihomo 对应版本的源码归档保存在 `Windows/.cache/downloads/mihomo-source.zip`，可与二进制发布物一并提供。
+对外品牌名为「意构加速」；为保持旧版本就地升级与卸载兼容，安装路径固定为原生 Program Files 下的 `YG VPN`，主程序名维持 `YG-VPN.exe`（默认本地混合代理端口为 `127.0.0.1:7897`）。`YG-VPN.exe` 的同级 `assets/` 内包含 `mihomo.exe`、`wintun.dll`、`GeoData/`、`ai-policy.json`、`Fonts/`、`YG-VPN.ico` 和许可文件。数据来自显式文件清单。登录身份与设备节点由应用单独配置，包内无预置节点。Mihomo 对应版本的源码归档保存在 `Windows/.cache/downloads/mihomo-source.zip`，可与二进制发布物一并提供。
 
 开始菜单和公共桌面快捷方式（`YG VPN.lnk`）启动普通权限客户端。安装器在 SCM 注册按需启动的 LocalSystem 服务 `YGVPN-TUN`，`ImagePath` 为带双引号的绝对 `YG-VPN.exe` 路径加 `--tun-service`。Explorer 的 `.ygnode` `OpenWithProgids` 指向显式 ProgID（`YG-VPN.Windows.Node`），原默认打开方式由 Windows 保管。
 

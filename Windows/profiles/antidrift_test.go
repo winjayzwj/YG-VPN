@@ -89,7 +89,8 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 		}
 	}
 	fakeIPFilters := anyStrings(dnsCfg["fake-ip-filter"])
-	if !slices.Contains(fakeIPFilters, "vpn.zelya.ai") || slices.Contains(fakeIPFilters, "203.0.113.10") {
+	if slices.Contains(fakeIPFilters, "vpn.zelya.ai") || slices.Contains(fakeIPFilters, "203.0.113.10") ||
+		!slices.Contains(fakeIPFilters, "hy2.example.org") || !slices.Contains(fakeIPFilters, "reality.example.org") {
 		t.Fatalf("unexpected fake-ip-filter: %v", fakeIPFilters)
 	}
 
@@ -149,7 +150,7 @@ func TestControlHostWorkersDevNotForcedDirect(t *testing.T) {
 	}{
 		{"workers.dev fallback", "https://yg-vpn.juvymark1.workers.dev", false, "yg-vpn.juvymark1.workers.dev"},
 		{"uppercase workers.dev", "https://API.Example.WORKERS.DEV/v1", false, "api.example.workers.dev"},
-		{"primary custom domain", "https://vpn.zelya.ai", true, "vpn.zelya.ai"},
+		{"primary custom domain", "https://vpn.zelya.ai", false, "vpn.zelya.ai"},
 		{"enterprise domain", "https://vpn.corp.example.net", true, "vpn.corp.example.net"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

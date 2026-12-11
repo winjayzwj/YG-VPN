@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ygvpn/windows/platform"
@@ -26,8 +27,7 @@ const (
 	DefaultServerURL       = "https://vpn.zelya.ai"
 	LegacyDefaultServerURL = "https://yg-vpn.juvymark1.workers.dev"
 
-	defaultServer       = DefaultServerURL
-	legacyDefaultServer = LegacyDefaultServerURL
+	defaultServer = DefaultServerURL
 )
 
 // ID is also the Sources map key. Format is "ygnode" or "yaml".
@@ -108,23 +108,36 @@ type state struct {
 	Local       []source
 }
 
+type refreshCall struct {
+	done chan struct{}
+	gen  uint64
+	err  error
+}
+
 type Client struct {
-	mu              sync.RWMutex
-	write           sync.Mutex
-	loginLogout     sync.Mutex
-	path            string
-	seal            func([]byte) ([]byte, error)
-	http            *http.Client // 测试兼容钩子：替换 c.http 或其 Transport 时接管请求
-	defaultHTTP     *http.Client
-	defaultHTTPTr   http.RoundTripper
-	directHTTP      *http.Client
-	systemProxyHTTP *http.Client
-	proxyCheck      func(*url.URL) bool
-	s               state // Published snapshots are immutable.
-	changed         func()
-	expiry          *time.Timer
-	revision        uint64
-	wasActive       bool
+	mu                 sync.RWMutex
+	write              sync.Mutex
+	loginLogout        sync.Mutex
+	localProxyMu       sync.RWMutex
+	localProxyProvider func() string
+	refreshMu          sync.Mutex
+	inflightRefresh    *refreshCall
+	sessionGen         atomic.Uint64
+	activeWriteGen     uint64 // guarded by c.write
+	path               string
+	seal               func([]byte) ([]byte, error)
+	http               *http.Client // 测试兼容钩子：替换 c.http 或其 Transport 时接管请求
+	defaultHTTP        *http.Client
+	defaultHTTPTr      http.RoundTripper
+	directHTTP         *http.Client
+	systemProxyHTTP    *http.Client
+	localProxyHTTP     *http.Client
+	proxyCheck         func(*url.URL) bool
+	s                  state // Published snapshots are immutable.
+	changed            func()
+	expiry             *time.Timer
+	revision           uint64
+	wasActive          bool
 }
 
 func New(dir string) (*Client, error) {
@@ -140,6 +153,7 @@ func open(dir string, seal, unseal func([]byte) ([]byte, error)) (*Client, error
 	}
 	direct := NewControlPlaneClient(TransportDirect, DirectRequestTimeout, DirectRequestTimeout)
 	proxyClient := NewControlPlaneClient(TransportSystemProxy, ProxyRequestTimeout, ProxyRequestTimeout)
+	localProxyClient := NewControlPlaneClient(TransportLocalProxy, ProxyRequestTimeout, ProxyRequestTimeout)
 	compat := &http.Client{Timeout: DirectRequestTimeout, Transport: direct.Transport, CheckRedirect: noRedirect}
 	c := &Client{
 		path:            filepath.Join(dir, "account.dpapi"),
@@ -149,8 +163,10 @@ func open(dir string, seal, unseal func([]byte) ([]byte, error)) (*Client, error
 		defaultHTTPTr:   direct.Transport,
 		directHTTP:      direct,
 		systemProxyHTTP: proxyClient,
+		localProxyHTTP:  localProxyClient,
 		s:               state{Version: 1, ServerURL: defaultServer},
 	}
+	c.sessionGen.Store(1)
 	b, err := os.ReadFile(c.path)
 	locked := errors.Is(err, os.ErrNotExist)
 	if locked {
@@ -331,8 +347,34 @@ func (c *Client) armExpiryLocked() {
 	})
 }
 
+// SetLocalProxyProvider configures an optional callback that returns the active
+// local VPN HTTP/mixed proxy URL (e.g. "http://127.0.0.1:7897") when connected,
+// or "" when disconnected.
+func (c *Client) SetLocalProxyProvider(fn func() string) {
+	c.localProxyMu.Lock()
+	c.localProxyProvider = fn
+	c.localProxyMu.Unlock()
+}
+
+func (c *Client) localProxyURL() string {
+	c.localProxyMu.RLock()
+	fn := c.localProxyProvider
+	c.localProxyMu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn())
+}
+
+func (c *Client) bumpSessionGen() uint64 {
+	gen := c.sessionGen.Add(1)
+	c.activeWriteGen = gen
+	return gen
+}
+
 func (c *Client) change(fn func(*state) error) error {
 	c.write.Lock()
+	c.activeWriteGen = c.sessionGen.Load()
 	c.mu.RLock()
 	rev := c.revision
 	c.mu.RUnlock()
@@ -342,6 +384,7 @@ func (c *Client) change(fn func(*state) error) error {
 	changed := c.changed
 	notify := rev != c.revision
 	c.mu.RUnlock()
+	c.activeWriteGen = 0
 	c.write.Unlock()
 	if notify && changed != nil {
 		changed()
@@ -349,23 +392,64 @@ func (c *Client) change(fn func(*state) error) error {
 	return err
 }
 
-// save publishes only after atomic replacement succeeds.
-func (c *Client) save(s state, sourcesChanged bool) error {
-	b, err := json.Marshal(s)
+// Refresh refreshes the current session token with singleflight coalescing and
+// session-generation fencing against concurrent logout or account switches.
+func (c *Client) Refresh(ctx context.Context) error {
+	c.refreshMu.Lock()
+	gen := c.sessionGen.Load()
+	if call := c.inflightRefresh; call != nil && call.gen == gen {
+		c.refreshMu.Unlock()
+		select {
+		case <-call.done:
+			if c.sessionGen.Load() != gen {
+				return unauthorized
+			}
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{}), gen: gen}
+	c.inflightRefresh = call
+	c.refreshMu.Unlock()
+
+	err := c.change(func(s *state) error {
+		if c.sessionGen.Load() != gen {
+			return unauthorized
+		}
+		return c.refresh(ctx, s)
+	})
+	call.err = err
+	close(call.done)
+
+	c.refreshMu.Lock()
+	if c.inflightRefresh == call {
+		c.inflightRefresh = nil
+	}
+	c.refreshMu.Unlock()
+	if c.sessionGen.Load() != gen {
+		return unauthorized
+	}
+	return err
+}
+
+// WriteSealedAtomic marshals v as JSON, protects it with seal, and atomically replaces path.
+func WriteSealedAtomic(path string, v any, seal func([]byte) ([]byte, error)) error {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	defer clear(b)
-	b, err = c.seal(b)
+	protected, err := seal(b)
 	if err != nil {
-		return fmt.Errorf("保护账户数据失败: %w", err)
+		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(c.path), "account-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err == nil {
+	if _, err = f.Write(protected); err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
@@ -375,8 +459,25 @@ func (c *Client) save(s state, sourcesChanged bool) error {
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), c.path); err != nil {
+	return os.Rename(f.Name(), path)
+}
+
+// save publishes only after atomic replacement succeeds.
+func (c *Client) save(s state, sourcesChanged bool) error {
+	if c.activeWriteGen != 0 && c.sessionGen.Load() != c.activeWriteGen {
+		return unauthorized
+	}
+	if err := WriteSealedAtomic(c.path, s, func(raw []byte) ([]byte, error) {
+		out, err := c.seal(raw)
+		if err != nil {
+			return nil, fmt.Errorf("保护账户数据失败: %w", err)
+		}
+		return out, nil
+	}); err != nil {
 		return err
+	}
+	if c.activeWriteGen != 0 && c.sessionGen.Load() != c.activeWriteGen {
+		return unauthorized
 	}
 	_ = os.Remove(c.path + ".signedout")
 	c.publish(s, sourcesChanged)
@@ -397,6 +498,7 @@ func (c *Client) publish(s state, changed bool) {
 }
 
 func (c *Client) clear(s *state) error {
+	c.bumpSessionGen()
 	s.Session = nil
 	if err := c.save(*s, true); err != nil {
 		// Deny cached sources for this process even if Windows refuses the disk write.
@@ -438,8 +540,4 @@ func (c *Client) ReportTrafficFor(ctx context.Context, identity, sourceID string
 		}
 		return c.traffic(ctx, s, sourceID, rxDelta, txDelta)
 	})
-}
-
-func (c *Client) ReportTraffic(ctx context.Context, sourceID string, rxDelta, txDelta uint64) error {
-	return c.ReportTrafficFor(ctx, c.BillingIdentity(), sourceID, rxDelta, txDelta)
 }

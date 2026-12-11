@@ -260,4 +260,67 @@ test('rebranded UI merges appearance into settings and unifies 136px sidebar', a
   assert.match(html, /<section id="settings"[\s\S]*id="appearance-card"[\s\S]*id="network-form"/)
   assert.match(css, /grid-template-columns:\s*136px\s+minmax\(0,\s*1fr\)/)
   assert.match(css, /aside\s*\{[\s\S]*background:\s*var\(--base\)/)
+  assert.doesNotMatch(css, /backdrop-filter|counter-reset|--soft\b|--action\b|--on-action\b/)
+  assert.match(appCode, /editDialogSeq/)
+  assert.match(appCode, /placeNotice/)
+})
+
+test('api handles empty 204 responses, non-JSON 5xx errors and nested error objects', async t => {
+  const originalLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  const originalSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://127.0.0.1:18080' } })
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { getItem: key => key === 'yg-session' ? 'tok' : null } })
+  t.after(() => {
+    if (originalLocation) Object.defineProperty(globalThis, 'location', originalLocation)
+    else delete globalThis.location
+    if (originalSession) Object.defineProperty(globalThis, 'sessionStorage', originalSession)
+    else delete globalThis.sessionStorage
+  })
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }))
+  assert.deepEqual(await api('/api/ping'), {})
+  fetchMock.mock.mockImplementation(async () => new Response('<html>502 Bad Gateway</html>', { status: 502 }))
+  await assert.rejects(api('/api/ping'), /HTTP 502/)
+  fetchMock.mock.mockImplementation(async () => Response.json({ error: { message: '上游拒绝' } }, { status: 500 }))
+  await assert.rejects(api('/api/ping'), /上游拒绝/)
+})
+
+test('model edge invariants: ports, socks-only shell, telemetry guards and bytes/export boundaries', async () => {
+  // networkOptions: TUN-only with empty ports is valid; negative/float ports rejected
+  assert.equal(networkOptions(network({ proxyEnabled: false, tunEnabled: true, mixedPort: '' })).tunEnabled, true)
+  assert.throws(() => networkOptions(network({ mixedPort: '-1' })), /65535/)
+  assert.throws(() => networkOptions(network({ mixedPort: '7897.5' })), /65535/)
+  assert.throws(() => networkOptions(network({ proxyEnabled: true, tunEnabled: true, mixedPort: '' })), /至少填写一个/)
+
+  // buildTakeoverPatch: invalid kind and socksPort=65535 boundary
+  assert.throws(() => buildTakeoverPatch({}, 'other', true), /未知接管模式/)
+  assert.equal(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 65535 }, 'systemProxy', true).mixedPort, 7897)
+
+  // proxyShellCommand: socks-only configuration emits only all_proxy
+  const socksOnly = { proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 1080 }
+  assert.equal(proxyShellCommand(socksOnly, {}, 'cmd'), 'set all_proxy=socks5://127.0.0.1:1080')
+  assert.equal(proxyShellCommand(socksOnly, {}, 'bash'), 'export all_proxy=socks5://127.0.0.1:1080')
+
+  // bytes & rateText guard against negative/non-finite inputs
+  for (const bad of [-1, -Infinity, Infinity, NaN, null]) {
+    assert.equal(bytes(bad), '—')
+    assert.equal(rateText(bad, true), '—')
+  }
+
+  // exportFile fallback name & extension stripping
+  assert.deepEqual(
+    await exportFile(async () => ({ format: 'yaml', name: '', content: 'proxies: []' }), 'x', false),
+    { name: 'yg-profile.yaml', content: 'proxies: []' }
+  )
+
+  // telemetry buffer ignores latencyMS=0, recordLatency=false, and non-finite rates
+  const buf = createTelemetryBuffer({ maxThroughput: 4, maxLatency: 4 })
+  buf.pushSample({ connected: true, rxRate: NaN, txRate: -50, latencyMS: 0, startedAt: 's1' })
+  assert.deepEqual(buf.downHistory, [0])
+  assert.deepEqual(buf.upHistory, [0])
+  assert.deepEqual(buf.latencySamples, [])
+  buf.pushSample({ connected: true, rxRate: 100, txRate: 20, latencyMS: 88, startedAt: 's1', recordLatency: false })
+  assert.deepEqual(buf.latencySamples, [])
+  buf.pushSample({ connected: false })
+  buf.pushSample({ connected: false })
+  assert.deepEqual(buf.downHistory, [])
 })

@@ -17,6 +17,11 @@ type internetOption struct {
 	ID    uint32
 	Value [8 / unsafe.Sizeof(uintptr(0))]uintptr
 }
+
+func (o *internetOption) strPtr() *uint16 {
+	return *(**uint16)(unsafe.Pointer(&o.Value[0]))
+}
+
 type optionList struct {
 	Size         uint32
 	Connection   *uint16
@@ -42,9 +47,9 @@ func (p winProxy) snapshot() (proxyState, error) {
 		return proxyState{}, winerr("read LAN proxy", e)
 	}
 	server := ""
-	if ptr := opts[1].Value[0]; ptr != 0 {
-		defer kernel.NewProc("GlobalFree").Call(ptr)
-		server = windows.UTF16PtrToString((*uint16)(unsafe.Pointer(ptr)))
+	if ptr := opts[1].strPtr(); ptr != nil {
+		defer kernel.NewProc("GlobalFree").Call(uintptr(unsafe.Pointer(ptr)))
+		server = windows.UTF16PtrToString(ptr)
 	}
 	return proxyState{Flags: uint32(opts[0].Value[0]), Server: server}, nil
 }

@@ -10,8 +10,6 @@ import (
 	"regexp"
 	"strings"
 	"ygvpn/windows/profiles"
-
-	"gopkg.in/yaml.v3"
 )
 
 const maxYAML = 16 << 20
@@ -188,15 +186,8 @@ func inspectYAML(raw string, info *SourceInfo) error {
 	if err != nil || result.Format != "clash" {
 		return bad("订阅不包含可用的 Clash 配置")
 	}
-	var doc struct {
-		Proxies []yaml.Node
-		Groups  []yaml.Node `yaml:"proxy-groups"`
-		Rules   []yaml.Node
-	}
-	if err = yaml.Unmarshal([]byte(raw), &doc); err != nil {
-		return bad("无法读取订阅列表")
-	}
+	clear(result.Config)
 	info.ContentHash = hash(raw)
-	info.ProxyCount, info.GroupCount, info.RuleCount = len(doc.Proxies), len(doc.Groups), len(doc.Rules)
+	info.ProxyCount, info.GroupCount, info.RuleCount = len(result.Proxies), len(result.Groups), len(result.Rules)
 	return nil
 }

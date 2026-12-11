@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -105,10 +104,10 @@ func (d *desktop) monitorConnection(ctx context.Context, resume bool) {
 				next.Selected = id
 				if _, err := d.raw(next, id); err == nil {
 					if err = d.start(next); err == nil {
-						err = d.apply(next, false)
-						if err != nil {
-							err = errors.Join(err, d.start(d.lib))
-						}
+						// Keep the recovered working line active even if persistence fails;
+						// never restart the failed new line.
+						err = d.persist(d.libPath, next)
+						d.lib = next
 					}
 					if err != nil {
 						d.notify("恢复上条线路失败", err)

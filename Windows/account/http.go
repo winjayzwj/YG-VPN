@@ -61,6 +61,8 @@ func publicState(s state) map[string]any {
 }
 
 func (c *Client) logout(ctx context.Context) (warning string, err error) {
+	// Fence any in-flight refresh/sync immediately before waiting for c.write.
+	c.sessionGen.Add(1)
 	var old *session
 	var base string
 	storageErr := c.change(func(s *state) error { old = s.Session; base = s.ServerURL; return c.clear(s) })
@@ -174,6 +176,8 @@ func (c *Client) serve(w http.ResponseWriter, r *http.Request) {
 		if warning != "" {
 			result["warning"] = warning
 		}
+	} else if action == "refresh" {
+		err = c.Refresh(r.Context())
 	} else {
 		err = c.change(func(s *state) error {
 			ctx := r.Context()
@@ -182,8 +186,6 @@ func (c *Client) serve(w http.ResponseWriter, r *http.Request) {
 				return c.login(ctx, s, p.Identifier, p.Password, p.ServerURL, p.Remember)
 			case "sync":
 				return c.sync(ctx, s)
-			case "refresh":
-				return c.refresh(ctx, s)
 			case "profile":
 				return c.profile(ctx, s, p.Username, p.AvatarID)
 			case "password":

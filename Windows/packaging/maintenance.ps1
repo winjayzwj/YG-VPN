@@ -200,9 +200,13 @@ function Restore($work) {
     $old = $snap[0]
     if ($old -and $old -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid prior version in rollback record.' }
     if (IsPresent "$work\previous") {
-        if (IsPresent $root) { [IO.Directory]::Move($root, "$work\discard") }
+        if (IsPresent $root) {
+            if (IsPresent "$work\discard") { DeleteTree "$work\discard" }
+            [IO.Directory]::Move($root, "$work\discard")
+        }
         [IO.Directory]::Move("$work\previous", $root)
     } elseif (!$old -and !(IsPresent "$work\payload") -and (IsPresent $root)) {
+        if (IsPresent "$work\discard") { DeleteTree "$work\discard" }
         [IO.Directory]::Move($root, "$work\discard")
     }
     if ($old) { WriteRegistration $old } else { ClearRegistration }
@@ -238,7 +242,8 @@ function ApplyChange($work) {
     }
     if ($old) {
         CheckInventory
-        foreach ($binary in @($app, "$root\assets\mihomo.exe")) {
+        if ($hadService) { StopTunnel }
+        foreach ($binary in @($app, "$root\assets\mihomo.exe", "$root\assets\wintun.dll")) {
             try { [IO.File]::Open($binary,'Open','ReadWrite','None').Dispose() }
             catch { throw 'Disconnect YG VPN, quit its desktop app, and run setup again.' }
         }
@@ -278,18 +283,21 @@ function CopyBounded($source, $dest, [long]$limit) {
     return $total
 }
 function DownloadZip([string]$objectName, $dest, [long]$limit) {
-    $bases = @(
-        'https://vpn.zelya.ai/api/v1/client/release/download/',
-        'https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/'
+    $attempts = @(
+        @{ Base = 'https://vpn.zelya.ai/api/v1/client/release/download/'; Direct = $true },
+        @{ Base = 'https://vpn.zelya.ai/api/v1/client/release/download/'; Direct = $false },
+        @{ Base = 'https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/'; Direct = $true },
+        @{ Base = 'https://yg-vpn.juvymark1.workers.dev/api/v1/client/release/download/'; Direct = $false }
     )
-    for ($i = 0; $i -lt $bases.Length; $i++) {
+    for ($i = 0; $i -lt $attempts.Length; $i++) {
         if ($dest.CanSeek) {
             $dest.SetLength(0)
             $dest.Position = 0
         }
-        $url = $bases[$i] + $objectName
+        $url = $attempts[$i].Base + $objectName
         if ($objectName -ceq 'YG-VPN-Windows-Channel.zip') { $url += '?check=' + [guid]::NewGuid().ToString('N') }
         $request = [Net.HttpWebRequest]::CreateHttp([uri]$url)
+        if ($attempts[$i].Direct) { $request.Proxy = $null }
         $request.UserAgent = 'YG-VPN-Windows-Setup'
         $request.AllowAutoRedirect = $false
         $request.CachePolicy = [Net.Cache.RequestCachePolicy]::new([Net.Cache.RequestCacheLevel]::NoCacheNoStore)
@@ -324,7 +332,7 @@ function DownloadZip([string]$objectName, $dest, [long]$limit) {
             } elseif ($err -is [IO.IOException] -or $err -is [Net.Sockets.SocketException]) {
                 $retryable = $true
             }
-            if ($retryable -and $i + 1 -lt $bases.Length -and (!$wrote -or $dest.CanSeek)) {
+            if ($retryable -and $i + 1 -lt $attempts.Length -and (!$wrote -or $dest.CanSeek)) {
                 continue
             }
             if ($wrote -and $dest.CanSeek) {
@@ -336,7 +344,7 @@ function DownloadZip([string]$objectName, $dest, [long]$limit) {
             if ($dest.CanSeek) {
                 try { $dest.SetLength(0); $dest.Position = 0 } catch {}
             }
-            if ($i + 1 -lt $bases.Length -and $dest.CanSeek) { continue }
+            if ($i + 1 -lt $attempts.Length -and $dest.CanSeek) { continue }
             throw 'Incomplete release response.'
         }
     }

@@ -60,9 +60,10 @@ function submit(form, title, run) {
 
 function humanBytes(value = 0) {
   const n = Number(value)
-  if (!Number.isFinite(n)) return '—'
-  const unit = Math.min(4, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)))
-  return (n / 1024 ** unit).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][unit]
+  if (!Number.isFinite(n) || n < 0) return '—'
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
+  const i = Math.min(units.length - 1, n > 0 ? Math.max(0, Math.floor(Math.log2(n) / 10)) : 0)
+  return (n / (1024 ** i)).toLocaleString('zh-CN', { maximumFractionDigits: i ? 1 : 0 }) + ' ' + units[i]
 }
 
 function date(value) {
@@ -120,6 +121,9 @@ async function mount(root, api, refresh, draw, readState = accountState) {
         // A rejected credential refresh can end the session; a failed sync can follow a successful login.
         const s = await readState(api)
         if (root.contains(section) && view.dataset.loggedIn !== String(s.loggedIn)) {
+          previousIdentity = s.loggedIn ? s.user.id + '/' + s.device.id : ''
+          stamp = JSON.stringify(s)
+          edited = false
           view.replaceChildren()
           draw(view, s, api, act)
         }
@@ -137,7 +141,16 @@ async function mount(root, api, refresh, draw, readState = accountState) {
   async function poll() {
     if (pending || polling || document.hidden || !section.isConnected) return
     polling = true
-    try { await load(true) } catch (err) { status.textContent = err.message }
+    try {
+      await load(true)
+      if (!pending && status.className === 'issue') {
+        status.className = 'muted'
+        status.textContent = ''
+      }
+    } catch (err) {
+      status.className = 'issue'
+      status.textContent = err.message
+    }
     finally { polling = false }
   }
   const timer = window.setInterval(poll, 10000)

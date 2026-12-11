@@ -58,3 +58,36 @@ test('account view uses rebranded 意构加速 copy without legacy YG VPN string
   assert.match(code, /登录意构加速/)
   assert.doesNotMatch(code, /YG VPN/)
 })
+
+test('subscriptionState handles logged-out empty state and malformed URL names', async () => {
+  const account = { loggedIn: false, subscriptions: [] }
+  const desktop = {
+    selected: 'bad-url',
+    sources: [{ id: 'bad-url', kind: 'yaml', remote: true, name: 'http://[::1' }]
+  }
+  const state = await subscriptionState(async path => path === '/api/state' ? desktop : account)
+  assert.equal(state.loggedIn, false)
+  assert.equal(state.subscriptions.length, 1)
+  assert.equal(state.subscriptions[0].name, '远程订阅')
+  assert.equal(state.selectedName, '远程订阅')
+})
+
+test('refreshSubscription respects proxyEnabled=false and falls back to httpPort when mixedPort is 0', async () => {
+  const requests = []
+  let mockState = { connected: true, settings: { proxyEnabled: false, mixedPort: 7897, httpPort: 7898 } }
+  const api = async (path, body) => {
+    if (path === '/api/state') return mockState
+    requests.push([path, body])
+  }
+  const item = { id: 'sub:1', actions: '/api/account/subscriptions/' }
+  await refreshSubscription(api, item, true)
+  mockState = { connected: true, settings: { proxyEnabled: true, mixedPort: 0, httpPort: 7898 } }
+  await refreshSubscription(api, item, true)
+  mockState = { connected: true, settings: { proxyEnabled: true, mixedPort: 0, httpPort: 0 } }
+  await refreshSubscription(api, item, true)
+  assert.deepEqual(requests, [
+    ['/api/account/subscriptions/refresh', { id: 'sub:1', viaProxy: true, proxyPort: 0 }],
+    ['/api/account/subscriptions/refresh', { id: 'sub:1', viaProxy: true, proxyPort: 7898 }],
+    ['/api/account/subscriptions/refresh', { id: 'sub:1', viaProxy: true, proxyPort: 0 }]
+  ])
+})

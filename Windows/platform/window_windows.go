@@ -19,6 +19,7 @@ var appWindow struct {
 	pid     uint32
 	process windows.Handle
 	started time.Time
+	search  windowSearch
 }
 
 type windowSearch struct {
@@ -26,11 +27,10 @@ type windowSearch struct {
 	found windows.HWND
 }
 
-var findWindow = windows.NewCallback(func(wnd windows.HWND, param uintptr) uintptr {
-	q := (*windowSearch)(unsafe.Pointer(param))
+var findWindow = windows.NewCallback(func(wnd windows.HWND, _ uintptr) uintptr {
 	var pid uint32
-	if _, e := windows.GetWindowThreadProcessId(wnd, &pid); e == nil && pid == q.pid && windows.IsWindowVisible(wnd) {
-		q.found = wnd
+	if _, e := windows.GetWindowThreadProcessId(wnd, &pid); e == nil && pid == appWindow.search.pid && windows.IsWindowVisible(wnd) {
+		appWindow.search.found = wnd
 		return 0
 	}
 	return 1
@@ -45,9 +45,9 @@ func ownedWindow() windows.HWND {
 		appWindow.process = 0
 		return 0
 	}
-	q := windowSearch{pid: appWindow.pid}
-	_ = windows.EnumWindows(findWindow, unsafe.Pointer(&q))
-	return q.found
+	appWindow.search = windowSearch{pid: appWindow.pid}
+	_ = windows.EnumWindows(findWindow, nil)
+	return appWindow.search.found
 }
 func closeAppWindow() {
 	appWindow.Lock()

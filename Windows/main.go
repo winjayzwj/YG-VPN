@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"ygvpn/windows/platform"
@@ -28,8 +29,6 @@ func (d *desktop) openFile(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	_, err = d.editSource(ctx, "import", p)
 	return err
 }
@@ -211,7 +210,9 @@ func run() error {
 	go func() { serveErr <- server.Serve(ln) }()
 	maintained := make(chan struct{})
 	go func() { defer close(maintained); d.maintain(ctx) }()
-	go d.checkUpdates(ctx)
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() { defer bgWG.Done(); d.checkUpdates(ctx) }()
 	monitored := make(chan struct{})
 	go func() { defer close(monitored); d.monitorConnection(ctx, resume) }()
 	queueShow()
@@ -238,6 +239,7 @@ loop:
 	}
 	<-maintained
 	<-monitored
+	bgWG.Wait()
 	d.mu.Lock()
 	resumeNext := d.engine.Status().Running && d.wantConnection && fatal == nil
 	d.wantConnection = false
@@ -257,7 +259,7 @@ func (d *desktop) checkUpdates(ctx context.Context) {
 	defer t.Stop()
 	for {
 		r, err := d.updater.check(ctx)
-		if err == nil && r.Available {
+		if err == nil && r.Available && ctx.Err() == nil && d.tray != nil {
 			_ = d.tray.Notify("意构加速可更新", "Windows "+r.Version)
 		}
 		select {

@@ -62,7 +62,7 @@ export async function mountEngine(root, api, refresh) {
     return node
   }
   let alive = true, active = false, pending = false, paused = false
-  let page = 0, rulesRequest = 0, queryTimer, groupQueryTimer, stamp = '', rxBase = 0, txBase = 0
+  let page = 0, rulesRequest = 0, providersRequest = 0, reportRequest = 0, queryTimer, groupQueryTimer, stamp = '', rxBase = 0, txBase = 0
   const memberTimers = new Set()
   const message = el('p', '', 'issue')
   message.setAttribute('role', 'status')
@@ -148,7 +148,7 @@ export async function mountEngine(root, api, refresh) {
   }, 'small'))
   groupCard.append(toolbar, groups)
 
-  let items = [], selectedSource = '', loadGeneration = 0
+  let items = [], selectedSource = '', loadGeneration = 0, renderGen = 0
   const measured = new Map(), preferences = new Map()
 
   function clearMemberTimers() {
@@ -157,6 +157,7 @@ export async function mountEngine(root, api, refresh) {
   }
 
   function renderGroups() {
+    const gen = ++renderGen
     clearMemberTimers()
     const text = globalQuery.value.trim()
     const categories = ['全部', '主代理', 'AI', '流媒体', '通讯与常用', '其他']
@@ -243,6 +244,7 @@ export async function mountEngine(root, api, refresh) {
             const pingBtn = button('测速', async () => {
               const { delay } = await call('delay', { name: label })
               measured.set(label, delay)
+              if (!alive || gen !== renderGen) return
               latEl.textContent = delay > 0 ? delay + ' ms' : '超时'
               latEl.dataset.level = delayLevel(delay)
               output.textContent = label + ' · ' + (delay > 0 ? delay + ' ms' : '超时')
@@ -262,9 +264,10 @@ export async function mountEngine(root, api, refresh) {
                 else await api('/api/preview/select', { id: selectedSource, group: g.name, proxy: label })
                 previewRequest = undefined
                 g.now = label
-                sub.textContent = [g.type, g.now].filter(Boolean).join(' · ')
-                renderMembers()
-                output.textContent = (active ? '已切换至 ' : '已保存选择 ') + label
+                if (alive && gen === renderGen) {
+                  sub.textContent = [g.type, g.now].filter(Boolean).join(' · ')
+                  output.textContent = (active ? '已切换至 ' : '已保存选择 ') + label
+                }
                 await loadGroups()
                 await refresh()
               } catch (error) {
@@ -291,6 +294,7 @@ export async function mountEngine(root, api, refresh) {
         headActions.append(button('全组测速', async () => {
           const { delay } = await call('delay', { name: g.name, group: true })
           for (const [label, ms] of Object.entries(delay || {})) measured.set(label, ms)
+          if (!alive || gen !== renderGen) return
           renderMembers()
           output.textContent = '全组测速完成'
         }, 'small'))
@@ -363,9 +367,10 @@ export async function mountEngine(root, api, refresh) {
   const providerCard = card('提供者'), providers = el('div')
   providerCard.append(providers)
   async function loadProviders() {
+    const seq = ++providersRequest
     if (!active) { providers.textContent = '连接后可更新订阅的规则和代理提供者。'; return }
     const list = await call('providers')
-    if (!alive) return
+    if (!alive || seq !== providersRequest) return
     providers.replaceChildren()
     for (const item of list) {
       providers.append(row(el('span', item.name + ' · ' + (item.kind === 'rules' ? '规则' : '代理')),
@@ -406,8 +411,9 @@ export async function mountEngine(root, api, refresh) {
   const diagnostics = card('诊断与恢复'), report = el('pre')
   diagnostics.id = 'engine-diagnostics'
   async function loadReport() {
+    const seq = ++reportRequest
     const result = await call('diagnostics')
-    if (alive) report.textContent = result.report
+    if (alive && seq === reportRequest) report.textContent = result.report
   }
   const diagActions = el('div', undefined, 'actions')
   diagActions.append(

@@ -80,9 +80,6 @@ func (e *Engine) SaveOfflineSelection(profileID, group, member string) error {
 	}
 	e.preferencesMu.Lock()
 	defer e.preferencesMu.Unlock()
-	return e.saveChoice(profileID, group, member)
-}
-func (e *Engine) saveChoice(profileID, group, member string) error {
 	_, err := e.saveChoiceAndReturn(profileID, group, member)
 	return err
 }
@@ -168,7 +165,7 @@ func (e *Engine) saveRelay(input relayInput) error {
 	if err != nil {
 		return err
 	}
-	if !relayUserPattern.MatchString(input.User) || len(input.User) > 64 || strings.HasPrefix(input.User, "-") || input.User == "." || input.User == ".." || input.Port < 0 || input.Port > 65535 {
+	if _, err := validateRelayUserPort(input.User, input.Port, false); err != nil {
 		return errors.New("无效的 SSH 用户或端口")
 	}
 	if len(input.PrivateKey) > 128<<10 || !strings.Contains(input.PrivateKey, "PRIVATE KEY-----") || len(input.KnownHosts) > 512<<10 || strings.TrimSpace(input.KnownHosts) == "" {

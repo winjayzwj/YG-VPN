@@ -118,12 +118,28 @@ func (d *desktop) refreshTray() {
 	d.tray.SetStatus(s, active)
 }
 
+func (d *desktop) localProxyURL() string {
+	st := d.engine.Status()
+	if !st.Running {
+		return ""
+	}
+	port := st.MixedPort
+	if port == 0 {
+		port = st.HTTPPort
+	}
+	if port <= 0 || port > 65535 {
+		return ""
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
+
 func (d *desktop) reconcile() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer d.refreshTray()
 	b, err := d.raw(d.lib, d.lib.Selected)
-	if owner, ok := d.billingID.Load().(string); ok && owner != "" && strings.HasPrefix(d.lib.Selected, "node:") && owner != d.account.BillingIdentity() {
+	isAccountSource := strings.HasPrefix(d.lib.Selected, "node:") || strings.HasPrefix(d.lib.Selected, "cloud:")
+	if owner, ok := d.billingID.Load().(string); ok && owner != "" && isAccountSource && owner != d.account.BillingIdentity() {
 		d.wantConnection = false
 		d.fallbackID = ""
 		d.billingID.Store("")
@@ -148,6 +164,7 @@ func (d *desktop) reconcile() {
 	if d.engine.Status().Running && sha256.Sum256(b) != d.activeHash {
 		if !d.subscriptionUpdateNeedsReconnect(b) {
 			d.activeHash = sha256.Sum256(b)
+			d.activeRaw = slices.Clone(b)
 			return
 		}
 		if err = d.start(d.lib); err != nil {
@@ -236,6 +253,12 @@ type sourceInput struct {
 }
 
 func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) (any, error) {
+	switch action {
+	case "import", "refresh", "replace":
+		return d.editSourceWithIO(ctx, action, p)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	l := d.lib
 	l.Entries = slices.Clone(l.Entries)
 	i := l.index(p.ID)
@@ -291,14 +314,12 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		}
 		l.Selected = p.ID
 		return nil, d.apply(l, true)
-	case "delete", "rename", "export", "refresh", "replace":
+	case "delete", "rename", "export":
 		if i < 0 {
 			return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
 		}
 	default:
-		if action != "import" {
-			return nil, errors.New("未知线路操作")
-		}
+		return nil, errors.New("未知线路操作")
 	}
 
 	switch action {
@@ -321,34 +342,49 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		v := l.Entries[i]
 		return map[string]any{"name": v.Name, "format": v.Kind, "content": v.Data}, nil
 	}
+	return nil, errors.New("未知线路操作")
+}
 
+// editSourceWithIO runs remote subscription fetch and YAML compilation outside d.mu
+// so slow network I/O or large profile parses never stall /api/state or tray updates.
+func (d *desktop) editSourceWithIO(ctx context.Context, action string, p sourceInput) (any, error) {
 	e := entry{Name: displayName(p.Name), URL: strings.TrimSpace(p.URL), Data: p.Content}
-	if action == "refresh" {
-		e = l.Entries[i]
-		if e.URL == "" {
+	var port int
+	d.mu.Lock()
+	if action == "refresh" || action == "replace" {
+		i := d.lib.index(p.ID)
+		if i < 0 {
+			d.mu.Unlock()
+			return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
+		}
+		e = d.lib.Entries[i]
+		if action == "refresh" && e.URL == "" {
+			d.mu.Unlock()
 			return nil, errors.New("该来源没有订阅地址")
 		}
-	}
-	if action == "replace" {
-		e = l.Entries[i]
-		e.Data = p.Content
-		if n := displayName(p.Name); n != "" {
-			e.Name = n
+		if action == "replace" {
+			e.Data = p.Content
+			if n := displayName(p.Name); n != "" {
+				e.Name = n
+			}
 		}
 	}
 	if p.ViaProxy != nil {
 		e.ViaProxy = *p.ViaProxy
 	}
+	d.mu.Unlock()
+	if e.URL != "" && action != "replace" && e.ViaProxy {
+		if st := d.engine.Status(); st.Running {
+			port = st.MixedPort
+			if port == 0 {
+				port = st.HTTPPort
+			}
+		}
+	}
+
 	if e.URL != "" && action != "replace" {
 		if action == "import" && e.Data != "" {
 			return nil, errors.New("请选择订阅地址或配置内容中的一项")
-		}
-		port := 0
-		if d.engine.Status().Running && e.ViaProxy {
-			port = l.Settings.MixedPort
-			if port == 0 {
-				port = l.Settings.HTTPPort
-			}
 		}
 		b, name, usage, err := fetchSubscription(ctx, e.URL, port)
 		if err != nil {
@@ -368,6 +404,7 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 	if err != nil {
 		return nil, err
 	}
+	clear(result.Config)
 	if e.Name == "" {
 		e.Name = displayName(result.Name)
 	}
@@ -383,6 +420,11 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		e.Name = strings.ToUpper(e.Kind) + " 配置"
 	}
 	e.Updated = time.Now()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	l := d.lib
+	l.Entries = slices.Clone(l.Entries)
 	if action == "import" {
 		if len(l.Entries) >= 512 {
 			return nil, errors.New("本地节点库已满")
@@ -396,7 +438,32 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 			l.Selected = e.ID
 		}
 	} else {
-		l.Entries[i] = e
+		i := l.index(p.ID)
+		if i < 0 {
+			return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
+		}
+		cur := l.Entries[i]
+		cur.Data = e.Data
+		cur.Kind = e.Kind
+		cur.Updated = e.Updated
+		if action == "refresh" {
+			cur.Usage = e.Usage
+			if p.ViaProxy != nil {
+				cur.ViaProxy = *p.ViaProxy
+			}
+			if cur.Name == "" {
+				cur.Name = e.Name
+			}
+		} else {
+			if n := displayName(p.Name); n != "" {
+				cur.Name = n
+			}
+			if p.ViaProxy != nil {
+				cur.ViaProxy = *p.ViaProxy
+			}
+		}
+		l.Entries[i] = cur
+		e.ID = cur.ID
 	}
 	return map[string]string{"id": e.ID}, d.apply(l, action != "import" && l.Selected == e.ID)
 }
@@ -464,10 +531,10 @@ func (d *desktop) register(mux *http.ServeMux) {
 			reply(w, result, err)
 			return
 		}
-		d.mu.Lock()
-		defer d.mu.Unlock()
 		result, err := d.editSource(r.Context(), action, p)
+		d.mu.Lock()
 		d.refreshTray()
+		d.mu.Unlock()
 		reply(w, result, err)
 	})
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -589,5 +656,8 @@ func newDesktop(dir, assets string, quit context.CancelFunc) (*desktop, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &desktop{assetsDir: assets, lib: lib, libPath: path, persist: saveLibrary, account: a, engine: e, quit: quit}, nil
+	d := &desktop{assetsDir: assets, lib: lib, libPath: path, persist: saveLibrary, account: a, engine: e, quit: quit}
+	a.SetLocalProxyProvider(d.localProxyURL)
+	d.updater.setLocalProxyProvider(d.localProxyURL)
+	return d, nil
 }

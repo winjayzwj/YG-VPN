@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ygvpn/windows/platform"
@@ -72,9 +74,12 @@ type session struct {
 	cacheDir              string
 	cacheMu               sync.Mutex
 	cacheOwner            string
+	selectMu              sync.Mutex
 	control               controller
 	providerErrors        func() map[string]string
 	probe                 int
+	probeClientOnce       sync.Once
+	probeClient           atomic.Pointer[http.Client]
 	process               *child
 	bridgeDone            <-chan struct{}
 	bridgeStop            func()
@@ -177,32 +182,59 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			return err
 		}
 	}
-	preview, err := profiles.Compile(raw, opts)
-	if err != nil {
-		return err
-	}
-	clear(preview.Config)
 	exe := filepath.Join(e.assets, "mihomo.exe")
 	if !regularFile(exe) {
 		return errors.New("安装目录缺少 assets/mihomo.exe")
 	}
+	rawSum := sha256.Sum256(raw)
+	contentHash := hex.EncodeToString(rawSum[:])
+	profileID := opts.ProfileID
+	if profileID == "" {
+		profileID = contentHash
+	}
+	opts.GeoIPDat = e.hasGeoIPDat()
+	var savedSelections map[string]string
+	if e.dir != "" {
+		e.preferencesMu.Lock()
+		loaded, selErr := e.OfflineSelections(profileID)
+		e.preferencesMu.Unlock()
+		if selErr == nil && len(loaded) > 0 {
+			savedSelections = loaded
+		}
+	}
+	if len(opts.SavedGroupSelections) > 0 {
+		merged := make(map[string]string, len(savedSelections)+len(opts.SavedGroupSelections))
+		for k, v := range savedSelections {
+			merged[k] = v
+		}
+		for k, v := range opts.SavedGroupSelections {
+			merged[k] = v
+		}
+		savedSelections = merged
+	}
+	if len(savedSelections) > 0 {
+		opts.SavedGroupSelections = savedSelections
+	}
+	result, err := profiles.Compile(raw, opts)
+	if err != nil {
+		return err
+	}
+	defer func() { clear(result.Config) }()
 	var rules tunRulePlan
 	if opts.TunEnabled {
-		rules, err = planTUNRules(preview.Rules)
+		rules, err = planTUNRules(result.Rules)
 		if err != nil {
 			return err
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	rawSum := sha256.Sum256(raw)
-	contentHash := hex.EncodeToString(rawSum[:])
 	s := &session{
 		ctx:            ctx,
 		cancel:         cancel,
-		primary:        preview.PrimaryGroup,
+		primary:        result.PrimaryGroup,
 		probe:          opts.ProbePort,
-		profile:        opts.ProfileID,
-		isSubscription: preview.Format == "clash",
+		profile:        profileID,
+		isSubscription: result.Format == "clash",
 		contentHash:    contentHash,
 	}
 	defer func() {
@@ -216,8 +248,8 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			e.mu.Unlock()
 		}
 	}()
-	if s.profile == "" {
-		s.profile = contentHash
+	if !s.isSubscription {
+		savedSelections = nil
 	}
 	s.dir, err = os.MkdirTemp(e.dir, "session-")
 	if err != nil {
@@ -229,43 +261,10 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	if err = e.prepareGeo(s.dir); err != nil {
 		return err
 	}
-	opts.GeoIPDat = regularFile(filepath.Join(s.dir, "geoip.dat"))
-	var savedSelections map[string]string
-	if s.isSubscription {
-		e.preferencesMu.Lock()
-		loaded, selErr := e.OfflineSelections(s.profile)
-		e.preferencesMu.Unlock()
-		if selErr == nil && len(loaded) > 0 {
-			savedSelections = loaded
-		}
-		if len(opts.SavedGroupSelections) > 0 {
-			merged := make(map[string]string, len(savedSelections)+len(opts.SavedGroupSelections))
-			for k, v := range savedSelections {
-				merged[k] = v
-			}
-			for k, v := range opts.SavedGroupSelections {
-				merged[k] = v
-			}
-			savedSelections = merged
-		}
-		if len(savedSelections) > 0 {
-			opts.SavedGroupSelections = savedSelections
-		}
-	}
 	// Validate and seed subscriptions in the new private directory before releasing
 	// the previous policy. A bridge-backed WireGuard node has no rule providers.
-	var result profiles.Result
-	prepare := func() error {
-		var err error
-		result, err = profiles.Compile(raw, opts)
-		if err != nil {
-			return err
-		}
-		return result.ActivateProviders(ctx, s.dir)
-	}
-	defer func() { clear(result.Config) }()
-	if preview.Bridge == nil {
-		if err = prepare(); err != nil {
+	if result.Bridge == nil {
+		if err = result.ActivateProviders(ctx, s.dir); err != nil {
 			return err
 		}
 	}
@@ -275,7 +274,7 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	// Reconcile Mihomo's persisted store-selected cache.db after the previous session has flushed it.
 	var cacheOwner string
 	if s.isSubscription {
-		cacheOwner = selectedCacheOwnerToken(s.profile, preview.PrimaryGroup, s.contentHash, savedSelections)
+		cacheOwner = selectedCacheOwnerToken(s.profile, result.PrimaryGroup, s.contentHash, savedSelections)
 	}
 	if err = reconcileSelectedCache(e.dir, cacheOwner); err != nil {
 		return err
@@ -292,23 +291,33 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	e.mu.Unlock()
 	var excludes []string
 	var bridgeMode string
-	if plan := preview.Bridge; plan != nil {
+	if plan := result.Bridge; plan != nil {
 		var endpoint string
 		bridgeMode = plan.Mode
 		switch plan.Mode {
 		case "udp-pin":
 			endpoint, s.bridgeDone, s.bridgeStop, err = setupUDPPinBridge(ctx, plan.RemoteEndpoint, plan.ListenPort)
-			if ip, parseErr := netip.ParseAddrPort(plan.RemoteEndpoint); parseErr == nil {
-				excludes = append(excludes, ip.Addr().String())
+			if err == nil {
+				if ip, parseErr := netip.ParseAddrPort(plan.RemoteEndpoint); parseErr == nil {
+					excludes = append(excludes, ip.Addr().String())
+				} else if opts.TunEnabled {
+					if host, _, splitErr := net.SplitHostPort(plan.RemoteEndpoint); splitErr == nil {
+						if ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host); lookupErr == nil {
+							for _, resolved := range ips {
+								excludes = append(excludes, resolved.IP.String())
+							}
+						}
+					}
+				}
 			}
 		case "ssh":
 			var cfg relayConfig
 			cfg, err = e.relayCredentials(s.dir, plan)
 			if err == nil && opts.TunEnabled {
-				var ips []net.IP
-				ips, err = net.LookupIP(cfg.Host)
+				var ips []net.IPAddr
+				ips, err = net.DefaultResolver.LookupIPAddr(ctx, cfg.Host)
 				for _, ip := range ips {
-					excludes = append(excludes, ip.String())
+					excludes = append(excludes, ip.IP.String())
 				}
 			}
 			if err == nil {
@@ -328,7 +337,12 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			return err
 		}
 		opts.BridgePort = int(ap.Port())
-		if err = prepare(); err != nil {
+		clear(result.Config)
+		result, err = profiles.Compile(raw, opts)
+		if err != nil {
+			return err
+		}
+		if err = result.ActivateProviders(ctx, s.dir); err != nil {
 			return err
 		}
 	}
@@ -442,6 +456,16 @@ func regularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 func loopback(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
+func (e *Engine) hasGeoIPDat() bool {
+	e.geoMu.Lock()
+	defer e.geoMu.Unlock()
+	custom := filepath.Join(e.dir, "GeoData")
+	if !regularFile(filepath.Join(custom, "geosite.dat")) {
+		custom = filepath.Join(e.dir, "GeoData.previous")
+	}
+	return regularFile(filepath.Join(custom, "geoip.dat")) || regularFile(filepath.Join(e.assets, "GeoData", "geoip.dat"))
+}
+
 func (e *Engine) prepareGeo(dir string) error {
 	e.geoMu.Lock()
 	defer e.geoMu.Unlock()
@@ -449,6 +473,7 @@ func (e *Engine) prepareGeo(dir string) error {
 	if !regularFile(filepath.Join(custom, "geosite.dat")) {
 		custom = filepath.Join(e.dir, "GeoData.previous")
 	}
+	buf := make([]byte, 256<<10)
 	for _, name := range []string{"country.mmdb", "geoip.metadb", "geosite.dat", "geoip.dat"} {
 		src := filepath.Join(e.assets, "GeoData", name)
 		if regularFile(filepath.Join(custom, name)) {
@@ -461,14 +486,16 @@ func (e *Engine) prepareGeo(dir string) error {
 			return fmt.Errorf("安装目录缺少 GeoData/%s", name)
 		}
 		dst := filepath.Join(dir, name)
-		// Use a private copy. A process writing its work directory cannot mutate installed assets.
-		if err := copyFile(src, dst); err != nil {
+		// Always create a private copy so Windows mmap/read handles in Mihomo never lock
+		// shared GeoData directories during live UpdateGeoData() rename/removal.
+		if err := copyFileBuffered(src, dst, buf); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func copyFile(src, dst string) error {
+
+func copyFileBuffered(src, dst string, buf []byte) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -478,7 +505,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	_, err = io.CopyBuffer(out, in, buf)
 	return errors.Join(err, out.Close())
 }
 func awaitReady(s *session) error {
@@ -527,9 +554,12 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 	unlink := context.AfterFunc(s.ctx, cancel)
 	defer unlink()
 
-	e.preferencesMu.Lock()
+	// Serialize selection RPC + persistence per session so concurrent switches on the
+	// same group never persist an older choice over a newer live Mihomo selection,
+	// while keeping e.preferencesMu out of the network RPC path.
+	s.selectMu.Lock()
+	defer s.selectMu.Unlock()
 	if err := s.control.selectProxy(reqCtx, group, proxy); err != nil {
-		e.preferencesMu.Unlock()
 		return err
 	}
 	// Close only connections traversing this group so old-IP HTTP/2 & QUIC pools reset
@@ -537,6 +567,7 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 	_ = s.control.CloseGroupConnections(reqCtx, group)
 	var saveErr error
 	if e.dir != "" {
+		e.preferencesMu.Lock()
 		var updated map[string]string
 		updated, saveErr = e.saveChoiceAndReturn(s.profile, group, proxy)
 		if saveErr == nil && s.isSubscription {
@@ -551,8 +582,8 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 				_ = writeFileAtomic(filepath.Join(s.dir, selectedCacheOwnerFile), []byte(nextOwner), 0600)
 			}
 		}
+		e.preferencesMu.Unlock()
 	}
-	e.preferencesMu.Unlock()
 	if saveErr != nil {
 		return errors.New("已切换本次连接，保存策略组选择失败")
 	}
@@ -673,7 +704,7 @@ func seedSessionSelectedCache(cacheDir, sessionDir, ownerToken string) error {
 	if !regularFile(src) {
 		return nil
 	}
-	return copyFile(src, filepath.Join(sessionDir, mihomoCacheDBFile))
+	return copyFileAtomic(src, filepath.Join(sessionDir, mihomoCacheDBFile), 0600)
 }
 
 func (s *session) persistSelectedCache() {
@@ -714,6 +745,9 @@ func (s *session) close() error {
 		}
 		if s.control.client != nil {
 			s.control.client.CloseIdleConnections()
+		}
+		if c := s.probeClient.Load(); c != nil {
+			c.CloseIdleConnections()
 		}
 		// Persist Mihomo's updated cache.db after Mihomo releases its bbolt file lock.
 		s.persistSelectedCache()

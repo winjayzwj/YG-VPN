@@ -316,7 +316,7 @@ try {
     }
     if ($appProcess) { $appProcess.Dispose() }
     if ($installed -and (Test-Path $arp) -and (Get-ItemProperty -LiteralPath $arp).YGOwner -eq $owner) { Elevated $psExe $removeArgs }
-    if ([IO.File]::Exists("$fixture\Offline-QA.yaml")) { [IO.File]::Delete("$fixture\Offline-QA.yaml"); [IO.Directory]::Delete($fixture) }
+    if ([IO.Directory]::Exists($fixture)) { [IO.Directory]::Delete($fixture, $true) }
 }
 foreach ($item in @($root,$arp,$svc,$progID) + $links) { Require (!(Test-Path -LiteralPath $item)) "Uninstall left $item." }
 Require ([Microsoft.Win32.Registry]::GetValue('HKEY_CLASSES_ROOT\.ygnode','',$null) -eq $beforeDefault) 'Uninstall changed the original file association.'

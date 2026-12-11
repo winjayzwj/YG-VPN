@@ -27,3 +27,22 @@ test('latency sorting places timed-out and unmeasured members after measured nod
   assert.deepEqual(visibleMembers(g, '', '', 'latency', ms), ['Fast D', 'Slow B', 'Timeout A', 'Unmeasured C'])
   assert.doesNotMatch(source, /YG VPN/)
 })
+
+test('groupCategory enforces word boundaries and category precedence', () => {
+  assert.equal(groupCategory('my-ai-node', 2), 'AI')
+  assert.equal(groupCategory('Taiwan', 2), '其他')
+  assert.equal(groupCategory('auto-select', 2), '主代理')
+  assert.equal(groupCategory('automation-lab', 2), '其他')
+  // AI beats streaming/comms/main when keywords collide
+  assert.equal(groupCategory('Netflix Claude Proxy', 0), 'AI')
+  assert.equal(groupCategory('YouTube Telegram', 1), '流媒体')
+})
+
+test('visibleMembers handles empty groups, whitespace queries and invalid latencies', () => {
+  const empty = { name: 'Empty', all: [] }
+  assert.deepEqual(visibleMembers(empty, 'x', '', 'latency', new Map()), [])
+  const g = { name: 'Nodes', all: ['Node 10', 'Node 2', 'Node 1'] }
+  const ms = new Map([['Node 10', -5], ['Node 2', Number.NaN], ['Node 1', 30]])
+  assert.deepEqual(visibleMembers(g, '  node  ', '  ', 'latency', ms), ['Node 1', 'Node 10', 'Node 2'])
+  assert.deepEqual(visibleMembers(g, '', '  node  ', 'name', ms), ['Node 1', 'Node 2', 'Node 10'])
+})

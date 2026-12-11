@@ -342,6 +342,7 @@ func validateProvider(s providerSource, raw []byte) ([]byte, int, error) {
 	if s.Kind == "rule" && s.Format == "text" {
 		var lines []string
 		sc := bufio.NewScanner(bytes.NewReader(raw))
+		sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 		for sc.Scan() {
 			v := strings.TrimSpace(sc.Text())
 			if v != "" && !strings.HasPrefix(v, "#") {

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -25,8 +26,59 @@ func subURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-var carrierNAT = netip.MustParsePrefix("100.64.0.0/10")
-var thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+var (
+	carrierNAT  = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
+
+	safeDirectTransport = &http.Transport{
+		DialContext:            SafeDialContext(&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}),
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           16,
+		IdleConnTimeout:        60 * time.Second,
+		TLSHandshakeTimeout:    8 * time.Second,
+		ResponseHeaderTimeout:  20 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	safeProxyMu         sync.Mutex
+	safeProxyTransports = map[int]*http.Transport{}
+)
+
+func isPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() && !carrierNAT.Contains(ip) && !thisNetwork.Contains(ip)
+}
+
+// ValidatePublicHost resolves host and rejects non-public, loopback, link-local,
+// private, CGNAT, 0.0.0.0/8, and IPv4-mapped non-public IPv6 addresses.
+func ValidatePublicHost(ctx context.Context, host string) error {
+	_, err := publicAddresses(ctx, host)
+	return err
+}
+
+// ValidateProxyTargetHost validates a host intended to be fetched via local proxy
+// without invoking local direct DNS (which may return TUN Fake-IP or poisoned IPs).
+// IP literals are checked strictly for public routability; hostnames reject local/reserved names.
+func ValidateProxyTargetHost(host string) error {
+	h := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if h == "" {
+		return bad("订阅网址须指向公网服务器")
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		if !isPublicIP(ip) {
+			return bad("订阅网址须指向公网服务器")
+		}
+		return nil
+	}
+	if h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".home.arpa") ||
+		!strings.Contains(h, ".") {
+		return bad("订阅网址须指向公网服务器")
+	}
+	return nil
+}
 
 func publicAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -34,41 +86,74 @@ func publicAddresses(ctx context.Context, host string) ([]netip.Addr, error) {
 		return nil, bad("无法解析订阅服务器地址")
 	}
 	for _, ip := range ips {
-		ip = ip.Unmap()
-		if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || carrierNAT.Contains(ip) || thisNetwork.Contains(ip) {
+		if !isPublicIP(ip) {
 			return nil, bad("订阅网址须指向公网服务器")
 		}
 	}
 	return ips, nil
 }
 
-func subscriptionClient(proxyPort int) *http.Client {
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	tr := &http.Transport{TLSHandshakeTimeout: 8 * time.Second, ResponseHeaderTimeout: 20 * time.Second, DisableKeepAlives: true, MaxResponseHeaderBytes: 64 << 10}
-	if proxyPort != 0 {
-		tr.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))})
-	} else {
-		// Dial exactly the validated address, including after every redirect.
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := publicAddresses(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				var conn net.Conn
-				conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-			}
+// SafeDialContext dials only validated public IP addresses to prevent SSRF and DNS rebinding.
+func SafeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
 			return nil, err
 		}
+		ips, err := publicAddresses(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			var conn net.Conn
+			conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+		return nil, err
 	}
-	return &http.Client{Timeout: 30 * time.Second, Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+}
+
+func safeProxyTransport(proxyPort int) *http.Transport {
+	safeProxyMu.Lock()
+	defer safeProxyMu.Unlock()
+	if tr, ok := safeProxyTransports[proxyPort]; ok {
+		return tr
+	}
+	if len(safeProxyTransports) >= 8 {
+		for k, v := range safeProxyTransports {
+			v.CloseIdleConnections()
+			delete(safeProxyTransports, k)
+		}
+	}
+	tr := &http.Transport{
+		Proxy:                  http.ProxyURL(&url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))}),
+		DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:           16,
+		IdleConnTimeout:        60 * time.Second,
+		TLSHandshakeTimeout:    8 * time.Second,
+		ResponseHeaderTimeout:  20 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	safeProxyTransports[proxyPort] = tr
+	return tr
+}
+
+// NewSafeHTTPClient returns an SSRF-hardened HTTP client with connection pooling.
+// When proxyPort > 0, traffic routes through 127.0.0.1:proxyPort while still validating public targets.
+func NewSafeHTTPClient(proxyPort int, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	tr := safeDirectTransport
+	if proxyPort != 0 {
+		tr = safeProxyTransport(proxyPort)
+	}
+	return &http.Client{Timeout: timeout, Transport: tr, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return bad("订阅服务器重定向次数过多")
 		}
@@ -80,11 +165,14 @@ func subscriptionClient(proxyPort int) *http.Client {
 		}
 		req.Header.Del("Referer")
 		if proxyPort != 0 {
-			_, err := publicAddresses(req.Context(), req.URL.Hostname())
-			return err
+			return ValidateProxyTargetHost(req.URL.Hostname())
 		}
 		return nil
 	}}
+}
+
+func subscriptionClient(proxyPort int) *http.Client {
+	return NewSafeHTTPClient(proxyPort, 30*time.Second)
 }
 
 func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, error) {
@@ -96,7 +184,7 @@ func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, 
 		return source{}, bad("本机代理端口无效")
 	}
 	if proxyPort != 0 {
-		if _, err = publicAddresses(ctx, u.Hostname()); err != nil {
+		if err = ValidateProxyTargetHost(u.Hostname()); err != nil {
 			return source{}, err
 		}
 	}
@@ -108,7 +196,6 @@ func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, 
 	req.Header.Set("Accept", "application/yaml, text/yaml, text/plain, */*")
 	// Separate transport, no cookie jar and no account or local-controller headers.
 	client := subscriptionClient(proxyPort)
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return source{}, &problem{502, "subscription_unreachable", "无法连接订阅服务器，请检查网址、网络或代理"}

@@ -54,15 +54,23 @@ func localHandler(host, token string, api http.Handler) http.Handler {
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			origin := r.Header.Get("Origin")
-			if origin != "" && origin != "http://"+host || r.Header.Get("Sec-Fetch-Site") == "cross-site" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			sfs := r.Header.Get("Sec-Fetch-Site")
+			badFetchSite := sfs != "" && sfs != "same-origin" && sfs != "none"
+			if origin != "" && origin != "http://"+host || badFetchSite || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 				http.Error(w, "本机会话认证失败", 401)
 				return
 			}
-			if r.Method != http.MethodGet && strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+			ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+			if r.Method != http.MethodGet && ct != "application/json" {
 				http.Error(w, "需要 JSON 请求", 415)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, profileLimit*2+1048576)
+			bodyLimit := int64(256 << 10)
+			switch r.URL.Path {
+			case "/api/source/import", "/api/source/replace", "/api/source/bulk", "/api/policy/import", "/api/account/subscriptions/import":
+				bodyLimit = profileLimit*2 + 1048576
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, bodyLimit)
 			api.ServeHTTP(w, r)
 			return
 		}

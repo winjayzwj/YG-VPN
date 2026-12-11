@@ -186,5 +186,6 @@ func isTransientUDPError(err error) bool {
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
 		errors.Is(err, syscall.ENOBUFS) ||
-		errors.Is(err, syscall.EAGAIN)
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EMSGSIZE)
 }

@@ -54,7 +54,8 @@ def fetch(offline):
         if not path.is_file() or digest(path) != expected:
             raise SystemExit("Missing or corrupt pinned input: " + str(path))
     TOOLS.mkdir(exist_ok=True)
-    subprocess.run(["tar", "-xzf", DOWNLOAD / "makensis.tar.gz", "-C", TOOLS], check=True)
+    if not (offline and (NSIS / "bin/makensis").is_file()):
+        subprocess.run(["tar", "-xzf", DOWNLOAD / "makensis.tar.gz", "-C", TOOLS], check=True)
 
 
 def extract(archive, member, dest):
@@ -65,20 +66,21 @@ def extract(archive, member, dest):
 
 def check_pe(path, arch):
     data = path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise SystemExit(f"Invalid {arch} PE: {path.name}")
     offset = struct.unpack_from("<I", data, 60)[0]
-    if data[:2] != b"MZ" or data[offset:offset+4] != b"PE\0\0" or struct.unpack_from("<H", data, offset+4)[0] != MACHINE[arch]:
+    if offset + 6 > len(data) or data[offset:offset+4] != b"PE\0\0" or struct.unpack_from("<H", data, offset+4)[0] != MACHINE[arch]:
         raise SystemExit(f"Invalid {arch} PE: {path.name}")
 
 
 def input_files(arch, payload):
     assets = payload / "assets"
     # Explicitly enumerate every input; the tree includes private provisioned nodes.
-    families = ["Ubuntu-Light.ttf", "Ubuntu-Regular.ttf", "Ubuntu-Medium.ttf", "Ubuntu-Bold.ttf",
+    families = ["Ubuntu-Regular.ttf", "Ubuntu-Medium.ttf", "Ubuntu-Bold.ttf",
                 "UbuntuMono-Regular.ttf", "UbuntuMono-Bold.ttf", "UFL.txt"]
-    files = ["ThirdPartyNotices.txt", "Brand/yg-vpn-logo.svg", "Brand/yg-vpn-logo-white.svg"]
+    files = ["ThirdPartyNotices.txt"]
     files += ["GeoData/" + n for n in ["geosite.dat", "geoip.metadb", "country.mmdb"]]
     files += ["Fonts/" + n for n in families]
-    files += [f"AvatarsRuntime/A{i:02}.jpg" for i in range(1, 31)]
     for name in files:
         out = assets / name
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +132,7 @@ def build(version, arch):
             if not legal:
                 raise SystemExit("No redistribution notice found for " + module)
             dest = payload / "assets/licenses/Go" / (module + "@" + revision)
-            dest.mkdir(parents=True)
+            dest.mkdir(parents=True, exist_ok=True)
             for notice in legal:
                 shutil.copyfile(notice, dest / notice.name)
         (payload / "architecture.txt").write_text(arch + "\n", encoding="ascii")

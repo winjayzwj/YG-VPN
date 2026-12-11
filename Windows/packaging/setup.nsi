@@ -67,6 +67,9 @@ Section
     SetErrorLevel $1
     Abort "Installation stopped. See the setup error or the protected setup directory."
   fail:
+    SetOutPath "$PROGRAMFILES64"
+    StrCmp $Work "" +2
+    RMDir /r "$Work"
     SetErrorLevel 1603
     Abort "Could not create or populate a protected installation directory."
   installed:

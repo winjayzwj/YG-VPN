@@ -4,7 +4,40 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
+
+type cachedRegexp struct {
+	re  *regexp.Regexp
+	err error
+}
+
+var (
+	regexCache      sync.Map
+	regexCacheCount int
+	regexCacheMu    sync.Mutex
+)
+
+func compileCachedRegex(pattern string) (*regexp.Regexp, error) {
+	if pattern == "" {
+		return nil, nil
+	}
+	if v, ok := regexCache.Load(pattern); ok {
+		c := v.(cachedRegexp)
+		return c.re, c.err
+	}
+	re, err := regexp.Compile(pattern)
+	regexCacheMu.Lock()
+	if regexCacheCount >= 512 {
+		regexCache.Clear()
+		regexCacheCount = 0
+	}
+	if _, loaded := regexCache.LoadOrStore(pattern, cachedRegexp{re: re, err: err}); !loaded {
+		regexCacheCount++
+	}
+	regexCacheMu.Unlock()
+	return re, err
+}
 
 type GroupInfo struct {
 	Type   string   `json:"type"`
@@ -23,9 +56,14 @@ func sortedKeys(m obj) []string {
 }
 
 func previewFilter(g obj) func(obj) bool {
-	include, ie := regexp.Compile(str(g, "filter"))
-	exclude, ee := regexp.Compile(str(g, "exclude-filter"))
-	types := strings.Split(str(g, "exclude-type"), "|")
+	incPattern := str(g, "filter")
+	excPattern := str(g, "exclude-filter")
+	include, ie := compileCachedRegex(incPattern)
+	exclude, ee := compileCachedRegex(excPattern)
+	var types []string
+	if raw := str(g, "exclude-type"); raw != "" {
+		types = strings.Split(raw, "|")
+	}
 	return func(p obj) bool {
 		// Mihomo can use regex constructs outside Go's regexp grammar. Leave the
 		// corresponding dynamic membership to the controller in that case.
@@ -33,7 +71,13 @@ func previewFilter(g obj) func(obj) bool {
 			return false
 		}
 		n := str(p, "name")
-		return include.MatchString(n) && (str(g, "exclude-filter") == "" || !exclude.MatchString(n)) && !slices.Contains(types, str(p, "type"))
+		if include != nil && !include.MatchString(n) {
+			return false
+		}
+		if exclude != nil && exclude.MatchString(n) {
+			return false
+		}
+		return len(types) == 0 || !slices.Contains(types, str(p, "type"))
 	}
 }
 func (d *profileData) populateGroups(r *Result) {

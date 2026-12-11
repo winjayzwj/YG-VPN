@@ -36,6 +36,7 @@ type ControlPlaneTransport int
 const (
 	TransportDirect ControlPlaneTransport = iota
 	TransportSystemProxy
+	TransportLocalProxy
 )
 
 type fallbackPolicy int
@@ -48,6 +49,28 @@ const (
 type ControlPlaneAttempt struct {
 	URL       string
 	Transport ControlPlaneTransport
+	ProxyURL  string
+}
+
+type localProxyCtxKey struct{}
+
+// WithLocalProxy binds a per-request local proxy URL for TransportLocalProxy clients.
+func WithLocalProxy(ctx context.Context, proxyURL string) context.Context {
+	if strings.TrimSpace(proxyURL) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, localProxyCtxKey{}, strings.TrimSpace(proxyURL))
+}
+
+func localProxyFromContext(req *http.Request) (*url.URL, error) {
+	if req == nil {
+		return nil, nil
+	}
+	raw, _ := req.Context().Value(localProxyCtxKey{}).(string)
+	if raw == "" {
+		return nil, nil
+	}
+	return url.Parse(raw)
 }
 
 type problem struct {
@@ -133,7 +156,7 @@ func migratePersistedServerURL(raw string) (string, bool) {
 
 func alternateControlPlaneBaseURL(raw string) string {
 	if isPrimaryDefaultServerURL(raw) {
-		return legacyDefaultServer
+		return LegacyDefaultServerURL
 	}
 	if isLegacyDefaultServerURL(raw) {
 		return defaultServer
@@ -267,8 +290,11 @@ func NewControlPlaneClient(transport ControlPlaneTransport, headerTimeout, total
 		headerTimeout = DirectRequestTimeout
 	}
 	var proxyFn func(*http.Request) (*url.URL, error)
-	if transport == TransportSystemProxy {
+	switch transport {
+	case TransportSystemProxy:
 		proxyFn = systemProxyURL
+	case TransportLocalProxy:
+		proxyFn = localProxyFromContext
 	}
 	tr := &http.Transport{
 		Proxy:                 proxyFn,
@@ -287,7 +313,19 @@ func NewControlPlaneClient(transport ControlPlaneTransport, headerTimeout, total
 	}
 }
 
-func buildAttempts(rawURL string, alternateFn func(string) string, proxyAvailable func(*url.URL) bool) ([]ControlPlaneAttempt, error) {
+func parseLocalProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	return u.String()
+}
+
+func buildAttemptsWithLocalProxy(rawURL, localProxy string, alternateFn func(string) string, proxyAvailable func(*url.URL) bool) ([]ControlPlaneAttempt, error) {
 	clean := strings.TrimSpace(rawURL)
 	u, err := url.Parse(clean)
 	if err != nil || u.Hostname() == "" {
@@ -299,7 +337,10 @@ func buildAttempts(rawURL string, alternateFn func(string) string, proxyAvailabl
 	if proxyAvailable == nil {
 		proxyAvailable = hasSystemProxyForURL
 	}
-	attempts := make([]ControlPlaneAttempt, 0, 4)
+	attempts := make([]ControlPlaneAttempt, 0, 5)
+	if lp := parseLocalProxyURL(localProxy); lp != "" && strings.EqualFold(u.Hostname(), primaryControlPlaneHost) {
+		attempts = append(attempts, ControlPlaneAttempt{URL: clean, Transport: TransportLocalProxy, ProxyURL: lp})
+	}
 	attempts = append(attempts, ControlPlaneAttempt{URL: clean, Transport: TransportDirect})
 	if proxyAvailable(u) {
 		attempts = append(attempts, ControlPlaneAttempt{URL: clean, Transport: TransportSystemProxy})
@@ -313,17 +354,27 @@ func buildAttempts(rawURL string, alternateFn func(string) string, proxyAvailabl
 	return attempts, nil
 }
 
-func requestAttempts(base string, proxyAvailable func(*url.URL) bool) ([]ControlPlaneAttempt, error) {
+func requestAttemptsWithLocalProxy(base, localProxy string, proxyAvailable func(*url.URL) bool) ([]ControlPlaneAttempt, error) {
 	normalized, err := serverURL(base)
 	if err != nil {
 		return nil, err
 	}
-	return buildAttempts(normalized, alternateControlPlaneBaseURL, proxyAvailable)
+	return buildAttemptsWithLocalProxy(normalized, localProxy, alternateControlPlaneBaseURL, proxyAvailable)
+}
+
+func requestAttempts(base string, proxyAvailable func(*url.URL) bool) ([]ControlPlaneAttempt, error) {
+	return requestAttemptsWithLocalProxy(base, "", proxyAvailable)
+}
+
+// DownloadAttemptsWithLocalProxy builds the idempotent fallback order for control-plane downloads,
+// preferring localProxy for the primary control plane when connected.
+func DownloadAttemptsWithLocalProxy(rawURL, localProxy string) ([]ControlPlaneAttempt, error) {
+	return buildAttemptsWithLocalProxy(rawURL, localProxy, AlternateControlPlaneURL, nil)
 }
 
 // DownloadAttempts builds the idempotent fallback order for control-plane downloads.
 func DownloadAttempts(rawURL string) ([]ControlPlaneAttempt, error) {
-	return buildAttempts(rawURL, AlternateControlPlaneURL, nil)
+	return DownloadAttemptsWithLocalProxy(rawURL, "")
 }
 
 func defaultFallbackPolicy(method string) fallbackPolicy {
@@ -518,7 +569,7 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		}
 		return err
 	}
-	attempts, err := requestAttempts(base, c.proxyCheck)
+	attempts, err := requestAttemptsWithLocalProxy(base, c.localProxyURL(), c.proxyCheck)
 	if err != nil {
 		return err
 	}
@@ -532,13 +583,17 @@ func (c *Client) requestWithPolicy(ctx context.Context, base, method, path, bear
 		reqCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 			WroteHeaders: func() { wroteHeaders.Store(true) },
 		})
+		client := c.directHTTP
+		switch attempt.Transport {
+		case TransportSystemProxy:
+			client = c.systemProxyHTTP
+		case TransportLocalProxy:
+			client = c.localProxyHTTP
+			reqCtx = WithLocalProxy(reqCtx, attempt.ProxyURL)
+		}
 		req, reqErr := newControlPlaneRequest(reqCtx, method, attempt.URL+"/api/v1/"+path, bearer, payload)
 		if reqErr != nil {
 			return reqErr
-		}
-		client := c.directHTTP
-		if attempt.Transport == TransportSystemProxy {
-			client = c.systemProxyHTTP
 		}
 		resp, doErr := client.Do(req)
 		if doErr != nil {
@@ -619,6 +674,7 @@ func (c *Client) login(ctx context.Context, s *state, identifier, password, rawU
 	if !v.valid() {
 		return invalidResponse
 	}
+	c.bumpSessionGen()
 	s.Session = &session{AccessToken: v.AccessToken, RefreshToken: v.RefreshToken, User: v.User, Device: v.Device, Devices: []device{v.Device}}
 	if err = c.save(*s, true); err != nil {
 		return err
@@ -630,8 +686,12 @@ func (c *Client) refresh(ctx context.Context, s *state) error {
 	if s.Session == nil {
 		return unauthorized
 	}
+	startGen := c.activeWriteGen
 	var v loginReply
 	err := c.request(ctx, s.ServerURL, "POST", "auth/refresh", "", map[string]string{"refreshToken": s.Session.RefreshToken}, &v)
+	if startGen != 0 && c.sessionGen.Load() != startGen {
+		return unauthorized
+	}
 	var p *problem
 	if errors.As(err, &p) && (p.status == 401 || p.status == 403) {
 		return errors.Join(err, c.clear(s))

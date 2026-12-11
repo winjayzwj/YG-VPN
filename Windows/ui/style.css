@@ -17,7 +17,6 @@
   --line: light-dark(rgba(15, 23, 42, 0.085), rgba(255, 255, 255, 0.10));
   --line-subtle: light-dark(rgba(15, 23, 42, 0.06), rgba(255, 255, 255, 0.07));
   --strong: light-dark(rgba(15, 23, 42, 0.18), rgba(255, 255, 255, 0.20));
-  --soft: light-dark(rgba(15, 23, 42, 0.045), rgba(255, 255, 255, 0.07));
   --shadow-card: light-dark(0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(0, 0, 0, 0.22));
   --shadow-nav: light-dark(0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(0, 0, 0, 0.28));
 
@@ -36,8 +35,6 @@
   --danger: light-dark(#C72929, #F87171);
   --danger-soft: light-dark(rgba(199, 41, 41, 0.10), rgba(248, 113, 113, 0.16));
   --upload-cyan: light-dark(#0891B2, #22D3EE);
-  --action: var(--accent);
-  --on-action: var(--on-accent);
   --logo-bg: light-dark(#111827, #F1F5F9);
   --logo-fg: light-dark(#FFFFFF, #111827);
 
@@ -99,7 +96,7 @@ button, select, input:not([type=checkbox], [type=radio]), textarea {
   padding: 6px 10px;
   min-height: 33px;
   max-width: 100%;
-  transition: transform 280ms var(--ease-fluid), background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out, box-shadow 180ms ease-out, filter 140ms ease-out;
+  transition: transform 280ms var(--ease-fluid), background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
 }
 
 select, input:not([type=checkbox], [type=radio]), textarea {
@@ -221,6 +218,7 @@ nav a {
 nav a:nth-child(6) { margin-top: 12px; }
 nav a:hover { color: var(--ink); background: var(--inset); }
 nav a:active { transform: scale(0.975); transition-duration: 85ms; }
+nav a[aria-disabled="true"] { pointer-events: none; opacity: .5; }
 nav a[aria-current] {
   color: var(--accent-ink);
   font-weight: 620;
@@ -621,7 +619,7 @@ main > section:not([hidden]) {
 .source label { display: flex; align-items: center; gap: 6px; font-size: .8rem; }
 #sources .empty, #rules .empty { padding: 20px; color: var(--muted); text-align: center; background: var(--inset); border-radius: 10px; }
 
-#rules { list-style: none; counter-reset: rule; margin: 0; padding: 0; }
+#rules { list-style: none; margin: 0; padding: 0; }
 #rules li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line-subtle); }
 #rules .actions { justify-content: flex-end; flex-shrink: 0; }
 #policy-form textarea { margin-top: 6px; }
@@ -874,7 +872,7 @@ dialog {
   padding: 20px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
 }
-dialog::backdrop { background: rgba(10, 16, 28, 0.48); backdrop-filter: blur(2px); }
+dialog::backdrop { background: rgba(10, 16, 28, 0.48); }
 dialog form { display: grid; gap: 11px; }
 dialog .form-foot, .issue { margin: 0; }
 .issue:empty, #notice:empty { display: none; }

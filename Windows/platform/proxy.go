@@ -239,7 +239,7 @@ func changeProxy(s proxyStore, endpoint string, ownedIPv4Ports ...int) error {
 	// Flushing the intent can take time. Relinquish it if another manager wrote meanwhile.
 	latest, e := s.snapshot()
 	if e != nil {
-		return e
+		return errors.Join(e, s.save(nil))
 	}
 	if latest != current {
 		return errors.Join(errors.New("system proxy changed before applying"), s.save(nil))
@@ -252,7 +252,14 @@ func changeProxy(s proxyStore, endpoint string, ownedIPv4Ports ...int) error {
 	}
 	live, e := s.snapshot()
 	if e != nil {
-		return e
+		rollbackErr := s.set(before)
+		if rollbackErr == nil {
+			rollbackErr = s.refresh()
+		}
+		if rollbackErr == nil {
+			rollbackErr = s.save(nil)
+		}
+		return errors.Join(e, rollbackErr)
 	}
 	if live != target {
 		return errors.Join(errors.New("system proxy changed during apply"), s.save(nil))

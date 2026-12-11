@@ -89,13 +89,6 @@ export function proxyShellCommand(settings, traffic, shell = 'cmd') {
       socksUrl && `all_proxy=${socksUrl}`
     ].filter(Boolean).reduce((acc, part) => acc ? `${acc} ${part}` : `export ${part}`, '')
   }
-  if (shell === 'powershell') {
-    return [
-      httpUrl && `$env:HTTP_PROXY="${httpUrl}"`,
-      httpUrl && `$env:HTTPS_PROXY="${httpUrl}"`,
-      socksUrl && `$env:ALL_PROXY="${socksUrl}"`
-    ].filter(Boolean).join('; ')
-  }
   return [
     httpUrl && `set http_proxy=${httpUrl}`,
     httpUrl && `set https_proxy=${httpUrl}`,

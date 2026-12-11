@@ -258,7 +258,7 @@ func isDirectControlHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if h == "workers.dev" || strings.HasSuffix(h, ".workers.dev") {
+	if h == "vpn.zelya.ai" || h == "workers.dev" || strings.HasSuffix(h, ".workers.dev") {
 		return false
 	}
 	return true
@@ -426,6 +426,18 @@ func header(o Options, r *Result, controlHost string, proxies []obj, storeSelect
 	add(r.EndpointHost)
 	for _, p := range proxies {
 		add(str(p, "server"))
+		switch peers := p["peers"].(type) {
+		case []obj:
+			for _, peer := range peers {
+				add(str(peer, "server"))
+			}
+		case []any:
+			for _, item := range peers {
+				if peer, ok := item.(obj); ok {
+					add(str(peer, "server"))
+				}
+			}
+		}
 	}
 	if r.Bridge != nil {
 		add(r.Bridge.Host)

@@ -163,25 +163,27 @@ func (plan tunRulePlan) config(data []byte, iface string, socks, dnsPort int, re
 	// A WireGuard proxy behind an in-process bridge must dial loopback even
 	// when every other outbound is pinned to the physical adapter.
 	proxies, _ := cfg["proxies"].([]any)
+	var loop string
 	for _, v := range proxies {
 		proxy, _ := v.(map[string]any)
 		host, _ := proxy["server"].(string)
 		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 			continue
 		}
-		adapters, err := net.Interfaces()
-		if err != nil {
-			return nil, platform.TUNPolicy{}, err
-		}
-		var loop string
-		for _, adapter := range adapters {
-			if adapter.Flags&net.FlagLoopback != 0 {
-				loop = adapter.Name
-				break
-			}
-		}
 		if loop == "" {
-			return nil, platform.TUNPolicy{}, errors.New("未找到本机环回接口")
+			adapters, err := net.Interfaces()
+			if err != nil {
+				return nil, platform.TUNPolicy{}, err
+			}
+			for _, adapter := range adapters {
+				if adapter.Flags&net.FlagLoopback != 0 {
+					loop = adapter.Name
+					break
+				}
+			}
+			if loop == "" {
+				return nil, platform.TUNPolicy{}, errors.New("未找到本机环回接口")
+			}
 		}
 		proxy["interface-name"] = loop
 	}

@@ -11,6 +11,7 @@ import (
 
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,25 +42,37 @@ type relayPeer struct {
 	addr netip.AddrPort
 }
 
+func validateRelayUserPort(user string, port int, defaultPort bool) (int, error) {
+	if len(user) == 0 || len(user) > 64 || strings.HasPrefix(user, "-") ||
+		user == "." || user == ".." || !relayUserPattern.MatchString(user) {
+		return 0, errors.New("invalid SSH relay user")
+	}
+	if port == 0 && defaultPort {
+		port = defaultRelaySSHPort
+	}
+	if (defaultPort && (port < 1 || port > 65535)) || (!defaultPort && (port < 0 || port > 65535)) {
+		return 0, errors.New("invalid SSH relay port")
+	}
+	return port, nil
+}
+
+func escapeSSHConfigPath(path string) string {
+	// OpenSSH expands % tokens inside ssh_config options even when quoted.
+	return strings.ReplaceAll(filepath.ToSlash(path), "%", "%%")
+}
+
 func validateRelayConfig(cfg relayConfig) (host string, port int, err error) {
 	host, err = validateRelayHost(cfg.Host)
 	if err != nil {
 		return "", 0, err
 	}
-	if len(cfg.User) == 0 || len(cfg.User) > 64 || strings.HasPrefix(cfg.User, "-") ||
-		cfg.User == "." || cfg.User == ".." || !relayUserPattern.MatchString(cfg.User) {
-		return "", 0, errors.New("invalid SSH relay user")
-	}
-	port = cfg.Port
-	if port == 0 {
-		port = defaultRelaySSHPort
-	}
-	if port < 1 || port > 65535 {
-		return "", 0, errors.New("invalid SSH relay port")
+	port, err = validateRelayUserPort(cfg.User, cfg.Port, true)
+	if err != nil {
+		return "", 0, err
 	}
 	for _, path := range []string{cfg.IdentityFile, cfg.KnownHostsFile} {
-		// ssh_config expands environment variables and percent tokens even in quotes.
-		if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n\"%$") || strings.HasPrefix(filepath.ToSlash(path), "//") || hasControlChars(path) {
+		slash := filepath.ToSlash(path)
+		if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n\"'~$") || strings.HasPrefix(slash, "//") || hasControlChars(path) || slices.Contains(strings.Split(slash, "/"), "..") {
 			return "", 0, errors.New("invalid SSH relay file path")
 		}
 	}
@@ -137,7 +150,7 @@ func setupRelay(ctx context.Context, cfg relayConfig) (endpoint string, done <-c
 	args := []string{"-F", os.DevNull, "-T", "-a", "-x", "-e", "none",
 		"-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
 		"-o", "PreferredAuthentications=publickey", "-o", "StrictHostKeyChecking=yes",
-		"-o", `IdentityFile="` + filepath.ToSlash(cfg.IdentityFile) + `"`, "-o", `UserKnownHostsFile="` + filepath.ToSlash(cfg.KnownHostsFile) + `"`,
+		"-o", `IdentityFile="` + escapeSSHConfigPath(cfg.IdentityFile) + `"`, "-o", `UserKnownHostsFile="` + escapeSSHConfigPath(cfg.KnownHostsFile) + `"`,
 		"-o", "GlobalKnownHostsFile=" + os.DevNull, "-o", "UpdateHostKeys=no",
 		"-o", "ClearAllForwardings=yes", "-o", "ProxyCommand=none", "-o", "ProxyJump=none",
 		"-o", "ControlPath=none", "-o", "LogLevel=QUIET", "-o", "ConnectTimeout=8",
