@@ -39,10 +39,21 @@ export function networkOptions(form) {
     if (raw) ports.push(Number(raw))
   }
   if (new Set(ports).size !== ports.length) throw Error('请为不同协议使用不同端口。')
+  if (result.tunEnabled && result.systemProxyEnabled) throw Error('请在系统代理和 TUN 中选择一种接管方式。')
   if (!result.tunEnabled && !result.proxyEnabled) throw Error('请开启本地代理或 TUN 模式。')
   if (result.proxyEnabled && !ports.length) throw Error('请至少填写一个本地代理端口。')
   if (result.systemProxyEnabled && (!result.proxyEnabled || !(result.mixedPort || result.httpPort))) throw Error('Windows 系统代理需要启用本地代理并填写 HTTP 或混合端口。')
   return result
+}
+
+export function connectionLabel(connected, traffic) {
+  if (!connected) return traffic.phase === 'failed' ? '连接失败' : traffic.phase === 'starting' ? '正在连接' : '未连接'
+  if (traffic.label && traffic.label !== '已连接') return traffic.label
+  if (traffic.health === 'healthy' && traffic.exitVerified) {
+    if (traffic.mode === 'direct') return '直连模式'
+    return traffic.systemProxy || traffic.tun ? '已连接' : '仅本地代理'
+  }
+  return ({ degraded: '网络波动', unreachable: '网络异常' })[traffic.health] ?? '验证中'
 }
 
 export function needsTakeoverWarning(state) {
@@ -54,24 +65,10 @@ export function needsTakeoverWarning(state) {
   return !tun && !sys
 }
 
-function pickFallbackPort(usedPorts, preferred = DEFAULT_MIXED_PORT) {
-  const used = new Set(usedPorts.filter(p => Number.isInteger(p) && p > 0))
-  let candidate = preferred
-  while (used.has(candidate) && candidate < 65535) candidate++
-  return candidate
-}
-
-export function buildTakeoverPatch(settings, kind, enable) {
-  if (kind !== 'tun' && kind !== 'systemProxy') throw Error('未知接管模式。')
-  if (kind === 'tun' && enable) return { tunEnabled: true, systemProxyEnabled: false }
-  if (kind === 'systemProxy' && !enable) return { systemProxyEnabled: false }
-
-  // Both leaving TUN and selecting system proxy switch the running session in one request.
-  const s = settings || {}
-  const patch = { tunEnabled: false, systemProxyEnabled: true }
-  if (!s.proxyEnabled) patch.proxyEnabled = true
-  if (!Number(s.mixedPort) && !Number(s.httpPort)) patch.mixedPort = pickFallbackPort([Number(s.socksPort)])
-  return patch
+export function buildTakeoverPatch(kind, enable) {
+  if (kind === 'tun') return { tunEnabled: enable }
+  if (kind === 'systemProxy') return { systemProxyEnabled: enable }
+  throw Error('未知接管模式。')
 }
 
 export function proxyShellCommand(settings, traffic, shell = 'cmd') {

@@ -7,11 +7,20 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 )
 
-const trayMessage = 0x8001
+const (
+	trayMessage = 0x8001
+	trayDestroy = 0x8002
+)
+
+type iconUpdate struct {
+	action      uintptr
+	title, body string
+}
 
 type point struct{ X, Y int32 }
 type winMessage struct {
@@ -51,6 +60,7 @@ type Tray struct {
 	wnd, icon uintptr
 	done      chan struct{}
 	closeOnce sync.Once
+	updates   chan iconUpdate
 }
 
 var (
@@ -77,7 +87,7 @@ func StartTray(a TrayActions) (*Tray, error) {
 	if e := trayClass(); e != nil {
 		return nil, e
 	}
-	t := &Tray{actions: a, label: "未连接", done: make(chan struct{})}
+	t := &Tray{actions: a, label: "未连接", done: make(chan struct{}), updates: make(chan iconUpdate, 16)}
 	ready := make(chan error, 1)
 	go t.run(ready)
 	if e := <-ready; e != nil {
@@ -112,6 +122,27 @@ func (t *Tray) run(ready chan<- error) {
 		ready <- e
 		return
 	}
+	// Keep slow Explorer calls off the message thread and out of desktop locks.
+	stopIcons, iconsDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(iconsDone)
+		for {
+			select {
+			case <-stopIcons:
+				return
+			case n := <-t.updates:
+				_ = t.notifyIcon(n.action, n.title, n.body)
+			}
+		}
+	}()
+	defer func() {
+		if t.actions.Quit != nil {
+			t.actions.Quit()
+		}
+		close(stopIcons)
+		<-iconsDone
+		_ = t.notifyIcon(2, "", "")
+	}()
 	ready <- nil
 	var m winMessage
 	for {
@@ -128,7 +159,7 @@ func trayProc(wnd uintptr, msg uint32, w, l uintptr) uintptr {
 		t := v.(*Tray)
 		switch msg {
 		case restartMsg:
-			_ = t.notifyIcon(0, "", "")
+			_ = t.queueIcon(iconUpdate{})
 			return 0
 		case trayMessage:
 			switch l {
@@ -138,18 +169,12 @@ func trayProc(wnd uintptr, msg uint32, w, l uintptr) uintptr {
 				t.menu()
 			}
 			return 0
-		case 0x11:
-			return 1 // WM_QUERYENDSESSION
-		case 0x16:
-			if w != 0 {
-				dispatch(t.actions.Quit)
-			}
-			return 0
-		case 0x10:
+		case wmPowerBroadcast, wmQueryEndSession, wmEndSession, wmClose:
+			return t.actions.sessionMessage(msg, w, 4*time.Second)
+		case trayDestroy:
 			user32.NewProc("DestroyWindow").Call(wnd)
 			return 0
 		case 2:
-			_ = t.notifyIcon(2, "", "")
 			user32.NewProc("PostQuitMessage").Call(0)
 			return 0
 		}
@@ -171,12 +196,13 @@ func copyLabel(dst []uint16, s string) {
 }
 func (t *Tray) notifyIcon(action uintptr, title, body string) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	label := t.label
+	t.mu.Unlock()
 	n := notifyIcon{Wnd: t.wnd, ID: 1, Flags: 1 | 2 | 4, Callback: trayMessage, Icon: t.icon}
 	n.Size = uint32(unsafe.Sizeof(n))
-	copyLabel(n.Tip[:], "意构加速 · "+t.label)
+	copyLabel(n.Tip[:], "意构加速 · "+label)
 	if title != "" || body != "" {
-		n.Flags = 0x10
+		n.Flags = 0x10 | 4
 		n.InfoFlags = 1
 		copyLabel(n.InfoTitle[:], title)
 		copyLabel(n.Info[:], body)
@@ -220,22 +246,37 @@ func (t *Tray) menu() {
 	case 3:
 		dispatch(t.actions.Disconnect)
 	case 4:
-		dispatch(t.actions.Quit)
+		if t.actions.Quit != nil {
+			t.actions.Quit()
+		}
 	}
 }
 func (t *Tray) SetStatus(label string, connected bool) {
-	select {
-	case <-t.done:
-		return
-	default:
-	}
 	t.mu.Lock()
-	t.label = strings.ReplaceAll(label, "\x00", "")
+	label = strings.ReplaceAll(label, "\x00", "")
+	if t.label == label && t.connected == connected {
+		t.mu.Unlock()
+		return
+	}
+	t.label = label
 	t.connected = connected
 	t.mu.Unlock()
-	_ = t.notifyIcon(1, "", "")
+	_ = t.queueIcon(iconUpdate{action: 1})
 }
-func (t *Tray) Notify(title, msg string) error { return t.notifyIcon(1, title, msg) }
+func (t *Tray) queueIcon(n iconUpdate) error {
+	select {
+	case <-t.done:
+		return errors.New("tray closed")
+	default:
+	}
+	select {
+	case t.updates <- n:
+		return nil
+	default:
+		return errors.New("notification queue full")
+	}
+}
+func (t *Tray) Notify(title, msg string) error { return t.queueIcon(iconUpdate{1, title, msg}) }
 func (t *Tray) Close() {
 	if t == nil {
 		return
@@ -246,7 +287,10 @@ func (t *Tray) Close() {
 			return
 		default:
 		}
-		user32.NewProc("PostMessageW").Call(t.wnd, 0x10, 0, 0)
+		user32.NewProc("PostMessageW").Call(t.wnd, trayDestroy, 0, 0)
 	})
-	<-t.done
+	select {
+	case <-t.done:
+	case <-time.After(500 * time.Millisecond):
+	}
 }

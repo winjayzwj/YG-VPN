@@ -11,9 +11,16 @@ const { api } = await loadModule('api.js')
 const {
   DEFAULT_MIXED_PORT, bytes, rateText, networkOptions, snapshotRules,
   importContent, exportFile, latencyText, latencyLevel, importBatches,
-  resolveRoute, needsTakeoverWarning, buildTakeoverPatch, proxyShellCommand,
+  resolveRoute, connectionLabel, needsTakeoverWarning, buildTakeoverPatch, proxyShellCommand,
   createTelemetryBuffer, debounce
 } = await loadModule('model.js')
+
+test('process lifetime and verified connectivity are distinct', () => {
+  for (const [health, name] of Object.entries({checking:'验证中',healthy:'已连接',degraded:'网络波动',unreachable:'网络异常'})) {
+    assert.equal(connectionLabel(true, { health, exitVerified: true, systemProxy: true }), name)
+    assert.equal(connectionLabel(false,{health}),'未连接')
+  }
+})
 
 test('local API sends current session to the local API only', async t => {
   const origin = 'http://127.0.0.1:18080'
@@ -158,29 +165,19 @@ test('needsTakeoverWarning detects connected state without TUN or system proxy',
   assert.equal(needsTakeoverWarning({ connected: true, settings: { tunEnabled: false, systemProxyEnabled: true } }), false)
 })
 
-test('buildTakeoverPatch produces valid settings patches with default port 7897 fallback', () => {
-  assert.deepEqual(buildTakeoverPatch({ proxyEnabled: false, mixedPort: 0, httpPort: 0, socksPort: 0 }, 'systemProxy', true),
-    { tunEnabled: false, systemProxyEnabled: true, proxyEnabled: true, mixedPort: 7897 })
-  assert.deepEqual(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 7897 }, 'systemProxy', true),
-    { tunEnabled: false, systemProxyEnabled: true, mixedPort: 7898 })
-  assert.deepEqual(buildTakeoverPatch({ proxyEnabled: false, mixedPort: 0, httpPort: 0, socksPort: 0 }, 'tun', false),
-    { tunEnabled: false, systemProxyEnabled: true, proxyEnabled: true, mixedPort: 7897 })
-  assert.deepEqual(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 7897 }, 'tun', true),
-    { tunEnabled: true, systemProxyEnabled: false })
+test('one switch emits one intent, leaving listener selection to Go', () => {
+  for (const enabled of [false, true]) {
+    assert.deepEqual(buildTakeoverPatch('tun', enabled), { tunEnabled: enabled })
+    assert.deepEqual(buildTakeoverPatch('systemProxy', enabled), { systemProxyEnabled: enabled })
+  }
 })
 
-test('leaving TUN and selecting system proxy both install an HTTP-capable listener', () => {
-  const tun = { tunEnabled: true, systemProxyEnabled: false, proxyEnabled: true, httpPort: 8083, socksPort: 1080 }
-  for (const [kind, enable] of [['tun', false], ['systemProxy', true]]) {
-    const next = { ...tun, ...buildTakeoverPatch(tun, kind, enable) }
-    assert.equal(next.tunEnabled, false)
-    assert.equal(next.systemProxyEnabled, true)
-    assert.equal(next.httpPort, 8083)
-    assert.equal(next.mixedPort, undefined)
-  }
-  assert.deepEqual(buildTakeoverPatch({ ...tun, httpPort: 0, socksPort: 7897 }, 'tun', false),
-    { tunEnabled: false, systemProxyEnabled: true, mixedPort: 7898 })
-  assert.deepEqual(buildTakeoverPatch(tun, 'systemProxy', false), { systemProxyEnabled: false })
+test('reject ambiguous takeover and report verified scope', () => {
+  assert.throws(() => networkOptions(network({ tunEnabled:true, systemProxyEnabled:true })), /选择一种/)
+  const healthy = { health:'healthy', exitVerified:true, systemProxy:false, tun:false }
+  assert.equal(connectionLabel(true,healthy),'仅本地代理')
+  assert.equal(connectionLabel(true,{...healthy,tun:true,mode:'direct'}),'直连模式')
+  assert.equal(connectionLabel(true,{...healthy,label:'代理已让出'}),'代理已让出')
 })
 
 test('telemetry buffer enforces ring capacity, tracks timeouts and resets across sessions', () => {
@@ -291,9 +288,7 @@ test('model edge invariants: ports, socks-only shell, telemetry guards and bytes
   assert.throws(() => networkOptions(network({ mixedPort: '7897.5' })), /65535/)
   assert.throws(() => networkOptions(network({ proxyEnabled: true, tunEnabled: true, mixedPort: '' })), /至少填写一个/)
 
-  // buildTakeoverPatch: invalid kind and socksPort=65535 boundary
-  assert.throws(() => buildTakeoverPatch({}, 'other', true), /未知接管模式/)
-  assert.equal(buildTakeoverPatch({ proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 65535 }, 'systemProxy', true).mixedPort, 7897)
+  assert.throws(() => buildTakeoverPatch('other', true), /未知接管模式/)
 
   // proxyShellCommand: socks-only configuration emits only all_proxy
   const socksOnly = { proxyEnabled: true, mixedPort: 0, httpPort: 0, socksPort: 1080 }

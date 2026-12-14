@@ -45,10 +45,24 @@ func ownedWindow() windows.HWND {
 		appWindow.process = 0
 		return 0
 	}
-	appWindow.search = windowSearch{pid: appWindow.pid}
+	return findProcessWindow(appWindow.pid)
+}
+
+// appWindow must be locked while EnumWindows uses the callback scratch space.
+func findProcessWindow(pid uint32) windows.HWND {
+	appWindow.search = windowSearch{pid: pid}
 	_ = windows.EnumWindows(findWindow, nil)
 	return appWindow.search.found
 }
+func ActivateNativeWindow(pid uint32) {
+	appWindow.Lock()
+	defer appWindow.Unlock()
+	if wnd := findProcessWindow(pid); wnd != 0 {
+		user32.NewProc("ShowWindowAsync").Call(uintptr(wnd), 9)
+		user32.NewProc("SetForegroundWindow").Call(uintptr(wnd))
+	}
+}
+
 func closeAppWindow() {
 	appWindow.Lock()
 	defer appWindow.Unlock()

@@ -17,4 +17,8 @@ func sshBinary() (string, error) { return "", errors.New("SSH 中继需要 Windo
 
 func ownedSocket(net.Conn, uint32) bool { return false }
 
-func ownedDNS(int, uint32) bool { return false }
+func ownsListener(int, uint32) (bool, error) {
+	return false, errors.New("TCP 归属检查需要 Windows")
+}
+func readTCPListeners() ([]byte, error) { return nil, errors.New("TCP 归属检查需要 Windows") }
+func readUDPTable() ([]byte, error)     { return nil, errors.New("UDP 归属检查需要 Windows") }

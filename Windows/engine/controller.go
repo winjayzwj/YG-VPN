@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -361,43 +362,66 @@ func (e *Engine) sample(s *session) {
 		e.accountSample(s, *totals.DownloadTotal, *totals.UploadTotal, time.Now())
 	}
 }
-func (e *Engine) traffic(s *session) {
-	for s.ctx.Err() == nil {
-		resp, err := s.control.request(s.ctx, "GET", "/traffic", nil)
-		if err == nil {
-			dec := json.NewDecoder(resp.Body)
-			for {
-				var tick struct {
-					Up, Down           int64
-					UpTotal, DownTotal *int64
-				}
-				if dec.Decode(&tick) != nil {
-					break
-				}
-				if tick.UpTotal == nil || tick.DownTotal == nil {
-					// Some core versions expose only rates here. Account actual bytes via /connections.
-					e.sample(s)
-				} else {
-					s.sampleMu.Lock()
-					e.accountSample(s, *tick.DownTotal, *tick.UpTotal, time.Now())
-					s.sampleMu.Unlock()
-				}
-			}
-			resp.Body.Close()
+func (e *Engine) readTraffic(s *session, idle time.Duration) bool {
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	resp, err := s.control.request(ctx, "GET", "/traffic", nil)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	// ResponseHeaderTimeout doesn't cover a stalled streaming body.
+	timer := time.AfterFunc(idle, cancel)
+	defer timer.Stop()
+	dec := json.NewDecoder(resp.Body)
+	received := false
+	for {
+		var tick struct {
+			Up, Down           int64
+			UpTotal, DownTotal *int64
 		}
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-time.After(time.Second):
+		if dec.Decode(&tick) != nil || ctx.Err() != nil {
+			return received
+		}
+		timer.Reset(idle)
+		received = true
+		if tick.UpTotal == nil || tick.DownTotal == nil {
+			// Some core versions expose only rates here. Account actual bytes via /connections.
+			e.sample(s)
+		} else {
+			s.sampleMu.Lock()
+			e.accountSample(s, *tick.DownTotal, *tick.UpTotal, time.Now())
+			s.sampleMu.Unlock()
 		}
 	}
 }
+
+func (e *Engine) traffic(s *session) {
+	delay := time.Second
+	for s.ctx.Err() == nil {
+		if e.readTraffic(s, 10*time.Second) {
+			delay = time.Second
+		}
+		e.mu.Lock()
+		if e.active == s {
+			e.status.RXRate, e.status.TXRate = 0, 0
+		}
+		e.mu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(30*time.Second, delay*2)
+	}
+}
+
 func (e *Engine) monitor(s *session) {
 	go e.traffic(s)
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for {
-		e.probe(s)
+		e.requestProbe(s, probeRegular)
 		select {
 		case <-s.ctx.Done():
 			return
@@ -406,13 +430,240 @@ func (e *Engine) monitor(s *session) {
 	}
 }
 
-func (e *Engine) probe(s *session) {
-	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+type probeReason int
+
+const (
+	probeRegular probeReason = iota
+	probeSelection
+	probeNetwork
+)
+
+// NetworkChanged signals a known change when the caller has no path identity.
+func (e *Engine) NetworkChanged() { e.requestProbe(nil, probeNetwork) }
+
+// SetNetworkPath coalesces repeated notifications for the same opaque path ID.
+func (e *Engine) SetNetworkPath(pathID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.networkPath == pathID {
+		return
+	}
+	e.networkPath = pathID
+	if s := e.active; s != nil {
+		s.resetDNS = s.process != nil
+		// A new route has no history of failures. Unkeyed hints and duplicate
+		// snapshots still preserve the current failure window.
+		s.failedProbes = 0
+		s.firstFailure = time.Time{}
+		e.status.clearProbe("checking")
+		if s.probeDone == nil {
+			s.probeAfter = time.Time{}
+		}
+	}
+	e.requestProbeLocked(e.active, probeNetwork)
+}
+
+// SetNetworkAvailable pauses path checks only. A stopped session stays stopped.
+func (e *Engine) SetNetworkAvailable(available bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	unavailable := !available
+	if e.networkUnavailable == unavailable {
+		return
+	}
+	e.networkUnavailable = unavailable
+	s := e.active
+	if s == nil {
+		return
+	}
+	s.probeAfter = time.Time{}
+	if available {
+		s.resetDNS = s.process != nil
+		e.requestProbeLocked(s, probeNetwork)
+		return
+	}
+	// Missing routes and time asleep are not failures of the selected node.
+	s.failedProbes = 0
+	s.firstFailure = time.Time{}
+	e.status.clearProbe("network_unavailable")
+	if s.probeCancel != nil {
+		s.probeCancel()
+	}
+}
+
+func (e *Engine) requestProbe(s *session, reason probeReason) <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if reason == probeNetwork {
+		s = e.active
+	}
+	return e.requestProbeLocked(s, reason)
+}
+
+func (e *Engine) requestProbeLocked(s *session, reason probeReason) <-chan struct{} {
+	if s == nil || s != e.active || e.networkUnavailable || s.ctx.Err() != nil {
+		return nil
+	}
+	now := time.Now()
+	if reason != probeSelection && now.Before(s.probeAfter) {
+		return s.probeDone
+	}
+	switch reason {
+	case probeSelection:
+		e.status.clearProbe("checking")
+		s.probeAfter = time.Time{}
+		if s.probeCancel != nil {
+			s.probeCancel()
+		}
+	case probeNetwork:
+		if s.probePending {
+			return s.probeDone
+		}
+		// Don't slide the deadline or queue more than one check for the latest path.
+		e.status.clearProbe("checking")
+		s.probeAfter = now.Add(1500 * time.Millisecond)
+		s.probePending = s.probeCancel != nil
+	}
+	if s.probeDone == nil {
+		s.probeDone = make(chan struct{})
+		go e.runProbes(s)
+	}
+	return s.probeDone
+}
+
+// Invalidate only this controller's DNS answers. The Fake-IP pool still
+// maps live flows, and the OS resolver can be shared by other managers.
+func (s *session) flushResolver(ctx context.Context) bool {
+	limited, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	latency := -1
-	var ip string
-	var wg sync.WaitGroup
+	return s.control.json(limited, http.MethodPost, "/cache/dns/flush", nil, nil) == nil
+}
+
+func (e *Engine) runProbes(s *session) {
+	e.mu.Lock()
+	rechecked := false
+	for e.active == s && !e.networkUnavailable && s.ctx.Err() == nil {
+		ctx, cancel := context.WithCancel(s.ctx)
+		s.probeCancel = cancel
+		wait := time.Until(s.probeAfter)
+		e.mu.Unlock()
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(wait):
+			}
+		}
+		e.probeMu.Lock()
+		// Changes during the wait are covered by this request. Changes during
+		// I/O invalidate it even while the debounce timer is active.
+		e.mu.Lock()
+		path, resetDNS := e.networkPath, s.resetDNS
+		s.probePending = false
+		e.mu.Unlock()
+		var result pathResult
+		if resetDNS && !s.flushResolver(ctx) {
+			result = pathResult{reason: "cache_unconfirmed", checked: time.Now().UTC()}
+		} else {
+			result = probePath(ctx, s)
+		}
+		e.probeMu.Unlock()
+		e.mu.Lock()
+		canceled := ctx.Err() != nil
+		cancel()
+		if e.active != s {
+			break
+		}
+		if canceled || s.probePending || path != e.networkPath {
+			// Further unkeyed hints make the recheck inconclusive. Let the next
+			// tick try again instead of certifying stale data or looping forever.
+			if !canceled && rechecked && e.networkPath == path {
+				break
+			}
+			s.probePending, rechecked = false, true
+			continue
+		}
+		s.resetDNS = result.reason == "cache_unconfirmed"
+		if result.reason == "route_changed" && !rechecked {
+			e.status.clearProbe("checking")
+			rechecked = true
+			s.probeAfter = time.Now().Add(1500 * time.Millisecond)
+			continue
+		}
+		e.status.recordProbe(s, result)
+		if s.failedProbes >= 3 {
+			s.probeAfter = time.Now().Add(15 * time.Second)
+		}
+		break
+	}
+	close(s.probeDone)
+	s.probeDone, s.probeCancel = nil, nil
+	s.probePending = false
+	e.mu.Unlock()
+}
+
+func (st *Status) clearProbe(reason string) {
+	st.Health, st.ExitIP, st.LatencyMS, st.ExitVerified = HealthChecking, "", 0, false
+	st.Evidence = ProbeEvidence{NetworkAvailable: reason != "network_unavailable", Latency: "unknown", Exit: "unknown", DNS: "unknown", Reason: reason}
+}
+
+func (st *Status) recordProbe(s *session, result pathResult) {
+	latency, ip, checked := result.latency, result.ip, result.checked
+	if result.reason != "" {
+		st.clearProbe(result.reason)
+		st.Evidence.CheckedAt = checked
+		st.Health = HealthDegraded
+		if result.reason == "controller_unavailable" || result.reason == "cache_unconfirmed" {
+			st.Health = s.pathHealth(-1, "", checked)
+		} else {
+			// A deliberate direct choice or an indeterminate route is not
+			// evidence of a broken node and must not start a repair loop.
+			s.failedProbes = 0
+		}
+		return
+	}
+	st.clearProbe("probe_failed")
+	st.LatencyMS, st.ExitIP = latency, ip
+	st.Health = s.pathHealth(latency, ip, checked)
+	ev := &st.Evidence
+	ev.CheckedAt = checked
+	// Neither a controller delay nor proxied HTTPS independently verifies system DNS.
 	if s.primary != "" {
+		ev.Latency = "failed"
+		if latency > 0 {
+			ev.Latency, ev.Reason = "verified", "exit_unverified"
+		}
+	}
+	if s.probe != 0 {
+		ev.Exit = "failed"
+	}
+	if ip != "" {
+		st.LastVerifiedAt = checked
+		ev.Exit, ev.Reason = "verified", "exit_verified"
+	}
+}
+
+func (s *session) pathHealth(latency int, ip string, now time.Time) string {
+	if ip != "" || latency > 0 {
+		s.failedProbes = 0
+		if ip != "" {
+			return HealthHealthy
+		}
+		return HealthDegraded
+	}
+	if s.failedProbes == 0 {
+		s.firstFailure = now
+	}
+	s.failedProbes++
+	if s.failedProbes >= 3 && now.Sub(s.firstFailure) >= 45*time.Second {
+		return HealthUnreachable
+	}
+	return HealthDegraded
+}
+
+func measurePath(ctx context.Context, s *session) (int, string, time.Time) {
+	latency := -1
+	var wg sync.WaitGroup
+	if s.primary != "" && ctx.Err() == nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -421,21 +672,12 @@ func (e *Engine) probe(s *session) {
 			}
 		}()
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ip = probeExitIP(ctx, s)
-	}()
+	ip := probeExitIP(ctx, s)
+	checked := time.Now().UTC()
 	wg.Wait()
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if s == e.active {
-		e.status.LatencyMS = latency
-		if ip != "" {
-			e.status.ExitIP = ip
-		}
-	}
+	return latency, ip, checked
 }
+
 func (s *session) exitProbeClient() *http.Client {
 	if s.probe == 0 {
 		return nil
@@ -443,10 +685,9 @@ func (s *session) exitProbeClient() *http.Client {
 	s.probeClientOnce.Do(func() {
 		proxy, _ := url.Parse("http://" + loopback(s.probe))
 		transport := &http.Transport{
-			Proxy:               http.ProxyURL(proxy),
-			DialContext:         s.control.dialContext(),
-			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     60 * time.Second,
+			Proxy:             http.ProxyURL(proxy),
+			DialContext:       s.control.dialContext(),
+			DisableKeepAlives: true, // Verify a fresh path even if the previous group still has open connections.
 		}
 		s.probeClient.Store(&http.Client{
 			Transport:     transport,
@@ -461,27 +702,106 @@ func probeExitIP(ctx context.Context, s *session) string {
 	if client == nil {
 		return ""
 	}
-	for _, address := range []string{"https://www.cloudflare.com/cdn-cgi/trace", "https://api.ipify.org"} {
+	const trace = "https://www.cloudflare.com/cdn-cgi/trace"
+	for _, address := range []string{trace, "https://api.ipify.org"} {
+		if ctx.Err() != nil {
+			return ""
+		}
 		req, err := http.NewRequestWithContext(ctx, "GET", address, nil)
 		if err != nil {
 			return ""
 		}
+		req.Header.Set("Cache-Control", "no-cache")
 		resp, err := client.Do(req)
 		if err != nil {
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
 		resp.Body.Close()
-		if resp.StatusCode != 200 || readErr != nil {
+		if ctx.Err() != nil || resp.StatusCode != 200 || readErr != nil || len(raw) > 4096 {
 			continue
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-			if ip, err := netip.ParseAddr(strings.TrimSpace(strings.TrimPrefix(line, "ip="))); err == nil {
-				return ip.String()
-			}
+		if !freshExitHeaders(resp.Header, time.Now()) {
+			continue
+		}
+		value := strings.TrimSpace(string(raw))
+		if address == trace {
+			value = traceIP(value)
+		}
+		if ip, err := netip.ParseAddr(value); err == nil && ip.Zone() == "" && isExitIP(ip.Unmap()) {
+			return ip.Unmap().String()
 		}
 	}
 	return ""
+}
+
+func freshExitHeaders(h http.Header, now time.Time) bool {
+	if age := h.Values("Age"); len(age) > 1 || len(age) == 1 && age[0] != "0" {
+		return false
+	}
+	if dates := h.Values("Date"); len(dates) > 0 {
+		date, err := http.ParseTime(dates[0])
+		if len(dates) > 1 || err != nil || now.Sub(date) >= time.Minute || date.Sub(now) > time.Minute {
+			return false
+		}
+	}
+	if types := h.Values("Content-Type"); len(types) > 0 {
+		typ, _, err := mime.ParseMediaType(types[0])
+		if len(types) > 1 || err != nil || typ != "text/plain" {
+			return false
+		}
+	}
+	return true
+}
+
+func traceIP(body string) string {
+	var value string
+	for _, line := range strings.Split(body, "\n") {
+		key, v, ok := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
+		if !ok || key == "" {
+			return ""
+		}
+		switch key {
+		case "ip":
+			if value != "" || v == "" {
+				return ""
+			}
+			value = v
+		case "h":
+			if !strings.EqualFold(v, "www.cloudflare.com") {
+				return ""
+			}
+		case "visit_scheme":
+			if v != "https" {
+				return ""
+			}
+		}
+	}
+	return value
+}
+
+// GlobalUnicast also includes several reserved, test and documentation blocks.
+var syntheticRanges = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/29"), netip.MustParsePrefix("192.0.0.8/32"),
+	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"), netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("100::/64"), netip.MustParsePrefix("100:0:0:1::/64"),
+	netip.MustParsePrefix("2001:2::/48"), netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+
+func isExitIP(ip netip.Addr) bool {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	for _, r := range syntheticRanges {
+		if r.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // Mihomo's controller can become available even if an inbound listener failed.

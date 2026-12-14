@@ -22,8 +22,13 @@ import (
 	"ygvpn/windows/profiles"
 )
 
+const switchWindow = 75 * time.Second
+
 type desktop struct {
 	assetsDir      string
+	networkChanged chan struct{}
+	suspended      atomic.Bool
+	closing        atomic.Bool
 	mu             sync.Mutex
 	lib            library
 	libPath        string
@@ -78,7 +83,11 @@ func (d *desktop) raw(l library, id string) ([]byte, error) {
 	return nil, errors.New("请先选择可用的节点或订阅")
 }
 
-func (d *desktop) start(l library) error {
+func (d *desktop) start(l library) error { return d.startWithProxyConsent(l, false) }
+func (d *desktop) startWithProxyConsent(l library, explicit bool) error {
+	if d.closing.Load() {
+		return errors.New("客户端正在退出")
+	}
 	b, err := d.raw(l, l.Selected)
 	if err != nil {
 		return err
@@ -86,7 +95,7 @@ func (d *desktop) start(l library) error {
 	opts := l.Settings
 	opts.ProfileID = l.Selected
 	opts.ControlPlaneURL = d.account.ServerURL()
-	if err := d.engine.Start(b, opts); err != nil {
+	if err := d.engine.StartWithProxyConsent(b, opts, explicit); err != nil {
 		return err
 	}
 	d.billingID.Store(d.account.BillingIdentity())
@@ -96,15 +105,50 @@ func (d *desktop) start(l library) error {
 	return nil
 }
 
+func connectionLabel(st engine.Status, requested bool) string {
+	switch {
+	case !st.Running:
+		return "未连接"
+	case st.Evidence.Reason == "network_unavailable":
+		return "等待网络"
+	case st.Evidence.Reason == "direct_selection":
+		return "策略直连"
+	case st.Evidence.Reason == "route_unknown" || st.Evidence.Reason == "route_changed":
+		return "路径待确认"
+	case st.Health == engine.HealthUnreachable:
+		return "网络异常"
+	case st.Health == engine.HealthDegraded:
+		return "网络波动"
+	case !st.ExitVerified || st.Health != engine.HealthHealthy:
+		return "验证中"
+	case st.Mode == "direct":
+		return "直连模式"
+	case st.TUN || st.SystemProxy:
+		return "已连接"
+	case requested:
+		return "代理已让出"
+	default:
+		return "仅本地代理"
+	}
+}
+
+// Caller holds d.mu so preference and result describe the same session.
+func (d *desktop) connectionStatus() engine.Status {
+	st := d.engine.Status()
+	st.Label = connectionLabel(st, d.lib.Settings.SystemProxyEnabled)
+	return st
+}
+
 func (d *desktop) refreshTray() {
 	if d.tray == nil {
 		return
 	}
-	s := "未连接"
-	st := d.engine.Status()
-	active := st.Running
+	st := d.connectionStatus()
+	s, active := st.Label, st.Running
+	if !active && d.wantConnection && d.lib.AutoReconnect {
+		s = "等待重连"
+	}
 	if active {
-		s = "已连接"
 		for _, v := range d.list() {
 			if v.ID == d.lib.Selected {
 				s += " · " + v.Name
@@ -115,7 +159,7 @@ func (d *desktop) refreshTray() {
 	if ms := st.LatencyMS; active && d.lib.TrayLatency && ms > 0 {
 		s += fmt.Sprintf(" · %d ms", ms)
 	}
-	d.tray.SetStatus(s, active)
+	d.tray.SetStatus(s, active || d.wantConnection && d.lib.AutoReconnect)
 }
 
 func (d *desktop) localProxyURL() string {
@@ -137,6 +181,9 @@ func (d *desktop) reconcile() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer d.refreshTray()
+	if d.closing.Load() {
+		return
+	}
 	b, err := d.raw(d.lib, d.lib.Selected)
 	isAccountSource := strings.HasPrefix(d.lib.Selected, "node:") || strings.HasPrefix(d.lib.Selected, "cloud:")
 	if owner, ok := d.billingID.Load().(string); ok && owner != "" && isAccountSource && owner != d.account.BillingIdentity() {
@@ -199,13 +246,16 @@ func (d *desktop) notify(title string, err error) {
 
 // apply updates both the running connection and the saved selection, rolling back on failure.
 func (d *desktop) apply(next library, reconnect bool) error {
+	return d.applyChange(next, reconnect, false)
+}
+func (d *desktop) applyChange(next library, reconnect, explicit bool) error {
 	previous := d.lib
 	old := d.engine.Status()
 	wasActive := old.Running && reconnect
-	verifiedPrevious := wasActive && (old.LatencyMS > 0 || old.ExitIP != "")
+	verifiedPrevious := wasActive && old.ExitVerified
 	if wasActive {
 		if _, err := d.raw(next, next.Selected); err == nil {
-			if err := d.start(next); err != nil {
+			if err := d.startWithProxyConsent(next, explicit); err != nil {
 				if current := d.engine.Status(); current.Running && current.StartedAt.Equal(old.StartedAt) {
 					return err
 				}
@@ -236,7 +286,7 @@ func (d *desktop) apply(next library, reconnect bool) error {
 		d.fallbackID = ""
 		if verifiedPrevious && next.Selected != "" {
 			d.fallbackID = previous.Selected
-			d.switchDeadline = time.Now().Add(75 * time.Second)
+			d.switchDeadline = time.Now().Add(switchWindow)
 		}
 	}
 	d.lib = next
@@ -517,7 +567,8 @@ func (d *desktop) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		reply(w, map[string]any{"sources": d.list(), "selected": d.lib.Selected, "settings": d.lib.Settings, "connected": d.engine.Status().Running, "autoSyncOnLaunch": d.lib.AutoSyncOnLaunch, "connectOnLaunch": d.lib.ConnectOnLaunch, "autoReconnect": d.lib.AutoReconnect, "trayLatency": d.lib.TrayLatency, "autostart": platform.GetAutostart(), "update": d.updater.info(), "version": version, "traffic": d.engine.Status()}, nil)
+		st := d.connectionStatus()
+		reply(w, map[string]any{"wanted": d.wantConnection, "sources": d.list(), "selected": d.lib.Selected, "settings": d.lib.Settings, "connected": st.Running, "autoSyncOnLaunch": d.lib.AutoSyncOnLaunch, "connectOnLaunch": d.lib.ConnectOnLaunch, "autoReconnect": d.lib.AutoReconnect, "trayLatency": d.lib.TrayLatency, "autostart": platform.GetAutostart(), "update": d.updater.info(), "version": version, "traffic": st}, nil)
 	})
 	mux.HandleFunc("POST /api/source/{action}", func(w http.ResponseWriter, r *http.Request) {
 		var p sourceInput
@@ -538,28 +589,27 @@ func (d *desktop) register(mux *http.ServeMux) {
 		reply(w, result, err)
 	})
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		next := d.lib
-		next.Settings.Rules = slices.Clone(next.Settings.Rules)
-		next.Settings.PolicyRules = slices.Clone(next.Settings.PolicyRules)
-		if err := decode(r, &next.Settings); err != nil {
-			reply(w, nil, err)
-			return
-		}
-		err := validateOptions(next.Settings)
-		if err == nil {
-			err = d.apply(next, true)
-		}
-		d.refreshTray()
-		reply(w, nil, err)
+		reply(w, nil, d.settings(r))
 	})
 	mux.HandleFunc("POST /api/preferences", func(w http.ResponseWriter, r *http.Request) {
-		var p struct{ AutoSyncOnLaunch, ConnectOnLaunch, AutoReconnect, TrayLatency *bool }
+		var p struct {
+			AutoSyncOnLaunch, ConnectOnLaunch, AutoReconnect, TrayLatency *bool
+			Appearance                                                    *string
+		}
 		err := decode(r, &p)
 		if err == nil {
 			d.mu.Lock()
 			next := d.lib
+			if p.Appearance != nil {
+				switch *p.Appearance {
+				case "system", "light", "dark":
+					next.Appearance = *p.Appearance
+				default:
+					d.mu.Unlock()
+					reply(w, nil, errors.New("无效的外观设置"))
+					return
+				}
+			}
 			if p.AutoSyncOnLaunch != nil {
 				next.AutoSyncOnLaunch = *p.AutoSyncOnLaunch
 			}
@@ -613,6 +663,9 @@ func (d *desktop) connect(enable bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer d.refreshTray()
+	if d.closing.Load() {
+		return errors.New("客户端正在退出")
+	}
 	if enable {
 		if !d.engine.Status().Running {
 			if err := d.start(d.lib); err != nil {
@@ -640,6 +693,12 @@ func validateOptions(o profiles.Options) error {
 }
 
 func newDesktop(dir, assets string, quit context.CancelFunc) (*desktop, error) {
+	// Only the primary instance enters here. A corrupt library or account
+	// after power loss must not prevent recovery of a dead system proxy.
+	lease, err := platform.RecoverStartupProxy()
+	if err != nil {
+		return nil, fmt.Errorf("恢复上次运行的系统代理: %w", err)
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -652,11 +711,11 @@ func newDesktop(dir, assets string, quit context.CancelFunc) (*desktop, error) {
 	if err != nil {
 		return nil, err
 	}
-	e, err := engine.New(dir, assets)
+	e, err := engine.New(dir, assets, lease)
 	if err != nil {
 		return nil, err
 	}
-	d := &desktop{assetsDir: assets, lib: lib, libPath: path, persist: saveLibrary, account: a, engine: e, quit: quit}
+	d := &desktop{assetsDir: assets, networkChanged: make(chan struct{}, 1), lib: lib, libPath: path, persist: saveLibrary, account: a, engine: e, quit: quit}
 	a.SetLocalProxyProvider(d.localProxyURL)
 	d.updater.setLocalProxyProvider(d.localProxyURL)
 	return d, nil

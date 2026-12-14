@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"runtime"
@@ -28,30 +29,53 @@ type optionList struct {
 	Count, Error uint32
 	Options      *internetOption
 }
-type winProxy struct {
-	key   registry.Key
-	owner string
-}
-type ownedReceipt struct {
-	proxyReceipt
-	Owner string
-}
+type winProxy struct{ key registry.Key }
 
-func (p winProxy) snapshot() (proxyState, error) {
-	opts := [2]internetOption{{ID: 10}, {ID: 2}} // FLAGS_UI includes user WPAD preference, SERVER.
+func queryProxyOptions(opts *[2]internetOption) error {
 	list := optionList{Count: 2, Options: &opts[0]}
 	list.Size = uint32(unsafe.Sizeof(list))
 	size := list.Size
 	ok, _, e := wininet.NewProc("InternetQueryOptionW").Call(0, 75, uintptr(unsafe.Pointer(&list)), uintptr(unsafe.Pointer(&size)))
+	runtime.KeepAlive(opts)
 	if ok == 0 {
-		return proxyState{}, winerr("read LAN proxy", e)
+		return winerr("read LAN proxy", e)
 	}
-	server := ""
-	if ptr := opts[1].strPtr(); ptr != nil {
-		defer kernel.NewProc("GlobalFree").Call(uintptr(unsafe.Pointer(ptr)))
-		server = windows.UTF16PtrToString(ptr)
+	return nil
+}
+
+func (o *internetOption) takeString() string {
+	ptr := o.strPtr()
+	if ptr == nil {
+		return ""
 	}
-	return proxyState{Flags: uint32(opts[0].Value[0]), Server: server}, nil
+	defer kernel.NewProc("GlobalFree").Call(uintptr(unsafe.Pointer(ptr)))
+	return windows.UTF16PtrToString(ptr)
+}
+
+func (p winProxy) snapshot() (proxyState, error) {
+	opts := [2]internetOption{{ID: 10}, {ID: 2}} // FLAGS_UI and SERVER.
+	if err := queryProxyOptions(&opts); err != nil {
+		return proxyState{}, err
+	}
+	return proxyState{Flags: uint32(opts[0].Value[0]), Server: opts[1].takeString()}, nil
+}
+
+// These fields belong to the user or another manager. Read only on
+// acquisition, never pass either of them to InternetSetOption.
+func (winProxy) policyHash() ([32]byte, error) {
+	opts := [2]internetOption{{ID: 3}, {ID: 4}} // PROXY_BYPASS and AUTOCONFIG_URL.
+	if err := queryProxyOptions(&opts); err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256([]byte(opts[0].takeString() + "\x00" + opts[1].takeString())), nil
+}
+
+func ProxyActive(endpoint string) (bool, error) {
+	current, err := (winProxy{}).snapshot()
+	if err != nil {
+		return false, err
+	}
+	return current.active(endpoint)
 }
 func (p winProxy) set(state proxyState) error {
 	server, e := syscall.UTF16PtrFromString(state.Server)
@@ -101,7 +125,7 @@ func (p winProxy) save(r *proxyReceipt) error {
 		e = p.key.DeleteValue("ProxyReceiptV1")
 	} else {
 		var b []byte
-		b, e = json.Marshal(ownedReceipt{*r, p.owner})
+		b, e = json.Marshal(r)
 		if e == nil {
 			e = p.key.SetBinaryValue("ProxyReceiptV1", b)
 		}
@@ -114,18 +138,47 @@ func (p winProxy) save(r *proxyReceipt) error {
 	}
 	return nil
 }
-func ApplyProxy(endpoint string, ownedIPv4Ports ...int) error {
+func CaptureProxyConsent() *ProxyConsent { return captureProxyConsent(winProxy{}) }
+
+// An enabled but temporarily idle manual proxy must not be taken over
+// implicitly by binding our own listener at its address.
+func SystemProxyPorts() ([]int, error) {
+	current, err := (winProxy{}).snapshot()
+	if err != nil {
+		return nil, errors.New("无法检查 Windows 代理端口，已停止启动")
+	}
+	return current.localPorts(), nil
+}
+
+func (l *ProxyLease) Apply(endpoint string, consent *ProxyConsent, ownedIPv4Ports ...int) error {
 	if !validEndpoint(endpoint) {
 		return errors.New("system proxy must be a loopback IP and port")
 	}
-	owner, err := ensureProxyWatchdog()
-	if err != nil {
-		return err
-	}
-	return updateProxy(endpoint, owner, "", ownedIPv4Ports...)
+	return withProxyStore(proxyWriteAccess, true, func(s winProxy) error {
+		return l.applyWatched(s, &proxyWatch, startProxyGuard, endpoint, consent, ownedIPv4Ports)
+	})
 }
-func RestoreProxy() error { return updateProxy("", "", "") }
-func updateProxy(endpoint, owner, onlyOwner string, ownedIPv4Ports ...int) error {
+
+const proxyWriteAccess = registry.QUERY_VALUE | registry.SET_VALUE
+
+// Startup and idle recovery can outlive the old owner. An existing lease or
+// watchdog must not release a later desktop's receipt.
+func RecoverStartupProxy() (ProxyLease, error) {
+	var lease ProxyLease
+	err := withProxyStore(proxyWriteAccess, false, func(s winProxy) error { return lease.change(s, "", false) })
+	return lease, err
+}
+func RestoreProxy() error { return (*ProxyLease)(nil).Restore() }
+func (l *ProxyLease) Restore() error {
+	return withProxyStore(proxyWriteAccess, false, func(s winProxy) error {
+		if l != nil && l.owner == "" {
+			return nil
+		}
+		return l.change(s, "", false)
+	})
+}
+
+func withProxyStore(access uint32, create bool, op func(winProxy) error) error {
 	sid, e := userSID()
 	if e != nil {
 		return e
@@ -147,33 +200,17 @@ func updateProxy(endpoint, owner, onlyOwner string, ownedIPv4Ports ...int) error
 	defer windows.ReleaseMutex(lock)
 	const path = `Software\YG VPN\Desktop`
 	var k registry.Key
-	if endpoint == "" {
-		k, e = registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE|registry.SET_VALUE)
-		if errors.Is(e, registry.ErrNotExist) {
+	if create {
+		k, _, e = registry.CreateKey(registry.CURRENT_USER, path, access)
+	} else {
+		k, e = registry.OpenKey(registry.CURRENT_USER, path, access)
+		if errors.Is(e, registry.ErrNotExist) && access == proxyWriteAccess {
 			return nil
 		}
-	} else {
-		k, _, e = registry.CreateKey(registry.CURRENT_USER, path, registry.QUERY_VALUE|registry.SET_VALUE)
 	}
 	if e != nil {
 		return e
 	}
 	defer k.Close()
-	if onlyOwner != "" {
-		raw, _, err := k.GetBinaryValue("ProxyReceiptV1")
-		if errors.Is(err, registry.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		var r ownedReceipt
-		if err = json.Unmarshal(raw, &r); err != nil {
-			return err
-		}
-		if r.Owner != onlyOwner {
-			return nil
-		}
-	}
-	return changeProxy(winProxy{k, owner}, endpoint, ownedIPv4Ports...)
+	return op(winProxy{key: k})
 }

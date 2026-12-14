@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,7 +79,9 @@ func (tunService) Execute(args []string, requests <-chan svc.ChangeRequest, stat
 			case svc.Stop, svc.Shutdown:
 				status <- svc.Status{State: svc.StopPending, WaitHint: 10000}
 				cancel()
-				<-done
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					return true, 1
+				}
 				return false, 0
 			}
 		}
@@ -116,10 +117,10 @@ func serveTUN(ctx context.Context, h windows.Handle, pid uint32, desktop windows
 		}
 		reload := false
 		e = runSession(ctx, h, &reload)
-		if e != nil || !reload {
+		if !reload {
 			return e
 		}
-		if e = windows.DisconnectNamedPipe(h); e != nil {
+		if e = windows.DisconnectNamedPipe(h); e != nil && !errors.Is(e, windows.ERROR_PIPE_NOT_CONNECTED) {
 			return e
 		}
 		// Permit a settings-driven restart by the same still-living desktop only.
@@ -127,13 +128,25 @@ func serveTUN(ctx context.Context, h windows.Handle, pid uint32, desktop windows
 	}
 	return nil
 }
+
+// A canceled handshake closes the pipe before its error reply. The next
+// connection still goes through the original process-handle and PID checks.
+func peerClosed(err error) bool {
+	return errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED)
+}
+
 func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error) {
 	// Give the client time to read the terminal reply before closing the server end.
 	defer func() {
 		if err != nil {
-			_ = writePipe(h, []byte(strings.ReplaceAll(err.Error(), "\n", " ")+"\n"))
+			if sent := writePipe(h, []byte(strings.ReplaceAll(err.Error(), "\n", " ")+"\n")); sent != nil && !peerClosed(sent) {
+				*reload = false
+			}
 		} else if *reload {
 			err = writePipe(h, []byte("STOPPED\n"))
+			if err != nil {
+				*reload = false
+			}
 		}
 		end := time.Now().Add(time.Second)
 		for ctx.Err() == nil && time.Now().Before(end) {
@@ -173,23 +186,53 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 	if e = privateRunDir(dir); e != nil {
 		return e
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	defer func() {
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			*reload = false
+			err = errors.Join(err, removeErr)
+		}
+	}()
 	cfg := filepath.Join(dir, "config.json")
 	if e = os.WriteFile(cfg, data, 0600); e != nil {
 		return e
 	}
-	if tunActive() {
-		return errors.New("TUN adapter already active")
+	previous, err := readTUNLink()
+	if err != nil {
+		return err
+	}
+	if clear, err := tunReleased(previous.luid, previous); err != nil || !clear {
+		return errors.Join(errors.New("existing TUN adapter or routes still active"), err)
 	}
 	child, e := launchTUNCore(filepath.Join(root, "assets", "mihomo.exe"), dir, cfg)
 	if e != nil {
 		return e
 	}
-	// Registered before child.close() so LIFO teardown stops TUN first, then flushes stale Fake-IP DNS entries.
-	defer func() { _ = FlushDNSCache() }()
-	defer child.close()
+	// STOPPED means process, routes and resolver cleanup all completed.
+	var owner uint64
+	defer func() {
+		closeErr := child.close()
+		downErr := waitTUNDown(owner)
+		cleanup := errors.Join(closeErr, downErr, FlushDNSCache())
+		// Only the same authenticated, living desktop may roll back to
+		// another line, and only after successful cleanup.
+		*reload = *reload && cleanup == nil && ctx.Err() == nil
+		err = errors.Join(err, cleanup)
+	}()
+	*reload = true
 	timeout := time.Now().Add(12 * time.Second)
-	for !tunActive() {
+	targets := req.routeSamples()
+	for {
+		link, lookupErr := readTUNLink()
+		if lookupErr != nil {
+			return lookupErr
+		}
+		// A driver can leave routes behind before OperStatusUp.
+		if owner == 0 && link.luid != 0 {
+			owner = link.luid
+		}
+		if link.ready(owner, targets, bestTUNRoute) && link.probe(ctx, bestTUNRoute, probeGateway) {
+			break
+		}
 		if e = child.alive(); e != nil {
 			return e
 		}
@@ -197,7 +240,7 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 			return e
 		}
 		if time.Now().After(timeout) {
-			return errors.New("TUN adapter did not become ready")
+			return errors.New("TUN adapter, route or local DNS probe did not become ready")
 		}
 		select {
 		case <-ctx.Done():
@@ -205,16 +248,33 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+	if e = child.alive(); e != nil {
+		return e
+	}
+	nextCheck := time.Now().Add(5 * time.Second)
+	var failures tunnelFailures
+	*reload = false
 	if e = writePipe(h, []byte("READY\n")); e != nil {
 		return e
 	}
+	poll := time.NewTicker(80 * time.Millisecond)
+	defer poll.Stop()
 	for {
 		if e = child.alive(); e != nil {
+			*reload = true
 			return e
+		}
+		if time.Now().After(nextCheck) {
+			link, lookupErr := readTUNLink()
+			if failures.failed(lookupErr == nil && link.ready(owner, targets, bestTUNRoute) && link.probe(ctx, bestTUNRoute, probeGateway)) {
+				*reload = true
+				return errors.New("TUN interface, routes or local DNS probe no longer verified")
+			}
+			nextCheck = time.Now().Add(5 * time.Second)
 		}
 		b, e := readPipe(h)
 		if e != nil {
-			if errors.Is(e, windows.ERROR_BROKEN_PIPE) || errors.Is(e, windows.ERROR_NO_DATA) {
+			if peerClosed(e) {
 				return nil
 			}
 			return e
@@ -223,31 +283,15 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 			if !bytes.Equal(b, []byte("STOP\n")) {
 				return errors.New("invalid TUN command")
 			}
-			child.close()
-			end := time.Now().Add(3 * time.Second)
-			for tunActive() && time.Now().Before(end) {
-				time.Sleep(50 * time.Millisecond)
-			}
-			if tunActive() {
-				return errors.New("TUN core exited but adapter is still active")
-			}
 			*reload = true
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(80 * time.Millisecond):
+		case <-poll.C:
 		}
 	}
-}
-func tunActive() bool {
-	i, e := net.InterfaceByName(tunDevice)
-	if e != nil || i.Flags&net.FlagUp == 0 {
-		return false
-	}
-	a, e := i.Addrs()
-	return e == nil && len(a) > 0
 }
 func trustedOwner(s *windows.SID) bool {
 	return s != nil && (s.IsWellKnown(windows.WinLocalSystemSid) || s.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||

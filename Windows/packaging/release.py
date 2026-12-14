@@ -11,6 +11,8 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+
+import netcore
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parent
@@ -20,17 +22,17 @@ CACHE = WIN / ".cache"
 DOWNLOAD = CACHE / "downloads"
 TOOLS = CACHE / "tools"
 NSIS = TOOLS / "makensis/3.13"
-COMMIT = "0455d0d28c4526937380505153e65a843d8612e8"
-RELEASE = "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/"
+COMMIT = netcore.REVISION
 BOTTLE = "02605964f5fb05003331867c10cf89dbfa0bf4eeeca7ee397787a4d8084837ac"
 PINS = {
-    "amd64.zip": (RELEASE + "mihomo-windows-amd64-v1-v1.19.34.zip", "703e325bfeee582f874b06d054eaae55ab7c194645d1835411685aafa85da5ea"),
-    "arm64.zip": (RELEASE + "mihomo-windows-arm64-v1.19.34.zip", "076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554"),
     "wintun.zip": ("https://www.wintun.net/builds/wintun-0.14.1.zip", "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"),
-    "mihomo-source.zip": ("https://codeload.github.com/MetaCubeX/mihomo/zip/" + COMMIT, "186e8fe5efccedeb01a0545fc27eff152ec196d70a9ecc030d5d06f105d3cab9"),
+    "mihomo-source.zip": ("https://codeload.github.com/MetaCubeX/mihomo/zip/" + COMMIT, netcore.ARCHIVE_SHA),
     "makensis.tar.gz": ("https://ghcr.io/v2/homebrew/core/makensis/blobs/sha256:" + BOTTLE, BOTTLE),
 }
 MACHINE = {"amd64": 0x8664, "arm64": 0xaa64}
+RUST_TARGET = {"amd64": "x86_64-pc-windows-gnullvm", "arm64": "aarch64-pc-windows-gnullvm"}
+GPUI = WIN / "gpui"
+CARGO_HOME = CACHE / "cargo"
 
 
 def digest(path):
@@ -64,13 +66,104 @@ def extract(archive, member, dest):
         shutil.copyfileobj(src, dst)
 
 
-def check_pe(path, arch):
+def check_pe(path, arch, *, desktop=False):
     data = path.read_bytes()
     if len(data) < 64 or data[:2] != b"MZ":
         raise SystemExit(f"Invalid {arch} PE: {path.name}")
     offset = struct.unpack_from("<I", data, 60)[0]
-    if offset + 6 > len(data) or data[offset:offset+4] != b"PE\0\0" or struct.unpack_from("<H", data, offset+4)[0] != MACHINE[arch]:
+    if offset < 64 or offset + 24 > len(data) or data[offset:offset+4] != b"PE\0\0":
         raise SystemExit(f"Invalid {arch} PE: {path.name}")
+    machine, sections, optional, flags = struct.unpack_from("<HH12xHH", data, offset + 4)
+    header = offset + 24
+    if (machine != MACHINE[arch] or not sections or optional < 112 or
+            header + optional + sections * 40 > len(data) or
+            struct.unpack_from("<H", data, header)[0] != 0x20b):
+        raise SystemExit(f"Invalid {arch} PE32+: {path.name}")
+    if desktop:
+        # gpui-pre-windows registers this UTF-16 class. Reject unrelated same-CPU executables.
+        if (flags & 0x2002 != 0x0002 or struct.unpack_from("<H", data, header + 68)[0] != 2 or
+                "Zed::Window\0".encode("utf-16le") not in data):
+            raise SystemExit(f"Expected a GPUI Windows GUI executable: {path.name}")
+        for i in range(sections):
+            size, start = struct.unpack_from("<II", data, header + optional + i * 40 + 16)
+            if size and start + size > len(data):
+                raise SystemExit(f"Truncated PE section: {path.name}")
+
+
+def rust_notices(target, sha, dest):
+    lock = GPUI / "Cargo.lock"
+    if not lock.is_file() or lock.resolve() != lock:
+        raise SystemExit(f"Missing or redirected Rust lockfile: {lock}")
+    lock_sha = digest(lock)
+    meta = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--frozen", "--format-version", "1", "--filter-platform", target],
+        cwd=GPUI, env=dict(os.environ, CARGO_HOME=str(CARGO_HOME), CARGO_TARGET_DIR=str(CACHE / "target"))))
+    packages = {p["id"]: p for p in meta["packages"]}
+    root = packages.pop(meta["resolve"]["root"], None)
+    if (not root or root["name"] != "yg-desktop" or Path(root["manifest_path"]) != GPUI / "Cargo.toml" or
+            digest(lock) != lock_sha):
+        raise SystemExit("Unexpected Rust package or Cargo.lock changed during packaging")
+    lines = [f"yg-desktop.exe SHA-256: {sha}", f"Target: {target}", f"Cargo.lock SHA-256: {lock_sha}",
+             "Cargo dependency graph (includes build dependencies). Crate sources are linked below.",
+             "The default macOS cross build adapts gpui-pre-d3d11 for runtime shader compilation."]
+    required = {"gpui-pre-windows", "gpui-kit-assets"}
+    notice_name = re.compile(r"(?:LICEN[CS]E|COPYING|NOTICES?|UNLICENSE|COPYRIGHT)(?:[-_][\w.-]+)?(?:\.(?:txt|md|rst))?", re.I)
+    missing = []
+    for node in sorted(meta["resolve"]["nodes"], key=lambda n: n["id"]):
+        if node["id"] == root["id"]:
+            continue
+        p = packages[node["id"]]
+        name, version = p["name"], p["version"]
+        crate = f"{name}-{version}"
+        base = Path(p["manifest_path"]).parent
+        if (p["source"] != "registry+https://github.com/rust-lang/crates.io-index" or
+                base.parent.parent != CARGO_HOME / "registry/src" or base.name != crate or base.resolve() != base):
+            raise SystemExit(f"Unexpected Rust dependency source: {crate}")
+        required.discard(name)
+        lines += ["", f"{name} {version} | {p['license'] or 'see notices'}",
+                  f"https://crates.io/crates/{name}/{version}"]
+        legal = {f for f in base.rglob("*") if notice_name.fullmatch(f.name) and f.is_file()}
+        if p["license_file"]:
+            legal.add(base / p["license_file"])
+        if name == "gpui-kit-assets":
+            legal.add(base / "LICENSE-LUCIDE")
+        if not legal:
+            if not p["license"]:
+                raise SystemExit(f"No Rust license metadata or notice for {crate}")
+            missing.append(crate)
+            lines.append("License declaration only. Check upstream notices before distribution.")
+        for notice in sorted(legal):
+            if not notice.is_relative_to(base) or notice.resolve() != notice or not notice.is_file():
+                raise SystemExit(f"Invalid Rust notice path for {crate}")
+            lines += [f"--- {notice.relative_to(base)} ---", notice.read_text(encoding="utf-8")]
+    if required:
+        raise SystemExit("Missing GPUI dependencies: " + ", ".join(sorted(required)))
+    if missing:
+        print("Review Rust crates with license metadata only:", ", ".join(missing), flush=True)
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def stage_desktop(arch, payload):
+    target = RUST_TARGET[arch]
+    source = CACHE / "target" / target / "release/yg-desktop.exe"
+    if not source.is_file() or source.resolve() != source:
+        raise SystemExit(f"Missing or redirected GPUI release binary: {source}")
+    # A copied release may have no Cargo dep-info. Never accept one pointing at a different build.
+    deps = source.with_suffix(".d")
+    if deps.is_symlink():
+        raise SystemExit(f"Redirected GPUI dep-info: {deps}")
+    if deps.exists():
+        record = deps.read_text(encoding="utf-8").replace("\\ ", " ").partition("\n")[0]
+        if not record.startswith(f"{source}: ") or f" {GPUI / 'src/main.rs'} " not in record + " ":
+            raise SystemExit(f"Unexpected GPUI build input or output: {deps}")
+    dest = payload / source.name
+    sha = digest(source)
+    shutil.copyfile(source, dest)
+    check_pe(dest, arch, desktop=True)
+    if digest(dest) != sha:
+        raise SystemExit(f"GPUI binary changed while staging: {source}")
+    rust_notices(target, sha, payload / "assets/licenses/Rust.txt")
+    print(sha, f"{target}/release/{source.name}", flush=True)
 
 
 def input_files(arch, payload):
@@ -89,14 +182,11 @@ def input_files(arch, payload):
     for file in ["YG-VPN.ico", "NOTICE.txt"]:
         shutil.copyfile(PKG / file, assets / file)
     shutil.copyfile(PKG / "maintenance.ps1", payload / "maintenance.ps1")
-    with zipfile.ZipFile(DOWNLOAD / (arch + ".zip")) as z:
-        members = z.namelist()
-        if len(members) != 1 or not re.fullmatch(r"mihomo-windows-[\w-]+\.exe", members[0]):
-            raise SystemExit("Unexpected Mihomo archive layout")
-    extract(arch + ".zip", members[0], assets / "mihomo.exe")
+    netcore.build(CACHE, "windows", arch, assets / "mihomo.exe")
     extract("wintun.zip", f"wintun/bin/{arch}/wintun.dll", assets / "wintun.dll")
     extract("wintun.zip", "wintun/LICENSE.txt", assets / "licenses/Wintun.txt")
     extract("mihomo-source.zip", f"mihomo-{COMMIT}/LICENSE", assets / "licenses/Mihomo.txt")
+    shutil.copyfile(PKG / "netcore.py", assets / "licenses/netcore.py.txt")
     for name in ["mihomo.exe", "wintun.dll"]:
         check_pe(assets / name, arch)
 
@@ -106,10 +196,11 @@ def build(version, arch):
     out.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="package-", dir=CACHE) as temp:
         tmp = Path(temp)
-        src = tmp / "src"
-        shutil.copytree(WIN, src, ignore=shutil.ignore_patterns(".cache", "dist", "packaging", "*.syso", "*.exe", ".git"))
         payload = tmp / "payload"
         input_files(arch, payload)
+        stage_desktop(arch, payload)
+        src = tmp / "src"
+        shutil.copytree(WIN, src, ignore=shutil.ignore_patterns(".cache", "dist", "packaging", "gpui", "docs", "*.syso", "*.exe", ".git"))
         env = dict(os.environ, CGO_ENABLED="0", GOOS="windows", GOARCH=arch, GOWORK="off",
                    GOPATH=str(CACHE / "go-path"), GOENV="off", GOFLAGS="", GOPROXY="off", GOMODCACHE=str(CACHE / "go-mod"), GOTOOLCHAIN="local", GOCACHE=str(CACHE / "go-build"))
         subprocess.run(["go", "mod", "download"], cwd=src, env=env, check=True)
@@ -259,8 +350,7 @@ def main():
         if args.action == "package":
             build(args.version, arch)
         else:
-            with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
-                input_files(arch, Path(tmp))
+            netcore.build(CACHE, "windows", arch, None, prepare=True)
             print(f"verified {arch} inputs")
     if args.action == "package" and args.arch == "all":
         write_channel(args.version, args.notes, args.force_update)

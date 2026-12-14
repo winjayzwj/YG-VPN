@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"ygvpn/windows/platform"
@@ -143,9 +144,10 @@ func run() error {
 		return nil
 	}
 	defer release()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	d, err := newDesktop(dir, filepath.Join(filepath.Dir(exe), "assets"), cancel)
+	var exit shutdown
+	d, err := newDesktop(dir, filepath.Join(filepath.Dir(exe), "assets"), func() { exit.begin(nil) })
 	if err != nil {
 		return err
 	}
@@ -171,28 +173,16 @@ func run() error {
 	defer os.Remove(infoPath)
 	mux := http.NewServeMux()
 	d.register(mux)
-	server := http.Server{Handler: localHandler(v.Host, v.Token, mux), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}
-	tray, err := platform.StartTray(platform.TrayActions{Show: queueShow, Connect: func() {
-		d.mu.Lock()
-		tun := d.lib.Settings.TunEnabled
-		d.mu.Unlock()
-		if tun {
-			if err := platform.RequestTUNElevation(); err != nil {
-				d.notify("TUN 授权失败", err)
-				return
-			}
-		}
-		d.notify("连接失败", d.connect(true))
-	}, Disconnect: func() { d.notify("断开失败", d.connect(false)) }, Quit: cancel})
-	if err != nil {
-		return err
+	server := http.Server{
+		Handler:           localHandler(v.Host, v.Token, d.whileRunning(mux)),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16384,
 	}
-	defer tray.Close()
-	d.mu.Lock()
-	d.tray = tray
-	d.mu.Unlock()
 	d.engine.SetStatsCallback(func(id string, rx, tx int64) { owner, _ := d.billingID.Load().(string); d.usage.add(owner, id, rx, tx) })
 	resume := len(os.Args) == 1 && (d.lib.ConnectOnLaunch || d.lib.Resume)
+	d.wantConnection = resume && d.lib.Selected != ""
 	if d.lib.Resume {
 		next := d.lib
 		next.Resume = false
@@ -200,58 +190,78 @@ func run() error {
 			return err
 		}
 	}
-	d.account.SetOnSourcesChanged(d.reconcile)
-	defer d.account.SetOnSourcesChanged(nil)
-	d.reconcile()
-	if len(os.Args) == 2 {
+	exit = shutdown{closing: &d.closing, cancel: cancel, stop: d.stopConnection, stopped: make(chan struct{})}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		select {
+		case <-signals:
+			d.quit()
+		case <-ctx.Done():
+		}
+	}()
+
+	actions := d.trayActions(queueShow, platform.RequestTUNElevation)
+	actions.Stopped = exit.stopped
+	d.mu.Lock()
+	tray, err := platform.StartTray(actions)
+	d.tray = tray
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer tray.Close()
+	unsubscribe, watchErr := platform.WatchNetwork(d.signalNetwork)
+	d.notify("网络变更监听不可用，保留定时检查", watchErr)
+	reconcile := d.guardAction(d.reconcile)
+	d.account.SetOnSourcesChanged(reconcile)
+	reconcile()
+	if len(os.Args) == 2 && !d.closing.Load() {
 		d.notify("导入配置", d.openFile(ctx, os.Args[1]))
 	}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- server.Serve(ln) }()
-	maintained := make(chan struct{})
-	go func() { defer close(maintained); d.maintain(ctx) }()
-	var bgWG sync.WaitGroup
-	bgWG.Add(1)
-	go func() { defer bgWG.Done(); d.checkUpdates(ctx) }()
-	monitored := make(chan struct{})
-	go func() { defer close(monitored); d.monitorConnection(ctx, resume) }()
+	var background sync.WaitGroup
+	background.Add(3)
+	go func() { defer background.Done(); d.maintain(ctx) }()
+	go func() { defer background.Done(); d.checkUpdates(ctx) }()
+	go func() { defer background.Done(); d.monitorConnection(ctx, resume) }()
+	go func() {
+		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			exit.begin(err)
+		}
+	}()
+	bridge := nativeBridge{session: v, handler: server.Handler, desktop: d}
+	var window nativeWindow
 	queueShow()
-	var fatal error
-loop:
-	for {
+	for !d.closing.Load() {
 		select {
 		case <-ctx.Done():
-			break loop
-		case e := <-serveErr:
-			if !errors.Is(e, http.ErrServerClosed) {
-				fatal = e
-			}
-			break loop
 		case <-show:
-			d.notify("打开窗口失败", platform.OpenWindow("http://"+v.Host+"/open#"+v.Token))
+			if !d.closing.Load() {
+				d.notify("打开窗口失败", window.show(ctx, filepath.Dir(exe), bridge, d.notify))
+			}
 		}
 	}
-	cancel()
+
 	closing, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
-	if e := server.Shutdown(closing); e != nil {
-		server.Close()
-	}
-	<-maintained
-	<-monitored
-	bgWG.Wait()
-	d.mu.Lock()
-	resumeNext := d.engine.Status().Running && d.wantConnection && fatal == nil
-	d.wantConnection = false
-	err = d.engine.Stop()
-	if err == nil && resumeNext {
-		next := d.lib
-		next.Resume = true
-		err = d.apply(next, false)
-	}
-	d.mu.Unlock()
-	d.flush(closing)
-	return errors.Join(fatal, err)
+	return exit.wait(closing, func() {
+		if unsubscribe != nil {
+			unsubscribe()
+		}
+		d.account.SetOnSourcesChanged(nil)
+		if err := server.Shutdown(closing); err != nil {
+			server.Close()
+		}
+		background.Wait()
+		d.flush(closing)
+		if window.done != nil {
+			select {
+			case <-window.done:
+			case <-closing.Done():
+			}
+		}
+	})
 }
 
 func (d *desktop) checkUpdates(ctx context.Context) {
@@ -273,7 +283,7 @@ func (d *desktop) checkUpdates(ctx context.Context) {
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if len(os.Args) != 2 || (os.Args[1] != "--tun-service" && os.Args[1] != "--proxy-watchdog") {
+		if !errors.Is(err, context.DeadlineExceeded) && (len(os.Args) != 2 || (os.Args[1] != "--tun-service" && os.Args[1] != "--proxy-watchdog")) {
 			showError(err.Error())
 		}
 		os.Exit(1)

@@ -541,3 +541,12 @@ func (c *Client) ReportTrafficFor(ctx context.Context, identity, sourceID string
 		return c.traffic(ctx, s, sourceID, rxDelta, txDelta)
 	})
 }
+
+// DesktopIdentity omits session credentials and device keys.
+func (c *Client) DesktopIdentity() (username, avatar, identifier string, active bool) {
+	s := c.snapshot()
+	if !s.active() {
+		return "", "", s.Identifier, false
+	}
+	return s.Session.User.Username, s.Session.User.AvatarID, "", true
+}

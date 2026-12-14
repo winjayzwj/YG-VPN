@@ -37,7 +37,13 @@ func TestWindowsLoopbackOwner(t *testing.T) {
 	}
 	defer udp.Close()
 	port := udp.LocalAddr().(*net.UDPAddr).Port
-	if !ownedDNS(port, pid) || ownedDNS(port, 0) {
+	data, err := readUDPTable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := ownsUDP(data, []int{port}, pid)
+	wrong, _ := ownsUDP(data, []int{port}, pid+1)
+	if !ok || wrong || err != nil {
 		t.Fatal("UDP endpoint owner mismatch")
 	}
 }

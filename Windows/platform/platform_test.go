@@ -145,7 +145,7 @@ func TestExternalTakeoverDuringRestoreProbe(t *testing.T) {
 	}
 }
 
-func TestDeadLoopbackProxySanitizedBeforeSave(t *testing.T) {
+func TestUnrestorableLoopbackNeverOverwritten(t *testing.T) {
 	origProbe := loopbackPortAlive
 	origFlush := flushDNSCacheImpl
 	t.Cleanup(func() {
@@ -173,7 +173,17 @@ func TestDeadLoopbackProxySanitizedBeforeSave(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			flushed = 0
 			s := &fakeProxy{live: tc.initial}
-			if err := changeProxy(s, "127.0.0.1:7890"); err != nil {
+			if got := sanitizeDeadLoopbackProxy(tc.initial); got != tc.wantClean {
+				t.Fatal("legacy receipt cleanup", got)
+			}
+			err := changeProxy(s, "127.0.0.1:7890")
+			if tc.initial != tc.wantClean {
+				if !errors.Is(err, ErrProxyYielded) || s.live != tc.initial || s.saved != nil || flushed != 0 {
+					t.Fatalf("changed unavailable proxy: %+v", s)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("apply failed: %v", err)
 			}
 			if s.saved == nil || s.saved.Before != tc.wantClean {
@@ -278,12 +288,16 @@ func TestCrashRestoreWhileSessionPortsAreStillListening(t *testing.T) {
 	}
 	want := proxyState{Flags: 3, Server: "socks=localhost:7891;https=corp.example:8080"}
 	s := &fakeProxy{live: proxyState{Flags: 3, Server: "http=127.0.0.1:7890;socks=localhost:7891;https=corp.example:8080"}}
-	if err := changeProxy(s, "127.0.0.1:7892", 7890, 7891, 7892); err != nil {
-		t.Fatal(err)
+	original := s.live
+	if err := changeProxy(s, "127.0.0.1:7892", 7890, 7891, 7892); !errors.Is(err, ErrProxyYielded) || s.saved != nil || s.live != original {
+		t.Fatal("accepted a lossy manual proxy snapshot", err)
 	}
-	if s.saved == nil || s.saved.Before != want {
-		t.Fatalf("saved proxy baseline = %+v, want %+v", s.saved, want)
+	// Receipts from earlier versions must still be recoverable after a crash.
+	if got := sanitizeDeadLoopbackProxy(original, 7890, 7891, 7892); got != want {
+		t.Fatal(got)
 	}
+	s.live = proxyState{3, "127.0.0.1:7892"}
+	s.saved = &proxyReceipt{Before: want, Applied: s.live}
 	if err := changeProxy(s, ""); err != nil || s.live != want || s.saved != nil {
 		t.Fatalf("watchdog restore = %+v, receipt=%+v, err=%v", s.live, s.saved, err)
 	}

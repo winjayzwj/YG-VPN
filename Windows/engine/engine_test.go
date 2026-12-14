@@ -728,7 +728,7 @@ func TestSessionCloseRestoresNetworkAfterProcessStopAndIsIdempotent(t *testing.T
 			t.Error("our listener still makes a stale system proxy look reachable during restore")
 		}
 		order = append(order, "restore-proxy")
-		return nil
+		return flushDNSCache() // mimic the real platform release
 	}
 	e := &Engine{active: s, status: Status{Running: true, Phase: "connected"}}
 	if err := e.Stop(); err != nil {
@@ -1182,7 +1182,7 @@ func TestPinSSHRelayForTUN(t *testing.T) {
 
 	base := relayConfig{Host: "relay-hk.example.net", User: "wg", Port: 22}
 
-	// 1. Mixed IPv6 + IPv4 resolution pins IPv4, sets HostKeyAlias, and excludes all resolved IPs.
+	// 1. Mixed IPv6 + IPv4 resolution pins IPv4, sets HostKeyAlias, and excludes only the address dialled.
 	lookupRelayIPAddrs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		if host != "relay-hk.example.net" {
 			t.Fatalf("unexpected lookup host %q", host)
@@ -1200,7 +1200,7 @@ func TestPinSSHRelayForTUN(t *testing.T) {
 	if pinned.Host != "198.51.100.7" || pinned.HostKeyAlias != "relay-hk.example.net" {
 		t.Fatalf("unexpected pinned relay config: %+v", pinned)
 	}
-	if !slices.Equal(excludes, []string{"2001:db8::5", "198.51.100.7"}) {
+	if !slices.Equal(excludes, []string{"198.51.100.7"}) {
 		t.Fatalf("unexpected excludes: %v", excludes)
 	}
 

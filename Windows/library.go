@@ -39,15 +39,17 @@ type entry struct {
 }
 
 type library struct {
-	Resume           bool             `json:"resume"`
-	Schema           int              `json:"schema"`
-	ConnectOnLaunch  bool             `json:"connectOnLaunch"`
-	AutoReconnect    bool             `json:"autoReconnect"`
-	TrayLatency      bool             `json:"trayLatency"`
-	AutoSyncOnLaunch bool             `json:"autoSyncOnLaunch"`
-	Selected         string           `json:"selected"`
-	Settings         profiles.Options `json:"settings"`
-	Entries          []entry          `json:"entries"`
+	ReturnToSystemProxy bool             `json:"returnToSystemProxy,omitempty"`
+	Appearance          string           `json:"appearance,omitempty"`
+	Resume              bool             `json:"resume"`
+	Schema              int              `json:"schema"`
+	ConnectOnLaunch     bool             `json:"connectOnLaunch"`
+	AutoReconnect       bool             `json:"autoReconnect"`
+	TrayLatency         bool             `json:"trayLatency"`
+	AutoSyncOnLaunch    bool             `json:"autoSyncOnLaunch"`
+	Selected            string           `json:"selected"`
+	Settings            profiles.Options `json:"settings"`
+	Entries             []entry          `json:"entries"`
 }
 
 func readLibrary(path string) (library, error) {
@@ -65,6 +67,11 @@ func readLibrary(path string) (library, error) {
 	}
 	defer clear(b)
 	err = json.Unmarshal(b, &lib)
+	// Legacy clients could persist both flags. Never infer permission to restore WinINet.
+	if lib.Settings.TunEnabled && lib.Settings.SystemProxyEnabled {
+		lib.Settings.SystemProxyEnabled = false
+		lib.ReturnToSystemProxy = false
+	}
 	if err == nil && lib.Schema != 1 {
 		err = errors.New("无法读取此版本的节点库")
 	}

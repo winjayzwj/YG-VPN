@@ -37,7 +37,26 @@ var flushDNSCache = platform.FlushDNSCache
 // lookupRelayIPAddrs resolves SSH relay hostnames for TUN route-exclusion and IP pinning; tests may swap it.
 var lookupRelayIPAddrs = net.DefaultResolver.LookupIPAddr
 
+const (
+	HealthChecking    = "checking"
+	HealthHealthy     = "healthy"
+	HealthDegraded    = "degraded"
+	HealthUnreachable = "unreachable"
+)
+
+type ProbeEvidence struct {
+	NetworkAvailable bool      `json:"networkAvailable"`
+	Latency          string    `json:"latency"`
+	Exit             string    `json:"exit"`
+	DNS              string    `json:"dns"`
+	Reason           string    `json:"reason"`
+	CheckedAt        time.Time `json:"checkedAt,omitzero"`
+}
+
 type Status struct {
+	TUNUplink    uint64    `json:"-"`
+	Label        string    `json:"label,omitempty"`
+	Health       string    `json:"health,omitempty"`
 	Running      bool      `json:"running"`
 	Phase        string    `json:"phase"`
 	Mode         string    `json:"mode,omitempty"`
@@ -56,11 +75,16 @@ type Status struct {
 	ExitIP       string    `json:"exitIP,omitempty"`
 	LatencyMS    int       `json:"latencyMS,omitempty"`
 	LastError    string    `json:"lastError,omitempty"`
+
+	ExitVerified   bool          `json:"exitVerified"`
+	LastVerifiedAt time.Time     `json:"lastVerifiedAt,omitzero"`
+	Evidence       ProbeEvidence `json:"evidence,omitzero"`
 }
 
 type Engine struct {
 	dir, assets   string
 	lifecycle     sync.Mutex
+	proxyLease    platform.ProxyLease
 	geoMu         sync.Mutex
 	updateMu      sync.Mutex
 	preferencesMu sync.Mutex
@@ -68,12 +92,18 @@ type Engine struct {
 	active        *session
 	status        Status
 	stats         func(string, int64, int64)
+
+	networkUnavailable bool
+	networkPath        string
+	probeMu            sync.Mutex // A canceled session can still be draining its last request.
 }
 type session struct {
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	dir, profile, primary string
 	isSubscription        bool
+	groups                []string
+	global                bool
 	contentHash           string
 	cacheDir              string
 	cacheMu               sync.Mutex
@@ -82,6 +112,13 @@ type session struct {
 	control               controller
 	providerErrors        func() map[string]string
 	probe                 int
+	probeDone             chan struct{} // Identifies the current probe under Engine.mu.
+	probeCancel           context.CancelFunc
+	probeAfter            time.Time
+	probePending          bool
+	resetDNS              bool
+	failedProbes          int
+	firstFailure          time.Time
 	probeClientOnce       sync.Once
 	probeClient           atomic.Pointer[http.Client]
 	process               *child
@@ -89,7 +126,10 @@ type session struct {
 	bridgeStop            func()
 	bridgeRedial          func()
 	tun                   *platform.TUNSession
+	tunPorts              []int
+	tunPortsLost          bool
 	restoreProxy          func() error
+	systemPort            int
 	sampleMu              sync.Mutex
 	lastSample            time.Time
 	rx, tx                int64
@@ -97,7 +137,7 @@ type session struct {
 	closeErr              error
 }
 
-func New(dir, assetsDir string) (*Engine, error) {
+func New(dir, assetsDir string, lease platform.ProxyLease) (*Engine, error) {
 	dir, err := filepath.Abs(filepath.Join(dir, "engine"))
 	if err != nil {
 		return nil, err
@@ -122,12 +162,90 @@ func New(dir, assetsDir string) (*Engine, error) {
 			return nil, errors.New("无法清理上次运行的 VPN 临时文件")
 		}
 	}
-	if err = platform.RestoreProxy(); err != nil {
-		return nil, fmt.Errorf("恢复上次运行的系统代理: %w", err)
-	}
-	return &Engine{dir: dir, assets: assets, status: Status{Phase: "stopped"}}, nil
+	return &Engine{dir: dir, assets: assets, proxyLease: lease, status: Status{Phase: "stopped"}}, nil
 }
-func (e *Engine) Status() Status { e.mu.RLock(); defer e.mu.RUnlock(); return e.status }
+func (e *Engine) Status() Status {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	st := e.status
+	if st.Running && e.active != nil && e.active.ended() {
+		// The watcher may still be draining final traffic or waiting for
+		// the lifecycle lock. Do not keep reporting its old exit as live.
+		st.clearProbe("session_ended")
+		st.Running, st.SystemProxy, st.TUN = false, false, false
+		st.Phase = "failed"
+		return st
+	}
+	if !st.Running || st.Health == "" {
+		return st
+	}
+	switch {
+	case e.networkUnavailable:
+		st.clearProbe("network_unavailable")
+	case e.active != nil && e.active.tunPortsLost:
+		st.clearProbe("tun_ports_unverified")
+		st.Health = HealthDegraded
+	case st.Health == HealthChecking:
+		st.clearProbe("checking")
+	case e.active == nil || e.active.ctx.Err() != nil || !st.freshProbe(time.Now().UTC()):
+		st.clearProbe("expired")
+		st.Health = HealthDegraded
+	default:
+		st.ExitVerified = st.Health == HealthHealthy
+	}
+	return st
+}
+
+// READY comes from the service core, not the desktop core. Stop waiting
+// if either local dependency has already died during driver setup.
+func (s *session) attachTUN(start func(context.Context) error, ownsPorts func() bool) error {
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-s.process.done:
+			cancel()
+		case <-s.bridgeDone:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if err := start(ctx); err != nil {
+		return err
+	}
+	if ctx.Err() != nil || s.ended() || !ownsPorts() {
+		return errors.New("TUN 就绪时核心、中继或本地端口已失效")
+	}
+	return nil
+}
+
+func (s *session) ended() bool {
+	var core, tun <-chan struct{}
+	if s.process != nil {
+		core = s.process.done
+	}
+	if s.tun != nil {
+		tun = s.tun.Done()
+	}
+	select {
+	case <-core:
+	case <-tun:
+	case <-s.bridgeDone:
+	default:
+		return false
+	}
+	return true
+}
+
+func (st Status) freshProbe(now time.Time) bool {
+	// Wall time includes sleep. A recent result can still belong to the last session.
+	checked := st.Evidence.CheckedAt
+	if checked.Before(st.StartedAt) || checked.After(now) || now.Sub(checked) >= time.Minute {
+		return false
+	}
+	return st.Health != HealthHealthy ||
+		(st.Evidence.Exit == "verified" && st.ExitIP != "" && st.LastVerifiedAt.Equal(checked))
+}
 
 // RedialBridge proactively restarts an active SSH relay process while preserving its local UDP port.
 func (e *Engine) RedialBridge() {
@@ -151,7 +269,6 @@ func pinSSHRelayForTUN(ctx context.Context, cfg relayConfig) (relayConfig, []str
 	if err != nil {
 		return relayConfig{}, nil, fmt.Errorf("TUN 模式下无法解析 SSH 中继域名「%s」，已阻止启动以防路由自环，请检查网络或 DNS 后重试: %w", cleanHost, err)
 	}
-	var excludes []string
 	var pinnedV4, pinnedV6 string
 	for _, item := range ips {
 		addr, ok := netip.AddrFromSlice(item.IP)
@@ -163,9 +280,6 @@ func pinSSHRelayForTUN(ctx context.Context, cfg relayConfig) (relayConfig, []str
 			continue
 		}
 		s := addr.String()
-		if !slices.Contains(excludes, s) {
-			excludes = append(excludes, s)
-		}
 		if addr.Is4() && pinnedV4 == "" {
 			pinnedV4 = s
 		} else if addr.Is6() && pinnedV6 == "" {
@@ -182,7 +296,7 @@ func pinSSHRelayForTUN(ctx context.Context, cfg relayConfig) (relayConfig, []str
 	pinned := cfg
 	pinned.Host = pinnedIP
 	pinned.HostKeyAlias = cleanHost
-	return pinned, excludes, nil
+	return pinned, []string{pinnedIP}, nil
 }
 
 // SetStatsCallback receives positive byte deltas (download, upload); keep the callback nonblocking.
@@ -192,9 +306,20 @@ func (e *Engine) SetStatsCallback(f func(id string, rxDelta, txDelta int64)) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
+func (e *Engine) Start(raw []byte, opts profiles.Options) error {
+	return e.StartWithProxyConsent(raw, opts, false)
+}
+func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explicit bool) (err error) {
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
+	var consent *platform.ProxyConsent
+	if explicit && opts.SystemProxyEnabled && !e.Status().SystemProxy {
+		consent = platform.CaptureProxyConsent()
+	}
+	proxyPorts, err := platform.SystemProxyPorts()
+	if err != nil {
+		return err
+	}
 	token := make([]byte, 32)
 	if _, err = rand.Read(token); err != nil {
 		return err
@@ -202,6 +327,9 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	opts.ControllerSecret = hex.EncodeToString(token)
 	// Reserve distinct private ports and exclude the user's explicit listeners.
 	reserved := map[int]bool{opts.MixedPort: true, opts.HTTPPort: true, opts.SocksPort: true}
+	for _, port := range proxyPorts {
+		reserved[port] = true
+	}
 	var ports []net.Listener
 	defer func() {
 		for _, l := range ports {
@@ -287,6 +415,9 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		if err != nil {
 			return err
 		}
+		if err = platform.CheckTUNService(); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{
@@ -296,6 +427,8 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		probe:          opts.ProbePort,
 		profile:        profileID,
 		isSubscription: result.Format == "clash",
+		groups:         result.Groups,
+		global:         opts.Mode == "global" || opts.Mode == "all",
 		contentHash:    contentHash,
 	}
 	defer func() {
@@ -414,8 +547,10 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	s.providerErrors = result.ProviderErrors
 	data := result.Config
 	var tunPolicy platform.TUNPolicy
+	var uplink uint64
 	if opts.TunEnabled {
-		iface, err := platform.TUNInterface()
+		var iface string
+		iface, uplink, err = platform.TUNInterface()
 		if err != nil {
 			return err
 		}
@@ -429,7 +564,16 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 	if err = os.WriteFile(config, data, 0600); err != nil {
 		return err
 	}
+	// Re-read after handing back our previous lease and before binding any
+	// configured port. A dead proxy may still be configured in WinINet.
+	proxyPorts, err = platform.SystemProxyPorts()
+	if err != nil {
+		return err
+	}
 	for _, l := range ports {
+		if slices.Contains(proxyPorts, l.Addr().(*net.TCPAddr).Port) {
+			return errors.New("内部监听与系统代理端口冲突")
+		}
 		l.Close()
 	}
 	ports = nil
@@ -437,6 +581,9 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		for _, port := range []int{opts.MixedPort, opts.HTTPPort, opts.SocksPort} {
 			if port == 0 {
 				continue
+			}
+			if slices.Contains(proxyPorts, port) {
+				return fmt.Errorf("端口 %d 已由 Windows 系统代理指定，请更换本地端口", port)
 			}
 			l, bindErr := net.Listen("tcp4", loopback(port))
 			if bindErr != nil {
@@ -469,7 +616,7 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			return err
 		}
 	}
-	pendingChoices, err := e.replaySelections(s)
+	pendingChoices, err := e.replaySelections(s, false)
 	if err != nil {
 		return err
 	}
@@ -478,10 +625,16 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 			return err
 		}
 		result.ConfirmProviderStartup()
-		if !ownedDNS(dnsPort, s.process.pid) {
-			return errors.New("Mihomo 未能独占本地 UDP DNS 端口")
+		udpPorts := append([]int{dnsPort, tunPort}, tunPolicy.Ports...)
+		if err = awaitUDP(ctx, s.process, udpPorts); err != nil {
+			return err
 		}
-		s.tun, err = platform.StartTUN(ctx, tunPort, excludes, dnsPort, tunPolicy)
+		s.tunPorts = udpPorts
+		err = s.attachTUN(func(handshake context.Context) error {
+			tun, startErr := platform.StartTUN(handshake, tunPort, excludes, dnsPort, tunPolicy)
+			s.tun = tun
+			return startErr
+		}, s.ownsTUNPorts)
 		if err != nil {
 			return err
 		}
@@ -494,12 +647,19 @@ func (e *Engine) Start(raw []byte, opts profiles.Options) (err error) {
 		if !opts.ProxyEnabled || p == 0 {
 			return errors.New("系统代理需要启用 HTTP 或混合端口")
 		}
-		s.restoreProxy = platform.RestoreProxy
-		if err = platform.ApplyProxy(loopback(p), needed...); err != nil {
+		s.systemPort = p
+		s.restoreProxy = e.proxyLease.Restore
+		if err = e.proxyLease.Apply(loopback(p), consent, needed...); errors.Is(err, platform.ErrProxyYielded) {
+			s.restoreProxy = nil
+			err = nil
+		} else if err != nil {
 			return err
 		}
 	}
-	status := Status{Phase: "connected", Running: true, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, SystemProxy: s.restoreProxy != nil, TUN: s.tun != nil}
+	if s.ended() {
+		return errors.New("线路在启动完成前已退出")
+	}
+	status := Status{TUNUplink: uplink, Phase: "connected", Running: true, Health: HealthChecking, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, SystemProxy: s.restoreProxy != nil, TUN: s.tun != nil}
 	if opts.ProxyEnabled {
 		status.MixedPort, status.HTTPPort, status.SocksPort = opts.MixedPort, opts.HTTPPort, opts.SocksPort
 	}
@@ -581,6 +741,11 @@ func awaitReady(s *session) error {
 	for {
 		var v struct{ Version string }
 		if s.control.get(ctx, "/version", &v) == nil && v.Version != "" {
+			// Never use the simplified rules with a stock core that can
+			// silently reuse a DIRECT association for another target.
+			if v.Version != "v1.19.34-yg.1" {
+				return errors.New("内置核心版本不匹配，无法确认 UDP 分流保护")
+			}
 			return nil
 		}
 		select {
@@ -627,6 +792,7 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 	if err := s.control.selectProxy(reqCtx, group, proxy); err != nil {
 		return err
 	}
+	e.requestProbe(s, probeSelection)
 	// Close only connections traversing this group so old-IP HTTP/2 & QUIC pools reset
 	// immediately without tearing down unrelated sessions in other groups.
 	_ = s.control.CloseGroupConnections(reqCtx, group)
@@ -652,7 +818,6 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 	if saveErr != nil {
 		return errors.New("已切换本次连接，保存策略组选择失败")
 	}
-	go e.probe(s)
 	return nil
 }
 
@@ -796,7 +961,8 @@ func (s *session) close() error {
 		if s.tun != nil {
 			err = s.tun.Close()
 		}
-		hadRuntime := s.process != nil || s.tun != nil || s.restoreProxy != nil
+		// Successful service teardown flushes before STOPPED. The platform owns WinINet cleanup.
+		needsFlush := s.tun != nil && err != nil
 		if s.process != nil {
 			s.process.stop()
 			<-s.process.done
@@ -816,7 +982,7 @@ func (s *session) close() error {
 		}
 		// Persist Mihomo's updated cache.db after Mihomo releases its bbolt file lock.
 		s.persistSelectedCache()
-		if hadRuntime {
+		if needsFlush {
 			_ = flushDNSCache()
 		}
 		if s.dir != "" {
@@ -826,7 +992,16 @@ func (s *session) close() error {
 	})
 	return s.closeErr
 }
-func (e *Engine) Stop() error { e.lifecycle.Lock(); defer e.lifecycle.Unlock(); return e.stopLocked() }
+func (e *Engine) Stop() error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if err := e.stopLocked(); err != nil {
+		return err
+	}
+	// A deliberate stop ends the authority to reclaim a previous manager.
+	e.proxyLease.Reset()
+	return nil
+}
 func (e *Engine) stopLocked() error {
 	e.mu.RLock()
 	s := e.active
@@ -839,28 +1014,56 @@ func (e *Engine) stopLocked() error {
 	e.active = nil
 	e.status.Phase = "stopped"
 	e.status.Running = false
+	e.status.Health, e.status.ExitIP, e.status.LatencyMS = "", "", 0
+	e.status.Evidence, e.status.LastVerifiedAt = ProbeEvidence{}, time.Time{}
 	e.status.RXRate = 0
 	e.status.TXRate = 0
 	e.status.SystemProxy = false
 	e.status.TUN = false
+	e.status.TUNUplink = 0
 	e.mu.Unlock()
 	return s.close()
 }
-func (e *Engine) watch(s *session) {
-	var tunDone <-chan struct{}
-	if s.tun != nil {
-		tunDone = s.tun.Done()
+func (e *Engine) showProxy(s *session, owned bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.active == s {
+		e.status.SystemProxy = owned
 	}
-	var reason string
-	select {
-	case <-s.ctx.Done():
+}
+
+// An explicit handoff ends this watch. An inconclusive lookup immediately
+// removes the positive indication, but needs a second miss before teardown.
+func (e *Engine) checkProxy(s *session) (owned, yielded bool) {
+	live, err := platform.ProxyActive(loopback(s.systemPort))
+	if err == nil && live {
+		live, err = ownsListener(s.systemPort, s.process.pid)
+	} else if err == nil {
+		yielded = true
+	}
+	owned = live && err == nil
+	e.showProxy(s, owned)
+	return
+}
+
+func (e *Engine) rearmProxy(s *session) error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if s.ctx.Err() != nil {
+		return platform.ErrProxyYielded
+	}
+	e.showProxy(s, false)
+	err := platform.RecoverProxyWatchdog(loopback(s.systemPort))
+	if err == nil {
+		e.checkProxy(s)
+	}
+	return err
+}
+
+func (e *Engine) watch(s *session) {
+	reason := e.waitForFailure(s)
+	if reason == "" {
 		return
-	case <-s.process.done:
-		reason = "Mihomo 意外退出"
-	case <-s.bridgeDone:
-		reason = "中继意外退出"
-	case <-tunDone:
-		reason = "TUN 服务已断开"
 	}
 	e.lifecycle.Lock()
 	defer e.lifecycle.Unlock()
@@ -870,12 +1073,79 @@ func (e *Engine) watch(s *session) {
 	if active != s {
 		return
 	}
-	err := e.stopLocked()
-	if err != nil {
+	if err := e.stopLocked(); err != nil {
 		reason += "，恢复网络设置失败"
 	}
 	e.mu.Lock()
 	e.status.Phase = "failed"
 	e.status.LastError = reason
 	e.mu.Unlock()
+}
+
+func (e *Engine) waitForFailure(s *session) string {
+	var tunDone <-chan struct{}
+	if s.tun != nil {
+		tunDone = s.tun.Done()
+	}
+	var check <-chan time.Time
+	var tick *time.Ticker
+	var guard <-chan struct{}
+	if len(s.tunPorts) > 0 || s.restoreProxy != nil && s.systemPort > 0 {
+		tick = time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		check = tick.C
+		if s.restoreProxy != nil {
+			guard = platform.ProxyWatchDone()
+		}
+	}
+	misses := 0
+	for {
+		select {
+		case <-guard:
+			guard = nil
+			err := e.rearmProxy(s)
+			switch {
+			case errors.Is(err, platform.ErrProxyYielded):
+				tick.Stop()
+				check = nil
+			case err != nil:
+				return "系统代理守护已停止"
+			default:
+				guard = platform.ProxyWatchDone()
+			}
+		case <-check:
+			if len(s.tunPorts) > 0 {
+				if e.checkTUNPorts(s) {
+					misses = 0
+					continue
+				}
+				misses++
+				if misses >= 2 {
+					return "TUN 的本地 DNS 或 SOCKS 监听已失效"
+				}
+				continue
+			}
+			owned, yielded := e.checkProxy(s)
+			switch {
+			case yielded:
+				tick.Stop()
+				check, guard = nil, nil
+			case owned:
+				misses = 0
+			default:
+				misses++
+				if misses >= 2 {
+					return "系统代理或监听端口无法核实"
+				}
+			}
+		case <-s.ctx.Done():
+			return ""
+		case <-s.process.done:
+			return "Mihomo 意外退出"
+		case <-s.bridgeDone:
+			return "中继意外退出"
+		case <-tunDone:
+			return "TUN 服务已断开"
+		}
+	}
 }

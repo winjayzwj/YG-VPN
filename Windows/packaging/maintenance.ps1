@@ -12,6 +12,8 @@ $PSModuleAutoLoadingPreference = 'None'
 $pf = [Environment]::GetFolderPath('ProgramFiles')
 $root = [IO.Path]::Combine($pf, 'YG VPN')
 $app = "$root\YG-VPN.exe"
+$desktop = "$root\yg-desktop.exe"
+$busyMessage = 'Disconnect YG VPN, choose Quit in the notification area, and run setup again.'
 $service = 'YGVPN-TUN'
 $binPath = '"{0}" --tun-service' -f $app
 $system = [Environment]::SystemDirectory
@@ -218,7 +220,14 @@ function Restore($work) {
     }
     Forget $journal 'Pending'
 }
+function CheckUnlocked($binary) {
+    try { [IO.File]::Open($binary,'Open','ReadWrite','None').Dispose() }
+    catch { throw $busyMessage }
+}
 function ApplyChange($work) {
+    if ($InstallVersion -and ![IO.File]::Exists("$work\payload\yg-desktop.exe")) {
+        throw 'Missing GPUI desktop in the new installation.'
+    }
     $old = ''
     if (RegExists $arp) {
         if ((Value $arp 'YGOwner') -ne $owner -or (Value $arp 'InstallLocation') -ne $root) { throw 'Uninstall entry collision.' }
@@ -242,10 +251,19 @@ function ApplyChange($work) {
     }
     if ($old) {
         CheckInventory
-        if ($hadService) { StopTunnel }
+        # Older installations have no UI executable. Check an active UI before stopping TUN.
+        if (IsPresent $desktop) { CheckUnlocked $desktop }
+        if ($hadService) {
+            # A tray-only user and the session-zero service share YG-VPN.exe.
+            foreach ($proc in [Diagnostics.Process]::GetProcessesByName('YG-VPN')) {
+                try {
+                    if ($proc.SessionId -ne 0 -and $proc.MainModule.FileName -eq $app) { throw $busyMessage }
+                } finally { $proc.Dispose() }
+            }
+            StopTunnel
+        }
         foreach ($binary in @($app, "$root\assets\mihomo.exe", "$root\assets\wintun.dll")) {
-            try { [IO.File]::Open($binary,'Open','ReadWrite','None').Dispose() }
-            catch { throw 'Disconnect YG VPN, quit its desktop app, and run setup again.' }
+            CheckUnlocked $binary
         }
     }
     [IO.File]::WriteAllLines("$work\before.txt", [string[]]$snapshot)

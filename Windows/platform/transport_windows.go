@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -87,19 +87,25 @@ func primaryAdapter() (uint32, error) {
 	}
 	return idx, nil
 }
-func TUNInterface() (string, error) {
-	idx, e := primaryAdapter()
-	if e != nil {
-		return "", e
+func TUNInterface() (string, uint64, error) {
+	idx, err := primaryAdapter()
+	if err != nil {
+		return "", 0, err
 	}
-	i, e := net.InterfaceByIndex(int(idx))
-	if e != nil {
-		return "", e
+	head, err := adapters()
+	if err != nil {
+		return "", 0, err
 	}
-	if i.Name == tunDevice || i.Flags&net.FlagLoopback != 0 {
-		return "", errors.New("no physical outbound interface available")
+	for a := head; a != nil; a = a.Next {
+		if a.IfIndex != idx || a.OperStatus != windows.IfOperStatusUp || a.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK || a.Luid == 0 {
+			continue
+		}
+		name := windows.UTF16PtrToString(a.FriendlyName)
+		if name != "" && !strings.EqualFold(name, tunDevice) {
+			return name, a.Luid, nil
+		}
 	}
-	return i.Name, nil
+	return "", 0, errors.New("no physical outbound interface available")
 }
 func tunServiceStatus() (svc.Status, error) {
 	m, e := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
@@ -140,6 +146,20 @@ type TUNSession struct {
 func (s *TUNSession) Done() <-chan struct{} { return s.done }
 func (s *TUNSession) Close() error          { s.once.Do(func() { close(s.stop) }); <-s.done; return s.err }
 
+func CheckTUNService() error {
+	st, e := tunServiceStatus()
+	if e != nil {
+		return winerr("query installed TUN service", e)
+	}
+	tunGrant.Lock()
+	pid := tunGrant.servicePID
+	tunGrant.Unlock()
+	if st.State != svc.Running || pid == 0 || st.ProcessId != pid {
+		return ErrTUNAuthorization
+	}
+	return nil
+}
+
 // StartTUN attaches to the service previously started by the user's explicit action.
 func StartTUN(ctx context.Context, socksPort int, excludeIPs []string, dnsPort int, policy TUNPolicy) (*TUNSession, error) {
 	req := tunRequest{Port: socksPort, DNSPort: dnsPort, Exclude: excludeIPs, Policy: policy}
@@ -150,12 +170,8 @@ func StartTUN(ctx context.Context, socksPort int, excludeIPs []string, dnsPort i
 	if e != nil {
 		return nil, e
 	}
-	st, e := tunServiceStatus()
-	if e != nil {
-		return nil, winerr("query installed TUN service", e)
-	}
-	if st.State != svc.Running && st.State != svc.StartPending {
-		return nil, errors.New("请先通过意构加速的 TUN 授权按钮启动服务")
+	if e = CheckTUNService(); e != nil {
+		return nil, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()

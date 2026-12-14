@@ -48,28 +48,31 @@ func ownedSocket(conn net.Conn, pid uint32) bool {
 	return false
 }
 
-// Only the core's loopback DNS socket may receive the broker's captured DNS.
-func ownedDNS(port int, pid uint32) bool {
+func readTCPListeners() ([]byte, error) { return readOwnerTable(tcpTable, 3) }
+func readUDPTable() ([]byte, error)     { return readOwnerTable(udpTable, 1) }
+func ownsListener(port int, pid uint32) (bool, error) {
+	data, err := readTCPListeners() // TCP_TABLE_OWNER_PID_LISTENER
+	if err != nil {
+		return false, err
+	}
+	return ownsTCPListener(data, port, pid)
+}
+func readOwnerTable(table *windows.LazyProc, class uintptr) ([]byte, error) {
 	buf := make([]byte, 16<<10)
 	for attempt := 0; attempt < 3; attempt++ {
 		size := uint32(len(buf))
-		code, _, _ := udpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, 1, 0)
+		code, _, _ := table.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, class, 0)
 		if syscall.Errno(code) == windows.ERROR_INSUFFICIENT_BUFFER && size <= 16<<20 {
 			buf = make([]byte, size)
 			continue
 		}
-		if code != 0 || size < 4 || size > uint32(len(buf)) {
-			return false
+		if code != 0 {
+			return nil, syscall.Errno(code)
 		}
-		rows := buf[4:size]
-		n := binary.LittleEndian.Uint32(buf)
-		for i := uint32(0); i < n && len(rows) >= 12; i++ {
-			if binary.LittleEndian.Uint32(rows[8:]) == pid && net.IP(rows[:4]).Equal(net.IPv4(127, 0, 0, 1)) && int(binary.BigEndian.Uint16(rows[4:])) == port {
-				return true
-			}
-			rows = rows[12:]
+		if size < 4 || size > uint32(len(buf)) {
+			return nil, errors.New("端口表长度无效")
 		}
-		break
+		return buf[:size], nil
 	}
-	return false
+	return nil, errors.New("端口表持续变化")
 }

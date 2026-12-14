@@ -9,12 +9,15 @@ import (
 )
 
 const tunDevice = "YG VPN TUN"
+const tunIPv4 = "198.19.0.1"
 
 type tunRequest struct {
 	Port, DNSPort int
 	Exclude       []string
 	Policy        TUNPolicy
 }
+
+const tunIPv6 = "fdfe:dcba:9876::1"
 
 func (r tunRequest) config() ([]byte, error) {
 	if r.Port < 1 || r.Port > 65535 || r.DNSPort < 1 || r.DNSPort > 65535 || r.DNSPort == r.Port || len(r.Exclude) > 96 {
@@ -23,7 +26,7 @@ func (r tunRequest) config() ([]byte, error) {
 	exclude := make([]string, 0, len(r.Exclude))
 	for _, s := range r.Exclude {
 		a, e := netip.ParseAddr(s)
-		if e != nil || a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() {
+		if e != nil || a.Zone() != "" || a.Unmap().IsUnspecified() || a.Unmap().IsMulticast() {
 			return nil, errors.New("TUN exclusions must be individual IP addresses")
 		}
 		a = a.Unmap()
@@ -75,8 +78,9 @@ func (r tunRequest) config() ([]byte, error) {
 	dns := []string{"udp://127.0.0.1:" + strconv.Itoa(r.DNSPort)}
 	return json.Marshal(object{
 		"mode": "rule", "log-level": "warning", "ipv6": true, "allow-lan": false, "geo-auto-update": false, "find-process-mode": "always",
-		"tun":     object{"enable": true, "device": tunDevice, "stack": "mixed", "auto-route": true, "auto-detect-interface": true, "route-exclude-address": exclude, "dns-hijack": []string{"any:53", "tcp://any:53"}},
-		"dns":     object{"enable": true, "ipv6": true, "enhanced-mode": "redir-host", "fake-ip-range": "198.19.0.1/16", "nameserver": dns, "default-nameserver": dns},
+		"hosts":   object{tunTestName: []string{tunAnswer4, tunAnswer6}},
+		"tun":     object{"enable": true, "device": tunDevice, "inet6-address": []string{tunIPv6 + "/126"}, "stack": "mixed", "auto-route": true, "auto-detect-interface": true, "route-exclude-address": exclude, "dns-hijack": []string{"any:53", "tcp://any:53"}},
+		"dns":     object{"enable": true, "use-hosts": true, "ipv6": true, "enhanced-mode": "redir-host", "fake-ip-range": tunIPv4 + "/16", "nameserver": dns, "default-nameserver": dns},
 		"proxies": proxies, "rules": rules, "rule-providers": providers,
 	})
 }

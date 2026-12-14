@@ -73,21 +73,18 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 		t.Fatalf("unexpected YG members: %v", yg["proxies"])
 	}
 
-	// Verify fast DNS config with system nameserver-policy and DoH fallback (no fallback/fallback-filter, ipv6=false).
+	// TUN uses encrypted bootstrap and a primary-group resolver.
 	dnsCfg, _ := cfg["dns"].(obj)
-	wantCN := []string{"223.5.5.5", "119.29.29.29"}
-	wantCNFallback := []string{"223.5.5.5", "119.29.29.29", "system", "https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
+	encrypted := []string{"https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
 	if dnsCfg["enable"] != true || dnsCfg["ipv6"] != false || dnsCfg["enhanced-mode"] != "fake-ip" || dnsCfg["fake-ip-range"] != "198.18.0.1/16" {
 		t.Fatalf("unexpected dns header: %+v", dnsCfg)
 	}
-	for _, field := range []string{"default-nameserver", "nameserver"} {
-		if !slices.Equal(anyStrings(dnsCfg[field]), wantCN) {
-			t.Fatalf("dns.%s = %v, want %v", field, dnsCfg[field], wantCN)
-		}
+	if !slices.Equal(anyStrings(dnsCfg["nameserver"]), []string{encrypted[0] + "#YG", encrypted[1] + "#YG"}) {
+		t.Fatal("resolver not bound to YG")
 	}
-	for _, field := range []string{"proxy-server-nameserver", "direct-nameserver"} {
-		if !slices.Equal(anyStrings(dnsCfg[field]), wantCNFallback) {
-			t.Fatalf("dns.%s = %v, want %v", field, dnsCfg[field], wantCNFallback)
+	for _, field := range []string{"default-nameserver", "proxy-server-nameserver", "direct-nameserver"} {
+		if !slices.Equal(anyStrings(dnsCfg[field]), encrypted) {
+			t.Fatalf("unexpected resolver: %v", field)
 		}
 	}
 	for _, forbidden := range []string{"fallback", "fallback-filter"} {
@@ -96,11 +93,10 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 		}
 	}
 	nsPolicy, _ := dnsCfg["nameserver-policy"].(obj)
-	for _, domain := range []string{
-		"*.local", "*.internal", "*.home.arpa",
-		"captive.apple.com", "connectivitycheck.gstatic.com",
-		"+.msftconnecttest.com", "+.msftncsi.com",
-	} {
+	if len(nsPolicy) != 4 {
+		t.Fatal("unexpected TUN system resolver exception")
+	}
+	for _, domain := range []string{"+.local", "+.lan", "+.internal", "+.home.arpa"} {
 		if !slices.Equal(anyStrings(nsPolicy[domain]), []string{"system"}) {
 			t.Fatalf("dns.nameserver-policy[%q] = %v, want [system]", domain, nsPolicy[domain])
 		}
@@ -109,7 +105,7 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 		t.Fatalf("vpn.zelya.ai must not be forced into nameserver-policy: %+v", nsPolicy)
 	}
 	fakeIPFilters := anyStrings(dnsCfg["fake-ip-filter"])
-	for _, reqFilter := range []string{"*.internal", "*.home.arpa", "+.push.apple.com", "hy2.example.org", "reality.example.org"} {
+	for _, reqFilter := range []string{"+.internal", "+.home.arpa", "+.push.apple.com", "hy2.example.org", "reality.example.org"} {
 		if !slices.Contains(fakeIPFilters, reqFilter) {
 			t.Fatalf("fake-ip-filter missing %q: %v", reqFilter, fakeIPFilters)
 		}

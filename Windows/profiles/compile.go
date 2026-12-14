@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -318,6 +319,13 @@ func Compile(raw []byte, opts Options) (Result, error) {
 	if len(d.proxies) > 0 {
 		cfg["proxies"] = d.proxies
 	}
+	if opts.TunEnabled {
+		d.configureTunnelDNS(cfg, r.PrimaryGroup, opts.Mode)
+		// Mihomo otherwise substitutes COMPATIBLE (direct) for empty groups.
+		for _, group := range d.groups {
+			group["empty-fallback"] = "REJECT"
+		}
+	}
 	if len(d.groups) > 0 {
 		cfg["proxy-groups"] = d.groups
 	}
@@ -333,6 +341,38 @@ func Compile(raw []byte, opts Options) (Result, error) {
 		return Result{}, errors.New("could not encode Mihomo config")
 	}
 	return r, nil
+}
+
+// Only the user core resolves public names. Keep bootstrap and DIRECT
+// independent of the tunnel to avoid recursive resolution of its own server.
+func (d *profileData) configureTunnelDNS(cfg obj, primary, mode string) {
+	dns := cfg["dns"].(obj)
+	upstream := []string{"https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
+	dns["default-nameserver"] = upstream
+	dns["direct-nameserver"] = upstream
+	dns["proxy-server-nameserver"] = upstream
+	dns["direct-nameserver-follow-policy"] = true
+	local := obj{}
+	filters := dns["fake-ip-filter"].([]string)
+	for _, zone := range []string{"+.lan", "+.local", "+.home.arpa", "+.internal"} {
+		local[zone] = []string{"system"}
+		if i := slices.Index(filters, "*"+zone[1:]); i >= 0 {
+			filters[i] = zone
+		}
+	}
+	dns["nameserver-policy"] = local
+	if mode == "direct" {
+		dns["nameserver"] = upstream
+		return
+	}
+	// Mihomo splits the decoded fragment on '&' and '=' and reserves
+	// RULES. YG is reserved by newData, so subscription names cannot shadow it.
+	if primary == "RULES" || strings.ContainsAny(primary, "&=") {
+		d.groups = append(d.groups, obj{"type": "select", "name": "YG", "hidden": true, "proxies": []string{primary}})
+		primary = "YG"
+	}
+	suffix := (&url.URL{Fragment: primary}).String()
+	dns["nameserver"] = []string{upstream[0] + suffix, upstream[1] + suffix}
 }
 
 func header(o Options, r *Result, controlHost string, proxies []obj, storeSelected bool) obj {

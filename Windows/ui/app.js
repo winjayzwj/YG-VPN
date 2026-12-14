@@ -2,7 +2,7 @@ import { api } from './api.js'
 import {
   modes, origins, actions, kinds, colors, bytes, rateText, networkOptions,
   snapshotRules, latencyText, latencyLevel, importContent, exportFile, importBatches,
-  resolveRoute, needsTakeoverWarning, buildTakeoverPatch, proxyShellCommand,
+  resolveRoute, connectionLabel, needsTakeoverWarning, buildTakeoverPatch, proxyShellCommand,
   createTelemetryBuffer, debounce
 } from './model.js'
 
@@ -175,10 +175,11 @@ function renderTelemetry() {
   if (!state) return
   const current = active(), s = state.settings, traffic = state.traffic || {}
   const connected = Boolean(state.connected) && !quit
-  const phase = traffic.phase
-  const status = quit ? '应用已退出' : connected ? '已连接' : phase === 'failed' ? '连接失败' : phase === 'starting' ? '正在连接' : '未连接'
+  const pending = !connected && state.wanted && state.autoReconnect
+  const status = quit ? '应用已退出' : pending ? '等待重连' : connectionLabel(connected, traffic)
 
-  if (document.body.dataset.connected !== String(connected)) document.body.dataset.connected = String(connected)
+  const verified = status === '已连接'
+  if (document.body.dataset.connected !== String(verified)) document.body.dataset.connected = String(verified)
   setText($('side-status'), status)
   setText($('connection'), status)
   setText($('version'), state.version ? 'v' + state.version + ' · Windows' : 'Windows')
@@ -191,7 +192,7 @@ function renderTelemetry() {
   setText(heroMode, modeName)
 
   const connectBtn = $('connect')
-  setText(connectBtn, connected ? '断开连接' : '连接')
+  setText(connectBtn, connected ? '断开连接' : pending ? '取消重连' : '连接')
   connectBtn.disabled = quit || (!current && !connected) || !!connectBtn.dataset.pending
   $('reconnect').hidden = !connected || quit
   $('probe').disabled = quit || !current || !!$('probe').dataset.pending
@@ -202,16 +203,16 @@ function renderTelemetry() {
   updateTakeoverPill('toggle-tun', {
     live: tunLive,
     enabled: Boolean(s.tunEnabled),
-    liveSub: '已接管全系统 · 点击切回系统代理',
-    armedSub: '待连接 · 点击切回系统代理',
+    liveSub: 'TUN 运行中 · 点击恢复原模式',
+    armedSub: '待连接 · 点击恢复原模式',
     offSub: '未开启 · 点击一键接管'
   })
   updateTakeoverPill('toggle-sysproxy', {
     live: sysLive,
-    enabled: Boolean(s.systemProxyEnabled),
+    enabled: !connected && Boolean(s.systemProxyEnabled),
     liveSub: '已接管浏览器与系统代理应用',
-    armedSub: '已开启 · 连接后接管系统代理',
-    offSub: '未开启 · 点击切换系统代理'
+    armedSub: '连接后按代理归属决定是否接管',
+    offSub: connected && s.systemProxyEnabled ? '已让出 · 点击重新接管' : '未开启 · 点击切换系统代理'
   })
 
   const showWarning = !quit && needsTakeoverWarning({ connected, traffic, settings: s })
@@ -227,7 +228,7 @@ function renderTelemetry() {
 
   const stats = telemetry.summary()
   const rawMs = connected
-    ? (Number.isFinite(traffic.latencyMS) && traffic.latencyMS !== 0 ? traffic.latencyMS : stats.latestLatency)
+    ? (Number.isFinite(traffic.latencyMS) ? traffic.latencyMS : undefined)
     : (latency.get(current?.id) ?? current?.latencyMs)
   const latEl = $('latency')
   setText(latEl, latencyText(rawMs))
@@ -240,7 +241,7 @@ function renderTelemetry() {
   setText(timeoutEl, String(stats.timeouts))
   timeoutEl.style.color = stats.timeouts > 0 ? 'var(--danger)' : ''
 
-  setText($('exit-ip'), connected && traffic.exitIP ? traffic.exitIP : '—')
+  setText($('exit-ip'), connected && traffic.exitVerified && traffic.exitIP ? traffic.exitIP : '—')
   setText($('uptime'), formatUptime(traffic.startedAt, connected))
 
   const port = (connected && (traffic.mixedPort || traffic.httpPort || traffic.socksPort))
@@ -602,9 +603,8 @@ async function saveSettings(patch) {
 async function toggleTakeover(kind, enableOnly = false) {
   if (!state) return
   renderTelemetry()
-  const currentEnabled = kind === 'tun'
-    ? state.settings.tunEnabled
-    : state.settings.systemProxyEnabled && !state.settings.tunEnabled
+  const currentEnabled = kind === 'tun' ? state.settings.tunEnabled
+    : state.connected ? state.traffic.systemProxy : state.settings.systemProxyEnabled
   const target = enableOnly ? true : !currentEnabled
   if (enableOnly && currentEnabled) {
     const live = kind === 'tun' ? Boolean(state.traffic?.tun) : Boolean(state.traffic?.systemProxy)
@@ -613,11 +613,11 @@ async function toggleTakeover(kind, enableOnly = false) {
   if (kind === 'tun' && target && !state.settings.tunEnabled) {
     await api('/api/elevate', {})
   }
-  const patch = buildTakeoverPatch(state.settings, kind, target)
-  await saveSettings(patch)
-  if (patch.tunEnabled) tell('已切换至 TUN 透明代理')
-  else if (patch.systemProxyEnabled) tell('已切换至 Windows 系统代理')
-  else tell('已关闭 Windows 系统代理')
+  await saveSettings(buildTakeoverPatch(kind, target))
+  if (!state.connected) tell('已保存。连接时优先保留其他软件的系统代理。')
+  else if (state.traffic.tun) tell('已切换至 TUN 透明代理')
+  else if (state.traffic.systemProxy) tell('Windows 系统代理已启用')
+  else tell('当前仅使用本地端口')
 }
 
 onButton('toggle-tun', () => toggleTakeover('tun', false))
@@ -626,7 +626,7 @@ onButton('banner-enable-tun', () => toggleTakeover('tun', true))
 onButton('banner-enable-sysproxy', () => toggleTakeover('systemProxy', true))
 
 onButton('connect', async () => {
-  const connect = !state.connected
+  const connect = !state.connected && !(state.wanted && state.autoReconnect)
   if (connect && state.settings.tunEnabled) await api('/api/elevate', {})
   await api(connect ? '/api/connect' : '/api/disconnect', {})
   await refresh()
@@ -931,6 +931,7 @@ function fillSettings(force = false) {
   if (!state) return
   const s = state.settings
   if (!dirty.has(network) && (force || !network.contains(document.activeElement))) {
+    delete network.dataset.modeEdit
     for (const k of ['proxyEnabled', 'systemProxyEnabled', 'tunEnabled']) network.elements[k].checked = !!s[k]
     for (const k of ['mixedPort', 'socksPort', 'httpPort']) network.elements[k].value = s[k] || ''
   }
@@ -949,6 +950,11 @@ function fillSettings(force = false) {
 }
 for (const form of [network, policy]) {
   form.oninput = e => {
+    if (form === network && ['tunEnabled', 'systemProxyEnabled'].includes(e.target.name)) network.dataset.modeEdit = e.target.name
+    if (form === network && e.target.checked) {
+      if (e.target === network.elements.tunEnabled) network.elements.systemProxyEnabled.checked = false
+      if (e.target === network.elements.systemProxyEnabled) network.elements.tunEnabled.checked = false
+    }
     dirty.add(form)
     if (e.target === policy.elements.snapshot) $('snapshot-summary').textContent = ''
     fillSettings()
@@ -986,6 +992,9 @@ async function submitSettings(form, patch) {
 }
 bindForm(network, async () => {
   const patch = networkOptions(network.elements)
+  // A stale port form must never authorize a takeover.
+  if (network.dataset.modeEdit !== 'systemProxyEnabled') delete patch.systemProxyEnabled
+  if (network.dataset.modeEdit !== 'tunEnabled') delete patch.tunEnabled
   if (patch.tunEnabled && !state.settings.tunEnabled) await api('/api/elevate', {})
   await submitSettings(network, patch)
 })

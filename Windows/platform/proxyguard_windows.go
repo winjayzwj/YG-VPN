@@ -1,88 +1,82 @@
 package platform
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
-	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
-var proxyWatch struct {
-	sync.Mutex
-	owner  string
-	writer *os.File
-	done   chan struct{}
-}
-
-// EOF on an inherited anonymous pipe also arrives after Task Manager terminates the desktop.
-// Compare the saved owner inside the proxy mutex so a later launch keeps its own settings.
-func ensureProxyWatchdog() (string, error) {
-	proxyWatch.Lock()
-	defer proxyWatch.Unlock()
-	if proxyWatch.done != nil {
-		select {
-		case <-proxyWatch.done:
-			if proxyWatch.writer != nil {
-				_ = proxyWatch.writer.Close()
-			}
-			proxyWatch.owner = ""
-			proxyWatch.writer = nil
-			proxyWatch.done = nil
-		default:
-			return proxyWatch.owner, nil
-		}
-	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", err
-	}
-	owner := hex.EncodeToString(nonce[:])
+// EOF on the inherited pipe also arrives if Task Manager kills the desktop.
+// The return pipe confirms the child actually parsed the owner before Apply.
+func startProxyGuard(owner string) (guardProcess, error) {
 	exe, err := os.Executable()
 	if err != nil {
-		return "", err
+		return guardProcess{}, err
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		return "", err
+		return guardProcess{}, err
 	}
 	defer reader.Close()
-	cmd := exec.Command(exe, "--proxy-watchdog")
-	cmd.Stdin = reader
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err = cmd.Start(); err != nil {
+	ack, ready, err := os.Pipe()
+	if err != nil {
 		writer.Close()
-		return "", err
+		return guardProcess{}, err
+	}
+	defer ack.Close()
+	cmd := exec.Command(exe, "--proxy-watchdog")
+	cmd.Stdin, cmd.Stdout = reader, ready
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	err = cmd.Start()
+	ready.Close()
+	if err != nil {
+		writer.Close()
+		return guardProcess{}, err
 	}
 	done := make(chan struct{})
-	go func() { cmd.Wait(); close(done) }()
-	if _, err = writer.WriteString(owner); err != nil {
+	go func() { _ = cmd.Wait(); close(done) }()
+	abort := func() {
+		// Never signal parent EOF to a partially armed replacement.
+		_ = cmd.Process.Kill()
 		writer.Close()
-		return "", err
 	}
-	proxyWatch.owner = owner
-	proxyWatch.writer = writer
-	proxyWatch.done = done
-	return owner, nil
+	if _, err = writer.WriteString(owner); err == nil {
+		err = waitGuardReady(ack, done, 5*time.Second)
+	}
+	if err != nil {
+		abort()
+		return guardProcess{}, err
+	}
+	return guardProcess{writer, done, abort}, nil
+}
+
+// RecoverProxyWatchdog re-arms only our still-active session. It never writes
+// WinINet or the receipt. On ErrProxyYielded stop watching; on other errors
+// stop the session and release via the normal owner-checked Restore path.
+func RecoverProxyWatchdog(endpoint string) error {
+	if !validEndpoint(endpoint) {
+		return errors.New("invalid proxy watchdog endpoint")
+	}
+	return withProxyStore(registry.QUERY_VALUE, false, func(s winProxy) error {
+		return proxyWatch.recover(s, endpoint, startProxyGuard)
+	})
 }
 
 func RunProxyWatchdog() error {
-	var key [32]byte
-	if _, err := io.ReadFull(os.Stdin, key[:]); err != nil {
+	owner, err := acknowledgeGuard(os.Stdin, os.Stdout)
+	if err != nil {
 		return err
-	}
-	if _, err := hex.DecodeString(string(key[:])); err != nil {
-		return errors.New("invalid proxy watchdog session")
 	}
 	var extra [1]byte
 	n, err := os.Stdin.Read(extra[:])
 	if n != 0 || (err != io.EOF && !errors.Is(err, windows.ERROR_BROKEN_PIPE)) {
 		return errors.New("invalid proxy watchdog signal")
 	}
-	return updateProxy("", "", string(key[:]))
+	return (&ProxyLease{owner: owner}).Restore()
 }

@@ -98,7 +98,12 @@ func (e *Engine) saveChoiceAndReturn(profileID, group, member string) (map[strin
 	}
 	return choices, nil
 }
-func (e *Engine) replaySelections(s *session) (pending bool, err error) {
+func (e *Engine) replaySelections(s *session, pathChanged bool) (pending bool, err error) {
+	defer func() {
+		if pathChanged {
+			e.requestProbe(s, probeSelection)
+		}
+	}()
 	e.preferencesMu.Lock()
 	defer e.preferencesMu.Unlock()
 	selections, err := e.OfflineSelections(s.profile)
@@ -123,6 +128,7 @@ func (e *Engine) replaySelections(s *session) (pending bool, err error) {
 			if err := s.control.selectProxy(s.ctx, group, member); err != nil {
 				return false, err
 			}
+			pathChanged = true
 			changedGroups = append(changedGroups, group)
 		}
 	}
@@ -139,7 +145,7 @@ func (e *Engine) replayWhenProvidersLoad(s *session) {
 			return
 		case <-time.After(delay):
 		}
-		pending, err := e.replaySelections(s)
+		pending, err := e.replaySelections(s, false)
 		if err == nil && !pending {
 			return
 		}

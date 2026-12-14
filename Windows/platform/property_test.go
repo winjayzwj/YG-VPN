@@ -79,7 +79,15 @@ func TestPropertyProxyStateMachine(t *testing.T) {
 		switch action {
 		case 0: // Apply proxy normally
 			ep := endpoints[rng.IntN(len(endpoints))]
-			if err := changeProxy(store, ep, 17890, 17891, 17892); err != nil {
+			initial := store.live
+			err := changeProxy(store, ep, 17890, 17891, 17892)
+			if errors.Is(err, ErrProxyYielded) && initial != sanitizeDeadLoopbackProxy(initial) {
+				if store.live != initial || store.saved != nil {
+					t.Fatalf("step %d: lost a foreign setting", step)
+				}
+				continue
+			}
+			if err != nil {
 				t.Fatalf("step %d: unexpected ApplyProxy error: %v", step, err)
 			}
 			if store.saved == nil || store.live != (proxyState{Flags: 3, Server: ep}) {
@@ -115,6 +123,8 @@ func TestPropertyProxyStateMachine(t *testing.T) {
 			store.failSet = rng.IntN(2) == 0
 			store.failRefresh = !store.failSet
 			err := changeProxy(store, endpoints[0], 17890)
+			// An occupied setting may be refused before the injected write.
+			store.failSet, store.failRefresh = false, false
 			if err == nil {
 				t.Fatalf("step %d: expected injected failure", step)
 			}

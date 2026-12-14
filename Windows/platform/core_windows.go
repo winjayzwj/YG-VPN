@@ -30,9 +30,9 @@ func (c *tunCore) alive() error {
 	}
 	return fmt.Errorf("TUN core exited with code %d", code)
 }
-func (c *tunCore) close() {
+func (c *tunCore) close() error {
 	if c.job == 0 {
-		return
+		return nil
 	}
 	// Mihomo handles os.Interrupt by removing its routes and adapter. The job
 	// remains the crash fallback if orderly shutdown does not complete.
@@ -46,10 +46,20 @@ func (c *tunCore) close() {
 			kernel.NewProc("FreeConsole").Call()
 		}
 	}
-	windows.CloseHandle(c.job)
+	err := windows.CloseHandle(c.job)
 	c.job = 0
-	windows.WaitForSingleObject(c.process, windows.INFINITE)
-	windows.CloseHandle(c.process)
+	defer windows.CloseHandle(c.process)
+	if err != nil {
+		return err
+	}
+	wait, err := windows.WaitForSingleObject(c.process, 1000)
+	if err != nil {
+		return err
+	}
+	if wait != 0 {
+		return fmt.Errorf("TUN process shutdown unconfirmed (%d)", wait)
+	}
+	return nil
 }
 func launchTUNCore(exe, dir, cfg string) (*tunCore, error) {
 	job, e := windows.CreateJobObject(nil, nil)

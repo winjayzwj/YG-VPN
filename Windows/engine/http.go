@@ -125,7 +125,13 @@ func (e *Engine) handle(path string, r *http.Request) (any, error) {
 		if err := readJSON(r, &input); err != nil {
 			return nil, err
 		}
-		e.probe(s)
+		if done := e.requestProbe(s, probeRegular); done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		return e.Status(), nil
 	case "groups", "proxies":
 		m, err := s.control.proxies(ctx)
@@ -183,7 +189,7 @@ func (e *Engine) handle(path string, r *http.Request) (any, error) {
 			}
 		}
 		if err == nil && input.Kind == "proxies" {
-			_, err = e.replaySelections(s)
+			_, err = e.replaySelections(s, true)
 		}
 		return nil, err
 	}
@@ -279,5 +285,37 @@ func (e *Engine) diagnostics() any {
 	}
 	// The shareable report is an allowlist of platform and local numeric state.
 	report := fmt.Sprintf("意构加速 · %s/%s\n引擎 %s\n进程提权 %t · TUN %s · 系统代理 %t\nDNS 缓存刷新 %s\n混合 %d · HTTP %d · SOCKS %d\n接收 %d B · 发送 %d B\n延时 %d ms\n核心 %t · Wintun %t\nGeoSite %t · GeoIP %t · MMDB %t", runtime.GOOS, runtime.GOARCH, st.Phase, platform.IsElevated(), tunText, st.SystemProxy, dnsFlushText, st.MixedPort, st.HTTPPort, st.SocksPort, st.RX, st.TX, st.LatencyMS, files["mihomo.exe"], files["wintun.dll"], files["GeoData/geosite.dat"], files["GeoData/geoip.metadb"], files["GeoData/country.mmdb"])
+	if st.Running {
+		last := "尚未验证"
+		if !st.LastVerifiedAt.IsZero() {
+			last = st.LastVerifiedAt.Format("2006-01-02 15:04:05 UTC")
+		}
+		exit := "验证中"
+		switch st.Evidence.Reason {
+		case "direct_selection":
+			exit = "当前策略组选择直连"
+		case "route_unknown":
+			exit = "策略组的实际出口无法确认"
+		case "route_changed":
+			exit = "探测期间线路发生变化"
+		case "tun_ports_unverified":
+			exit = "TUN 的 DNS 或 SOCKS 监听归属未确认"
+		case "cache_unconfirmed":
+			exit = "核心 DNS 缓存刷新未确认"
+		case "controller_unavailable":
+			exit = "本地控制器不可用"
+		case "exit_verified":
+			exit = "通过"
+		case "exit_unverified":
+			exit = "未通过（仅延迟可用）"
+		case "probe_failed":
+			exit = "未通过"
+		case "network_unavailable":
+			exit = "已暂停（网络不可用）"
+		case "expired":
+			exit = "证据已失效"
+		}
+		report += fmt.Sprintf("\n出口验证 %s · DNS 验证未知\n上次出口验证 %s", exit, last)
+	}
 	return map[string]any{"status": st, "files": files, "dnsFlush": dnsFlush, "report": report}
 }
