@@ -187,6 +187,7 @@ def input_files(arch, payload):
     extract("wintun.zip", "wintun/LICENSE.txt", assets / "licenses/Wintun.txt")
     extract("mihomo-source.zip", f"mihomo-{COMMIT}/LICENSE", assets / "licenses/Mihomo.txt")
     shutil.copyfile(PKG / "netcore.py", assets / "licenses/netcore.py.txt")
+    shutil.copyfile(PKG / "mihomo.patch", assets / "licenses/mihomo.patch.txt")
     for name in ["mihomo.exe", "wintun.dll"]:
         check_pe(assets / name, arch)
 
@@ -219,7 +220,7 @@ def build(version, arch):
             mod = json.loads(subprocess.check_output(["go", "mod", "download", "-json", module+"@"+revision],
                                                      cwd=src, env=env, text=True))
             moddir = Path(mod["Dir"])
-            legal = [p for p in moddir.iterdir() if p.is_file() and p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))]
+            legal = [p for p in moddir.iterdir() if p.is_file() and p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "ATTRIB", "PATENTS"))]
             if not legal:
                 raise SystemExit("No redistribution notice found for " + module)
             dest = payload / "assets/licenses/Go" / (module + "@" + revision)

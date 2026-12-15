@@ -65,6 +65,9 @@ func (c controller) request(ctx context.Context, method, path string, body any) 
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secret)
+	if pin, _ := ctx.Value(probeInstanceKey{}).(string); validProbePin(pin) && strings.HasSuffix(req.URL.Path, "/delay") {
+		req.Header.Set("X-YG-Probe", pin)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -111,10 +114,14 @@ func (c controller) CloseGroupConnections(ctx context.Context, group string) err
 	if group == "" {
 		return nil
 	}
-	return c.closeGroupsConnections(ctx, []string{group})
+	ids, err := c.groupConnections(ctx, []string{group})
+	if err != nil {
+		return err
+	}
+	return c.closeIDs(ctx, ids)
 }
 
-func (c controller) closeGroupsConnections(ctx context.Context, groups []string) error {
+func (c controller) groupConnections(ctx context.Context, groups []string) ([]string, error) {
 	targets := make(map[string]struct{}, len(groups))
 	for _, g := range groups {
 		g = strings.TrimSpace(g)
@@ -123,7 +130,7 @@ func (c controller) closeGroupsConnections(ctx context.Context, groups []string)
 		}
 	}
 	if len(targets) == 0 {
-		return nil
+		return nil, nil
 	}
 	listCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -134,7 +141,7 @@ func (c controller) closeGroupsConnections(ctx context.Context, groups []string)
 		} `json:"connections"`
 	}
 	if err := c.get(listCtx, "/connections", &snapshot); err != nil {
-		return fmt.Errorf("查询活跃连接失败: %w", err)
+		return nil, fmt.Errorf("查询活跃连接失败: %w", err)
 	}
 	ids := make([]string, 0, len(snapshot.Connections))
 	seen := make(map[string]struct{}, len(snapshot.Connections))
@@ -158,6 +165,10 @@ func (c controller) closeGroupsConnections(ctx context.Context, groups []string)
 			ids = append(ids, id)
 		}
 	}
+	return ids, nil
+}
+
+func (c controller) closeIDs(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -365,7 +376,11 @@ func (e *Engine) sample(s *session) {
 func (e *Engine) readTraffic(s *session, idle time.Duration) bool {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
-	resp, err := s.control.request(ctx, "GET", "/traffic", nil)
+	path := "/traffic"
+	if s.watchRoute {
+		path += "?yg-watch=" + url.QueryEscape(s.routeRoot)
+	}
+	resp, err := s.control.request(ctx, "GET", path, nil)
 	if err != nil {
 		return false
 	}
@@ -379,12 +394,21 @@ func (e *Engine) readTraffic(s *session, idle time.Duration) bool {
 		var tick struct {
 			Up, Down           int64
 			UpTotal, DownTotal *int64
+			Route              string
+			At                 int64
+			Event              bool
 		}
 		if dec.Decode(&tick) != nil || ctx.Err() != nil {
 			return received
 		}
 		timer.Reset(idle)
 		received = true
+		if s.watchRoute {
+			e.observeRoute(s, tick.Route, time.UnixMilli(tick.At))
+			if tick.Event {
+				continue
+			}
+		}
 		if tick.UpTotal == nil || tick.DownTotal == nil {
 			// Some core versions expose only rates here. Account actual bytes via /connections.
 			e.sample(s)
@@ -405,6 +429,9 @@ func (e *Engine) traffic(s *session) {
 		e.mu.Lock()
 		if e.active == s {
 			e.status.RXRate, e.status.TXRate = 0, 0
+			if s.watchRoute {
+				e.lostRoute(s)
+			}
 		}
 		e.mu.Unlock()
 		select {
@@ -420,12 +447,17 @@ func (e *Engine) monitor(s *session) {
 	go e.traffic(s)
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
+	check := time.NewTicker(5 * time.Second)
+	defer check.Stop()
+	e.requestProbe(s, probeRegular)
 	for {
-		e.requestProbe(s, probeRegular)
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-tick.C:
+			e.requestProbe(s, probeRegular)
+		case <-check.C:
+			e.checkRoute(s)
 		}
 	}
 }
@@ -437,6 +469,9 @@ const (
 	probeSelection
 	probeNetwork
 )
+
+// The IP Helper callback must not block on a desktop lock or lose an A-B-A change.
+func (e *Engine) MarkNetworkEvent() { e.pathHints.Add(1) }
 
 // NetworkChanged signals a known change when the caller has no path identity.
 func (e *Engine) NetworkChanged() { e.requestProbe(nil, probeNetwork) }
@@ -501,7 +536,7 @@ func (e *Engine) requestProbe(s *session, reason probeReason) <-chan struct{} {
 }
 
 func (e *Engine) requestProbeLocked(s *session, reason probeReason) <-chan struct{} {
-	if s == nil || s != e.active || e.networkUnavailable || s.ctx.Err() != nil {
+	if s == nil || s != e.active || e.networkUnavailable || s.ctx.Err() != nil || s.changing.Load() != 0 {
 		return nil
 	}
 	now := time.Now()
@@ -510,6 +545,7 @@ func (e *Engine) requestProbeLocked(s *session, reason probeReason) <-chan struc
 	}
 	switch reason {
 	case probeSelection:
+		s.failedProbes, s.firstFailure = 0, time.Time{}
 		e.status.clearProbe("checking")
 		s.probeAfter = time.Time{}
 		if s.probeCancel != nil {
@@ -558,11 +594,20 @@ func (e *Engine) runProbes(s *session) {
 		// I/O invalidate it even while the debounce timer is active.
 		e.mu.Lock()
 		path, resetDNS := e.networkPath, s.resetDNS
+		epoch := e.pathHints.Load()
+		if epoch != s.proofEpoch {
+			resetDNS = s.process != nil
+			s.failedProbes, s.firstFailure = 0, time.Time{}
+			e.status.clearProbe("checking")
+		}
 		s.probePending = false
 		e.mu.Unlock()
 		var result pathResult
 		if resetDNS && !s.flushResolver(ctx) {
 			result = pathResult{reason: "cache_unconfirmed", checked: time.Now().UTC()}
+			if s.relaySlot != nil {
+				result.relay = s.relaySlot.Load()
+			}
 		} else {
 			result = probePath(ctx, s)
 		}
@@ -572,6 +617,16 @@ func (e *Engine) runProbes(s *session) {
 		cancel()
 		if e.active != s {
 			break
+		}
+		if epoch != e.pathHints.Load() {
+			e.status.clearProbe("route_changed")
+			s.failedProbes, s.firstFailure = 0, time.Time{}
+			s.resetDNS = s.process != nil
+			if rechecked {
+				break
+			}
+			s.probePending = true
+			s.probeAfter = time.Now().Add(300 * time.Millisecond)
 		}
 		if canceled || s.probePending || path != e.networkPath {
 			// Further unkeyed hints make the recheck inconclusive. Let the next
@@ -589,6 +644,7 @@ func (e *Engine) runProbes(s *session) {
 			s.probeAfter = time.Now().Add(1500 * time.Millisecond)
 			continue
 		}
+		s.proofEpoch = epoch
 		e.status.recordProbe(s, result)
 		if s.failedProbes >= 3 {
 			s.probeAfter = time.Now().Add(15 * time.Second)
@@ -606,13 +662,27 @@ func (st *Status) clearProbe(reason string) {
 	st.Evidence = ProbeEvidence{NetworkAvailable: reason != "network_unavailable", Latency: "unknown", Exit: "unknown", DNS: "unknown", Reason: reason}
 }
 
+func localFailure(reason string) bool {
+	return reason == "controller_unavailable" || reason == "cache_unconfirmed"
+}
+
 func (st *Status) recordProbe(s *session, result pathResult) {
+	if localFailure(st.Evidence.Reason) != localFailure(result.reason) || s.verifiedRelay != result.relay {
+		s.failedProbes, s.firstFailure = 0, time.Time{}
+	}
+	if result.route != nil {
+		if s.probeRoute != nil && !slices.Equal(s.probeRoute, result.route) {
+			s.failedProbes, s.firstFailure = 0, time.Time{}
+		}
+		s.probeRoute = result.route
+	}
+	s.verifiedRelay = result.relay
 	latency, ip, checked := result.latency, result.ip, result.checked
 	if result.reason != "" {
 		st.clearProbe(result.reason)
 		st.Evidence.CheckedAt = checked
 		st.Health = HealthDegraded
-		if result.reason == "controller_unavailable" || result.reason == "cache_unconfirmed" {
+		if localFailure(result.reason) {
 			st.Health = s.pathHealth(-1, "", checked)
 		} else {
 			// A deliberate direct choice or an indeterminate route is not
@@ -685,7 +755,14 @@ func (s *session) exitProbeClient() *http.Client {
 	s.probeClientOnce.Do(func() {
 		proxy, _ := url.Parse("http://" + loopback(s.probe))
 		transport := &http.Transport{
-			Proxy:             http.ProxyURL(proxy),
+			Proxy: http.ProxyURL(proxy),
+			GetProxyConnectHeader: func(ctx context.Context, _ *url.URL, _ string) (http.Header, error) {
+				id, _ := ctx.Value(probeInstanceKey{}).(string)
+				if !validProbePin(id) {
+					return nil, errors.New("缺少出口实例标识")
+				}
+				return http.Header{"X-Yg-Probe": {id}}, nil
+			},
 			DialContext:       s.control.dialContext(),
 			DisableKeepAlives: true, // Verify a fresh path even if the previous group still has open connections.
 		}

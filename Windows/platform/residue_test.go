@@ -180,3 +180,32 @@ func TestTunnelProbeRejectsSilentTCP(t *testing.T) {
 		t.Fatal("UDP alone certified a dead TCP path")
 	}
 }
+
+func TestPropertyTunnelReadiness(t *testing.T) {
+	for mask := 0; mask < 256; mask++ {
+		l := tunLink{luid: 70, index4: 13, index6: 14, up: mask&1 != 0, require6: mask&2 != 0}
+		if mask&4 != 0 {
+			l.index6 = 0
+		}
+		if mask&8 != 0 {
+			l.luid++
+		}
+		best := func(ip netip.Addr) (uint32, error) {
+			if ip.Is4() {
+				return 13 + uint32(mask&16), nil
+			}
+			return 14 + uint32(mask&32), nil
+		}
+		route := l.ready(70, (tunRequest{}).routeSamples(), best)
+		probe := l.probe(t.Context(), best, func(_ context.Context, src, peer netip.Addr, _ string) bool {
+			if src.Is4() {
+				return mask&64 == 0
+			}
+			return mask&128 == 0
+		})
+		want := l.up && l.luid == 70 && mask&16 == 0 && (!l.require6 || l.index6 != 0) && (l.index6 == 0 || mask&32 == 0)
+		if route != want || route && probe != (mask&64 == 0 && (l.index6 == 0 || mask&128 == 0)) {
+			t.Fatal("partial tunnel readiness", mask)
+		}
+	}
+}

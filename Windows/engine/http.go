@@ -182,6 +182,9 @@ func (e *Engine) handle(path string, r *http.Request) (any, error) {
 		if (input.Kind != "proxies" && input.Kind != "rules") || !validItem(input.Name) {
 			return nil, bad("无效的提供者")
 		}
+		if input.Kind == "proxies" {
+			defer e.changingSelection(s)()
+		}
 		err := s.control.json(ctx, "PUT", "/providers/"+input.Kind+"/"+url.PathEscape(input.Name), nil, nil)
 		if s.providerErrors != nil {
 			if msg := s.providerErrors()[input.Kind+"/"+input.Name]; msg != "" {
@@ -189,7 +192,7 @@ func (e *Engine) handle(path string, r *http.Request) (any, error) {
 			}
 		}
 		if err == nil && input.Kind == "proxies" {
-			_, err = e.replaySelections(s, true)
+			_, err = e.replaySelections(s)
 		}
 		return nil, err
 	}

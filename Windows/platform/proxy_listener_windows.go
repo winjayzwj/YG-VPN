@@ -13,10 +13,19 @@ var proxyTCPTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtende
 
 var _ listenerStore = winProxy{}
 
-func proxyListenerOwner(ep netip.AddrPort) (uint32, error) {
-	family := uintptr(windows.AF_INET)
+// Each native commit gets one short-lived TCP table per address family.
+func (p winProxy) batchListeners() proxyStore {
+	p.listeners = new([2][]byte)
+	return p
+}
+
+func (p winProxy) proxyListenerOwner(ep netip.AddrPort) (uint32, error) {
+	family, slot := uintptr(windows.AF_INET), 0
 	if ep.Addr().Is6() {
-		family = windows.AF_INET6
+		family, slot = windows.AF_INET6, 1
+	}
+	if p.listeners != nil && p.listeners[slot] != nil {
+		return proxyListenerPID(p.listeners[slot], ep)
 	}
 	buf := make([]byte, 16<<10)
 	for range 3 {
@@ -32,17 +41,20 @@ func proxyListenerOwner(ep netip.AddrPort) (uint32, error) {
 		if size > uint32(len(buf)) {
 			return 0, errors.New("invalid TCP listener table size")
 		}
+		if p.listeners != nil {
+			p.listeners[slot] = buf[:size]
+		}
 		return proxyListenerPID(buf[:size], ep)
 	}
 	return 0, errors.New("TCP listener table changed repeatedly")
 }
 
-func (winProxy) listener(endpoint string, requireChild bool) (uint32, uint64, error) {
+func (p winProxy) listener(endpoint string, requireChild bool) (uint32, uint64, error) {
 	ep, err := netip.ParseAddrPort(endpoint)
 	if err != nil || !ep.Addr().IsLoopback() || ep.Port() == 0 {
 		return 0, 0, errors.New("invalid loopback listener")
 	}
-	pid, err := proxyListenerOwner(ep)
+	pid, err := p.proxyListenerOwner(ep)
 	if err != nil || pid == 0 {
 		return 0, 0, err
 	}

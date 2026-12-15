@@ -67,8 +67,9 @@ func TestPropertyReadChannelMalformedZip(t *testing.T) {
 	validPayload := func(overrides map[string]any) []byte {
 		m := map[string]any{
 			"platform": "windows",
-			"version":  "2.0.0",
+			"version":  "2.0.0", "forceUpdate": false, "notes": "",
 			"assets": map[string]any{
+				"arm64": map[string]any{"sha256": strings.Repeat("a", 64), "size": 1024},
 				"amd64": map[string]any{
 					"sha256": strings.Repeat("a", 64),
 					"size":   1024,

@@ -9,52 +9,62 @@ import (
 	"testing"
 )
 
-func TestTUNNoPublicPlainDNS(t *testing.T) {
-	for _, group := range []string{"Route", "自动选择", "A&B", "group=x", "RULES", "with # and %"} {
-		t.Run(group, func(t *testing.T) {
-			o := DefaultOptions()
-			o.TunEnabled = true
-			raw := fmt.Sprintf("proxies: [{name: node1, type: socks5, server: example.org, port: 443}]\nproxy-groups: [{name: %q, type: select, proxies: [node1]}]\nrules: [MATCH,DIRECT]\n", group)
-			raw = strings.ReplaceAll(raw, "[MATCH,DIRECT]", "['MATCH,DIRECT']")
-			r, cfg := compileOK(t, raw, o)
-			dns := cfg["dns"].(obj)
-			for _, k := range []string{"nameserver", "default-nameserver", "direct-nameserver", "proxy-server-nameserver"} {
-				list := anyStrings(dns[k])
-				if len(list) == 0 {
-					t.Fatal("absent", k)
-				}
-				for _, s := range list {
-					u, err := url.Parse(s)
-					if err != nil || u.Scheme != "https" || u.Path != "/dns-query" || !netip.MustParseAddr(u.Hostname()).Is4() {
-						t.Fatalf("unsafe %s %q", k, s)
+func TestPropertyTunnelDNSRoute(t *testing.T) {
+	for _, group := range []string{"Route", "自动选择", "A&B", "group=x", "RULES", "with # and %", "%26", "节点=A&B", "a/b+c", "🌐"} {
+		raw := fmt.Sprintf("proxies: [{name: node1, type: socks5, server: example.org, port: 443}]\nproxy-groups: [{name: %q, type: select, proxies: [node1]}]\nrules: ['MATCH,DIRECT']\n", group)
+		for _, mode := range []string{"rule", "global", "direct"} {
+			for _, tun := range []bool{false, true} {
+				o := DefaultOptions()
+				o.Mode, o.TunEnabled = mode, tun
+				r, cfg := compileOK(t, raw, o)
+				dns := cfg["dns"].(obj)
+				if !tun {
+					if !slices.Equal(anyStrings(dns["nameserver"]), []string{"223.5.5.5", "119.29.29.29"}) {
+						t.Fatal("local resolver changed", group, mode)
 					}
+					continue
+				}
+				route := r.PrimaryGroup
+				if mode == "direct" {
+					route = ""
+				} else if strings.ContainsAny(route, "&=") || route == "RULES" {
+					route = "YG"
+					if !slices.ContainsFunc(cfg["proxy-groups"].([]any), func(item any) bool {
+						g := item.(obj)
+						return g["name"] == route && g["hidden"] == true && slices.Equal(anyStrings(g["proxies"]), []string{r.PrimaryGroup})
+					}) {
+						t.Fatal("unbound DNS route", group)
+					}
+				}
+				for _, k := range []string{"nameserver", "default-nameserver", "direct-nameserver", "proxy-server-nameserver"} {
+					want := ""
 					if k == "nameserver" {
-						if u.Fragment == "" || strings.ContainsAny(u.Fragment, "&=") || u.Fragment == "RULES" {
-							t.Fatalf("invalid route fragment %q", u.Fragment)
+						want = route
+					}
+					list := anyStrings(dns[k])
+					if len(list) != 2 {
+						t.Fatal("missing resolver", k)
+					}
+					for _, s := range list {
+						u, err := url.Parse(s)
+						if err != nil || u.Scheme != "https" || u.Path != "/dns-query" || !netip.MustParseAddr(u.Hostname()).Is4() || u.Fragment != want {
+							t.Fatalf("unsafe %s for %q/%s: %q", k, group, mode, s)
 						}
-						if u.Fragment != r.PrimaryGroup {
-							ok := false
-							for _, v := range cfg["proxy-groups"].([]any) {
-								g := v.(obj)
-								if g["name"] == u.Fragment && g["hidden"] == true && len(anyStrings(g["proxies"])) == 1 && anyStrings(g["proxies"])[0] == r.PrimaryGroup {
-									ok = true
-								}
-							}
-							if !ok {
-								t.Fatal("unbound DNS route")
-							}
+					}
+				}
+				for _, k := range []string{"nameserver-policy", "proxy-server-nameserver-policy"} {
+					p := dns[k].(obj)
+					if len(p) != 4 {
+						t.Fatal("unexpected DNS exception", k)
+					}
+					for _, zone := range []string{"+.lan", "+.local", "+.home.arpa", "+.internal"} {
+						if !slices.Equal(anyStrings(p[zone]), []string{"system"}) {
+							t.Fatal(k, zone)
 						}
-					} else if u.Fragment != "" {
-						t.Fatal("recursive bootstrap or direct lookup")
 					}
 				}
 			}
-			for key := range dns["nameserver-policy"].(obj) {
-				if !strings.HasPrefix(key, "+.") {
-					t.Errorf("unexpected system exception %q", key)
-				}
-			}
-		})
+		}
 	}
 }
 

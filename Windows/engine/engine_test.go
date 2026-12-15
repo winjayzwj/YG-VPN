@@ -585,7 +585,7 @@ func TestSelectProxyClosesOnlyTargetGroupConnections(t *testing.T) {
 	mu.Lock()
 	got := slices.Clone(events)
 	mu.Unlock()
-	want := []string{"PUT:/proxies/AI", "GET:/connections", "DELETE:/connections/c-ai"}
+	want := []string{"GET:/connections", "PUT:/proxies/AI", "DELETE:/connections/c-ai"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"ygvpn/windows/account"
 )
@@ -85,8 +87,17 @@ func newer(a, b string) bool {
 }
 
 func readChannel(b []byte, current, arch string) (updateInfo, error) {
+	// Match maintenance.ps1's single-entry directory, including its exact end offset.
+	if len(b) < 22 || len(b) > channelMaxBytes {
+		return updateInfo{}, errors.New("Windows 发布清单无效")
+	}
+	end := b[len(b)-22:]
+	size, offset := binary.LittleEndian.Uint32(end[12:]), binary.LittleEndian.Uint32(end[16:])
+	if !bytes.Equal(end[:12], []byte{'P', 'K', 5, 6, 0, 0, 0, 0, 1, 0, 1, 0}) || size > 65535 || uint64(offset)+uint64(size) != uint64(len(b)-22) || binary.LittleEndian.Uint16(end[20:]) != 0 {
+		return updateInfo{}, errors.New("Windows 发布清单目录无效")
+	}
 	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
-	if err != nil || len(z.File) != 1 || z.File[0].Name != "release.json" || z.File[0].UncompressedSize64 > 65536 {
+	if err != nil || len(z.File) != 1 || z.File[0].Name != "release.json" || z.File[0].UncompressedSize64 >= 65536 {
 		return updateInfo{}, errors.New("Windows 发布清单无效")
 	}
 	f, err := z.File[0].Open()
@@ -94,30 +105,36 @@ func readChannel(b []byte, current, arch string) (updateInfo, error) {
 		return updateInfo{}, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 65537))
-	if err != nil || len(data) > 65536 {
+	data, err := io.ReadAll(io.LimitReader(f, 65536))
+	if err != nil || len(data) >= 65536 || !utf8.Valid(data) {
 		return updateInfo{}, errors.New("Windows 发布清单超过大小限制或已损坏")
 	}
 	var m struct {
-		Platform, Version, Notes string
-		ForceUpdate              bool
-		Assets                   map[string]struct {
+		Platform, Version string
+		Notes             *string
+		ForceUpdate       *bool
+		Assets            map[string]struct {
 			SHA256 string
 			Size   int64
 		}
 	}
-	if err = json.Unmarshal(data, &m); err != nil || m.Platform != "windows" || !numericVersion.MatchString(m.Version) {
+	if err = json.Unmarshal(data, &m); err != nil || m.Platform != "windows" || m.Notes == nil || m.ForceUpdate == nil || !numericVersion.MatchString(m.Version) {
 		return updateInfo{}, errors.New("Windows 发布清单平台或版本无效")
 	}
-	asset := m.Assets[arch]
-	hash, err := hex.DecodeString(asset.SHA256)
-	if err != nil || len(hash) != 32 || asset.Size < 1 || asset.Size > 512<<20 {
-		return updateInfo{}, errors.New("此架构缺少可校验的 Windows 安装包")
+	if arch != "amd64" && arch != "arm64" {
+		return updateInfo{}, errors.New("不支持的 Windows 架构")
+	}
+	for _, cpu := range []string{"amd64", "arm64"} {
+		asset := m.Assets[cpu]
+		hash, err := hex.DecodeString(asset.SHA256)
+		if err != nil || len(hash) != 32 || asset.Size < 1 || asset.Size > 512<<20 {
+			return updateInfo{}, fmt.Errorf("缺少可校验的 Windows %s 安装包", cpu)
+		}
 	}
 	if !newer(m.Version, current) {
 		return updateInfo{Version: current}, nil
 	}
-	return updateInfo{true, m.Version, m.Notes, m.ForceUpdate}, nil
+	return updateInfo{true, m.Version, *m.Notes, *m.ForceUpdate}, nil
 }
 
 func (u *updater) info() updateInfo { u.mu.Lock(); defer u.mu.Unlock(); return u.latest }
@@ -185,6 +202,10 @@ func fetchUpdateWithFallback(
 func (u *updater) check(ctx context.Context) (updateInfo, error) {
 	u.checkMu.Lock()
 	defer u.checkMu.Unlock()
+	// An invalid or withdrawn channel must revoke the earlier install permission.
+	u.mu.Lock()
+	u.latest = updateInfo{}
+	u.mu.Unlock()
 	var data []byte
 	url := fmt.Sprintf("%s?check=%d", channelURL, time.Now().UnixNano())
 	err := fetchUpdateWithFallback(ctx, url, u.localProxyURL(), channelDirectHTTP, channelProxyHTTP, channelLocalProxyHTTP, "意构加速 Windows 更新渠道", func(resp *http.Response) (bool, error) {

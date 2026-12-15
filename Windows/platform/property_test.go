@@ -24,12 +24,12 @@ func (f *faultProxyStore) snapshot() (proxyState, error) {
 	return f.live, nil
 }
 
-func (f *faultProxyStore) set(s proxyState) error {
+func (f *faultProxyStore) set(s proxyWrite) error {
 	if f.failSet {
 		f.failSet = false
 		return errors.New("injected set failure")
 	}
-	f.live = s
+	f.live = s.to
 	return nil
 }
 
@@ -190,10 +190,77 @@ type rollbackFailStore struct {
 	setCalls  *int
 }
 
-func (r *rollbackFailStore) set(s proxyState) error {
+func (r *rollbackFailStore) set(s proxyWrite) error {
 	*r.setCalls++
 	if *r.setCalls == r.failSetAt {
 		return errors.New("injected rollback set failure")
 	}
 	return r.faultProxyStore.set(s)
+}
+
+func TestPropertyJournalOwnership(t *testing.T) {
+	mockProxyIO(t)
+	rng := rand.New(rand.NewPCG(247, 97))
+	for trial := 0; trial < 512; trial++ {
+		l, s := proxyWithIDs(t, priorEP)
+		l.owner = "current"
+		s.saved.Owner = l.owner
+		s.start[sessionEP] = 1 + rng.Uint64()>>1
+		s.saved.AppliedListener.Started = s.start[sessionEP]
+		s.start[priorEP] = 1 + rng.Uint64()>>1
+		s.saved.BeforeListeners[priorEP] = listenerID{20, s.start[priorEP]}
+		mask := trial % 32
+		if mask&1 != 0 {
+			s.live = proxyState{3, "changed.invalid:8001"}
+		}
+		if mask&2 != 0 {
+			s.start[sessionEP]++
+		}
+		if mask&4 != 0 {
+			s.start[priorEP]++
+		}
+		if mask&8 != 0 {
+			s.saved.Owner = "other"
+		}
+		if mask&16 != 0 {
+			s.live.Flags = 1
+		}
+		before := s.live
+		if err := l.change(s, "", false); err != nil {
+			t.Fatal(trial, err)
+		}
+		if mask&27 != 0 {
+			if s.live != before || s.writes != 0 || !l.yielded {
+				t.Fatal("overwrote takeover", trial)
+			}
+		} else {
+			want := proxyState{11, priorEP}
+			if mask&4 != 0 {
+				want = proxyState{9, ""}
+			}
+			if s.live != want || s.writes != 1 {
+				t.Fatal("incorrect restoration", trial)
+			}
+		}
+		writes := s.writes
+		if err := l.change(s, "", false); err != nil || writes != s.writes {
+			t.Fatal("non-idempotent recovery", trial)
+		}
+	}
+}
+
+func TestPropertyRouteIdentityAndDebounce(t *testing.T) {
+	for bits := 0; bits < 256; bits++ {
+		owner := uint64(1 + bits)
+		foreign := owner + uint64(bits&1)
+		if got := tunnelRouteRemains(owner, foreign, uint32(bits&2), uint32(bits&4), bits&8 != 0); got != (bits&15 == 4) {
+			t.Fatal("route", bits)
+		}
+		var f tunnelFailures
+		for i := 0; i < 8; i++ {
+			if f.failed(bits&(1<<i) != 0) != (i > 0 && (bits>>(i-1))&3 == 0) {
+				t.Fatal("missed heartbeat", bits, i)
+			}
+		}
+	}
 }

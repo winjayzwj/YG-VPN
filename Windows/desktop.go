@@ -28,9 +28,11 @@ type desktop struct {
 	assetsDir      string
 	networkChanged chan struct{}
 	suspended      atomic.Bool
+	powerChanged   atomic.Bool
 	closing        atomic.Bool
 	mu             sync.Mutex
 	lib            library
+	lastPreview    *previewCache
 	libPath        string
 	persist        func(string, library) error
 	wantConnection bool
@@ -59,28 +61,30 @@ type sourceView struct {
 }
 
 func (d *desktop) list() []sourceView {
-	items := []sourceView{}
+	sources := d.account.SourceList()
+	items := make([]sourceView, 0, len(d.lib.Entries)+len(sources))
 	for _, e := range d.lib.Entries {
 		items = append(items, sourceView{SourceInfo: account.SourceInfo{ID: e.ID, Name: e.Name, Kind: e.Kind, Format: e.Kind, UpdatedAt: e.Updated.Format(time.RFC3339)}, Groups: e.Groups, BatchID: e.BatchID, BatchName: e.BatchName, Remote: e.URL != "", ViaProxy: e.ViaProxy, Usage: e.Usage})
 	}
-	for _, s := range d.account.SourceList() {
+	for _, s := range sources {
 		items = append(items, sourceView{SourceInfo: s, ReadOnly: true})
 	}
 	return items
 }
 
-func (d *desktop) raw(l library, id string) ([]byte, error) {
+func (d *desktop) source(l library, id string) (string, string) {
 	if i := l.index(id); i >= 0 {
-		return []byte(l.Entries[i].Data), nil
+		return l.Entries[i].Name, l.Entries[i].Data
 	}
-	m, err := d.account.Sources()
-	if err != nil {
-		return nil, err
+	return d.account.Source(id)
+}
+
+func (d *desktop) raw(l library, id string) ([]byte, error) {
+	_, data := d.source(l, id)
+	if data == "" {
+		return nil, errors.New("请先选择可用的节点或订阅")
 	}
-	if b, ok := m[id]; ok {
-		return b, nil
-	}
-	return nil, errors.New("请先选择可用的节点或订阅")
+	return []byte(data), nil
 }
 
 func (d *desktop) start(l library) error { return d.startWithProxyConsent(l, false) }
@@ -149,11 +153,8 @@ func (d *desktop) refreshTray() {
 		s = "等待重连"
 	}
 	if active {
-		for _, v := range d.list() {
-			if v.ID == d.lib.Selected {
-				s += " · " + v.Name
-				break
-			}
+		if name, _ := d.source(d.lib, d.lib.Selected); name != "" {
+			s += " · " + name
 		}
 	}
 	if ms := st.LatencyMS; active && d.lib.TrayLatency && ms > 0 {
@@ -184,6 +185,7 @@ func (d *desktop) reconcile() {
 	if d.closing.Load() {
 		return
 	}
+	d.lastPreview = nil
 	b, err := d.raw(d.lib, d.lib.Selected)
 	isAccountSource := strings.HasPrefix(d.lib.Selected, "node:") || strings.HasPrefix(d.lib.Selected, "cloud:")
 	if owner, ok := d.billingID.Load().(string); ok && owner != "" && isAccountSource && owner != d.account.BillingIdentity() {
@@ -273,6 +275,11 @@ func (d *desktop) applyChange(next library, reconnect, explicit bool) error {
 	}
 	if err := d.persist(d.libPath, next); err != nil {
 		if wasActive {
+			if explicit && !old.SystemProxy && previous.Settings.SystemProxyEnabled {
+				// A saved preference may already have yielded to another manager.
+				err = errors.Join(err, d.engine.CancelProxyConsent())
+				previous.Settings.SystemProxyEnabled = false
+			}
 			if restoreErr := d.start(previous); restoreErr != nil {
 				return errors.Join(err, restoreErr)
 			}
@@ -289,6 +296,7 @@ func (d *desktop) applyChange(next library, reconnect, explicit bool) error {
 			d.switchDeadline = time.Now().Add(switchWindow)
 		}
 	}
+	d.lastPreview = nil
 	d.lib = next
 	return nil
 }
@@ -310,8 +318,10 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	l := d.lib
-	l.Entries = slices.Clone(l.Entries)
 	i := l.index(p.ID)
+	if i < 0 && (action == "delete" || action == "rename" || action == "export") {
+		return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
+	}
 	switch action {
 	case "bulk":
 		return d.bulk(p)
@@ -320,7 +330,7 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 			return nil, errors.New("没有选中导入记录")
 		}
 		before := len(l.Entries)
-		l.Entries = slices.DeleteFunc(l.Entries, func(v entry) bool { return v.BatchID == p.ID })
+		l.Entries = slices.DeleteFunc(slices.Clone(l.Entries), func(v entry) bool { return v.BatchID == p.ID })
 		if before == len(l.Entries) {
 			return nil, errors.New("没有此导入记录")
 		}
@@ -330,27 +340,14 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		}
 		return nil, d.apply(l, active)
 	case "package":
-		var data []byte
-		var name string
-		if i >= 0 {
-			e := l.Entries[i]
-			name, data = e.Name, []byte(e.Data)
-		} else if strings.HasPrefix(p.ID, "node:") {
-			for _, s := range d.account.SourceList() {
-				if s.ID == p.ID {
-					name = s.Name
-					break
-				}
-			}
-			var err error
-			data, err = d.raw(l, p.ID)
-			if err != nil {
-				return nil, err
-			}
-		} else {
+		if i < 0 && !strings.HasPrefix(p.ID, "node:") {
 			return nil, errors.New("请选择可导出的节点")
 		}
-		out, err := profiles.ExportNode(data, name)
+		name, data := d.source(l, p.ID)
+		if data == "" {
+			return nil, errors.New("请先选择可用的节点或订阅")
+		}
+		out, err := profiles.ExportNode([]byte(data), name)
 		if err != nil {
 			return nil, err
 		}
@@ -364,17 +361,8 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		}
 		l.Selected = p.ID
 		return nil, d.apply(l, true)
-	case "delete", "rename", "export":
-		if i < 0 {
-			return nil, errors.New("此线路由账号管理，请在订阅或账号页面操作")
-		}
-	default:
-		return nil, errors.New("未知线路操作")
-	}
-
-	switch action {
 	case "delete":
-		l.Entries = slices.Delete(l.Entries, i, i+1)
+		l.Entries = slices.Delete(slices.Clone(l.Entries), i, i+1)
 		active := l.Selected == p.ID
 		if active {
 			l.Selected = ""
@@ -386,6 +374,7 @@ func (d *desktop) editSource(ctx context.Context, action string, p sourceInput) 
 		if n == "" {
 			return nil, errors.New("请输入名称")
 		}
+		l.Entries = slices.Clone(l.Entries)
 		l.Entries[i].Name = n
 		return nil, d.apply(l, false)
 	case "export":
@@ -450,11 +439,10 @@ func (d *desktop) editSourceWithIO(ctx context.Context, action string, p sourceI
 		return nil, errors.New("每份配置须在 16 MiB 以内且包含有效节点")
 	}
 	opts := profiles.DefaultOptions()
-	result, err := profiles.Compile([]byte(e.Data), opts)
+	result, err := profiles.Inspect([]byte(e.Data), opts)
 	if err != nil {
 		return nil, err
 	}
-	clear(result.Config)
 	if e.Name == "" {
 		e.Name = displayName(result.Name)
 	}
@@ -525,7 +513,7 @@ func (d *desktop) probe(ctx context.Context, id string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := profiles.Compile(b, profiles.DefaultOptions())
+	p, err := profiles.Inspect(b, profiles.DefaultOptions())
 	if err != nil {
 		return nil, err
 	}

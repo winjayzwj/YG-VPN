@@ -171,45 +171,49 @@ func NewSafeHTTPClient(proxyPort int, timeout time.Duration) *http.Client {
 	}}
 }
 
-func subscriptionClient(proxyPort int) *http.Client {
-	return NewSafeHTTPClient(proxyPort, 30*time.Second)
-}
-
-func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, error) {
+// DownloadSubscription shares the validated, unauthenticated transport.
+// The desktop also accepts node files, so format checks stay with the caller.
+func DownloadSubscription(ctx context.Context, raw string, proxyPort int) ([]byte, *url.URL, http.Header, error) {
 	u, err := subURL(raw)
 	if err != nil {
-		return source{}, err
+		return nil, nil, nil, err
 	}
 	if proxyPort < 0 || proxyPort > 65535 {
-		return source{}, bad("本机代理端口无效")
+		return nil, nil, nil, bad("本机代理端口无效")
 	}
 	if proxyPort != 0 {
-		if err = ValidateProxyTargetHost(u.Hostname()); err != nil {
-			return source{}, err
+		if err := ValidateProxyTargetHost(u.Hostname()); err != nil {
+			return nil, nil, nil, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
-		return source{}, bad("订阅网址无效")
+		return nil, nil, nil, bad("订阅网址无效")
 	}
 	req.Header.Set("User-Agent", "clash-verge/v2.0.0 mihomo/1.19")
 	req.Header.Set("Accept", "application/yaml, text/yaml, text/plain, */*")
-	// Separate transport, no cookie jar and no account or local-controller headers.
-	client := subscriptionClient(proxyPort)
-	resp, err := client.Do(req)
+	resp, err := NewSafeHTTPClient(proxyPort, 30*time.Second).Do(req)
 	if err != nil {
-		return source{}, &problem{502, "subscription_unreachable", "无法连接订阅服务器，请检查网址、网络或代理"}
+		return nil, nil, nil, &problem{502, "subscription_unreachable", "无法连接订阅服务器，请检查网址、网络或代理"}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return source{}, &problem{502, "subscription_http", fmt.Sprintf("订阅服务器返回 HTTP %d", resp.StatusCode)}
+	if resp.StatusCode/100 != 2 {
+		return nil, nil, nil, &problem{502, "subscription_http", fmt.Sprintf("订阅服务器返回 HTTP %d", resp.StatusCode)}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxYAML+1))
+	if err != nil || len(b) == 0 || len(b) > maxYAML {
+		return nil, nil, nil, bad("订阅为空、超过 16 MiB 或读取失败")
+	}
+	return b, u, resp.Header, nil
+}
+
+func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, error) {
+	b, u, h, err := DownloadSubscription(ctx, raw, proxyPort)
 	if err != nil {
-		return source{}, bad("读取订阅内容失败")
+		return source{}, err
 	}
 	name := u.Hostname()
-	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil {
+	if _, params, err := mime.ParseMediaType(h.Get("Content-Disposition")); err == nil {
 		base := path.Base(strings.ReplaceAll(params["filename"], "\\", "/"))
 		if validName(base) && base != "." {
 			name = strings.TrimSuffix(base, path.Ext(base))
@@ -222,7 +226,7 @@ func fetchSubscription(ctx context.Context, raw string, proxyPort int) (source, 
 	if err = inspectYAML(item.Data, &item.SourceInfo); err != nil {
 		return source{}, err
 	}
-	for _, part := range strings.Split(resp.Header.Get("Subscription-Userinfo"), ";") {
+	for _, part := range strings.Split(h.Get("Subscription-Userinfo"), ";") {
 		key, val, ok := strings.Cut(part, "=")
 		n, err := strconv.ParseUint(strings.TrimSpace(val), 10, 63)
 		if !ok || err != nil {

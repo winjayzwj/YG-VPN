@@ -25,8 +25,13 @@ func healthEngine(t *testing.T, transport healthTransport) (*Engine, *session) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	client := &http.Client{Transport: transport}
-	s := &session{ctx: ctx, cancel: cancel, probe: 1, control: controller{base: "http://controller.invalid", client: client}}
+	client := &http.Client{Transport: healthTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "controller.invalid" && r.URL.Path == "/proxies/fixture" {
+			return healthResponse(`{"stamp":"fixture","pin":"` + probeA + `"}`)
+		}
+		return transport(r)
+	})}
+	s := &session{ctx: ctx, cancel: cancel, probe: 1, routeRoot: "fixture", control: controller{base: "http://controller.invalid", client: client}}
 	s.probeClientOnce.Do(func() { s.probeClient.Store(client) })
 	return &Engine{active: s, status: Status{Phase: "connected", Running: true, Health: HealthChecking}}, s
 }

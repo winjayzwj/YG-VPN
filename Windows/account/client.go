@@ -287,8 +287,9 @@ func (s state) editable() state {
 
 // SourceList returns connectable descriptions. Maintenance nodes remain visible in /state only.
 func (c *Client) SourceList() []SourceInfo {
-	out := []SourceInfo{}
-	for _, item := range c.snapshot().catalog() {
+	items := c.snapshot().catalog()
+	out := make([]SourceInfo, 0, len(items))
+	for _, item := range items {
 		if item.Data != "" {
 			info := item.SourceInfo
 			info.Protocols = slices.Clone(info.Protocols)
@@ -301,6 +302,23 @@ func (c *Client) SourceList() []SourceInfo {
 		}
 	}
 	return out
+}
+
+// Source returns one immutable entry, with the same last-nonempty precedence as Sources.
+func (c *Client) Source(id string) (name, content string) {
+	s := c.snapshot()
+	find := func(items []source) (string, string) {
+		for i := len(items) - 1; i >= 0; i-- {
+			if items[i].ID == id && items[i].Data != "" {
+				return items[i].Name, items[i].Data
+			}
+		}
+		return "", ""
+	}
+	if name, content = find(s.Local); content == "" && s.active() {
+		return find(s.Session.Cloud)
+	}
+	return name, content
 }
 
 func (c *Client) Sources() (map[string][]byte, error) {
@@ -435,31 +453,7 @@ func (c *Client) Refresh(ctx context.Context) error {
 
 // WriteSealedAtomic marshals v as JSON, protects it with seal, and atomically replaces path.
 func WriteSealedAtomic(path string, v any, seal func([]byte) ([]byte, error)) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	defer clear(b)
-	protected, err := seal(b)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(protected); err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return platform.WriteSealedJSON(path, v, seal)
 }
 
 // save publishes only after atomic replacement succeeds.

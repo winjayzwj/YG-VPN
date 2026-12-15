@@ -57,18 +57,14 @@ func isVirtualActionName(name string) bool {
 // quota, expiry or announcement pseudo-node rather than a real proxy node.
 func IsAirportInfoProxyName(name string) bool {
 	trimmed := strings.TrimSpace(name)
-	if trimmed == "" || isVirtualActionName(trimmed) {
-		return false
-	}
 	lower := strings.ToLower(trimmed)
 	for _, kw := range airportInfoKeywords {
 		if strings.Contains(lower, kw) {
 			return true
 		}
 	}
-	return airportQuotaRatioRegex.MatchString(trimmed) ||
-		airportQuotaPipePrefixRegex.MatchString(trimmed) ||
-		airportExpireDateRegex.MatchString(trimmed)
+	return strings.ContainsAny(trimmed, "|/") && (airportQuotaRatioRegex.MatchString(trimmed) || airportQuotaPipePrefixRegex.MatchString(trimmed)) ||
+		strings.Contains(lower, "exp") && airportExpireDateRegex.MatchString(trimmed)
 }
 
 func googleAuthSessionRules(target string) []string {
@@ -218,268 +214,148 @@ func isGoogleEcosystemGroupName(name string) bool {
 	return false
 }
 
-func demoteAirportInfoProxies(members []string, groupNames map[string]bool) []string {
-	real := make([]string, 0, len(members))
-	var info []string
-	seen := make(map[string]bool, len(members))
-	for _, m := range members {
-		if seen[m] {
-			continue
-		}
-		seen[m] = true
-		if !groupNames[m] && !isVirtualActionName(m) && IsAirportInfoProxyName(m) {
-			info = append(info, m)
-		} else {
-			real = append(real, m)
-		}
-	}
-	if len(real) == 0 {
-		return append([]string(nil), members...)
-	}
-	return append(real, info...)
-}
-
-func moveMemberToFront(target string, members []string, groupNames map[string]bool) []string {
-	base := demoteAirportInfoProxies(members, groupNames)
-	out := make([]string, 0, len(base)+1)
-	out = append(out, target)
-	for _, m := range base {
-		if m != target {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func wouldCreateGroupCycle(group, candidate string, chosenFirstByGroup map[string]string) bool {
-	if group == candidate {
-		return true
-	}
-	cursor := candidate
-	visited := map[string]bool{group: true}
-	for cursor != "" {
-		if visited[cursor] {
+// Outdegree is at most one. More than len(first) hops implies a cycle.
+func wouldCreateGroupCycle(group, n string, first map[string]string) bool {
+	for steps := 0; n != ""; steps++ {
+		if n == group || steps > len(first) {
 			return true
 		}
-		visited[cursor] = true
-		cursor = chosenFirstByGroup[cursor]
+		n = first[n]
 	}
 	return false
 }
 
-// applyAntiDriftGroupOrder reorders select group members in the AST so that:
-//   - saved selections are pinned first;
-//   - airport status/quota pseudo-nodes are demoted to the end;
-//   - unselected Google/YouTube/Scholar/AI groups align with the primary (or
-//     explicitly selected Google) group without creating group reference cycles.
-func (d *profileData) applyAntiDriftGroupOrder(primaryGroup string, savedGroupSelections map[string]string) {
+// Pin saved members first, then align related groups in dependency order.
+// Repeated subscription filters share one ordered view within this compilation.
+func (d *profileData) applyAntiDriftGroupOrder(primary string, saved map[string]string) {
 	if len(d.groups) == 0 {
 		return
 	}
-	allGroupNames := make(map[string]bool, len(d.groups))
-	groupIdxByName := make(map[string]int, len(d.groups))
-	for i, g := range d.groups {
-		n := str(g, "name")
-		allGroupNames[n] = true
-		groupIdxByName[n] = i
+	// Reordering may be invoked again on a modified in-memory profile.
+	d.views, d.byName = nil, nil
+	type group struct {
+		raw      obj
+		explicit []string
+		excluded []string
+		dynamic  candidates
 	}
-	allStaticProxyNames := make(map[string]bool, len(d.proxies))
-	for _, p := range d.proxies {
-		allStaticProxyNames[str(p, "name")] = true
-	}
-	// Map normalized group names back to any original subscription name so callers
-	// passing either original or normalized keys in SavedGroupSelections work.
-	origByNorm := make(map[string]string, len(d.names))
-	for orig, norm := range d.names {
-		if orig != norm {
-			origByNorm[norm] = orig
+	groups := make(map[string]*group, len(d.groups))
+	original := map[string]string{}
+	for name, norm := range d.names {
+		if name != norm {
+			original[norm] = name
 		}
 	}
-
-	dynamicPreview := make([][]string, len(d.groups))
-	hasDynamicInclude := make([]bool, len(d.groups))
-	for i, g := range d.groups {
-		if g["include-all"] == true || g["include-all-proxies"] == true {
-			hasDynamicInclude[i] = true
-			accept := previewFilter(g)
-			for _, p := range d.proxies {
-				if accept(p) {
-					dynamicPreview[i] = append(dynamicPreview[i], str(p, "name"))
-				}
-			}
-		}
+	for _, g := range d.groups {
+		groups[str(g, "name")] = &group{raw: g}
 	}
-
-	isValidStaticTarget := func(target string, idx int) bool {
-		g := d.groups[idx]
-		gName := str(g, "name")
-		if target == "" || target == gName {
-			return false
+	first := map[string]string{}
+	info := map[string]bool{}
+	isInfo := func(name string) bool {
+		if v, ok := info[name]; ok {
+			return v
 		}
-		explicit, _ := g["proxies"].([]string)
-		if slices.Contains(explicit, target) {
-			return true
-		}
-		if hasDynamicInclude[idx] && slices.Contains(dynamicPreview[idx], target) &&
-			(allStaticProxyNames[target] || allGroupNames[target] || isVirtualActionName(target)) {
-			return true
-		}
-		return false
+		v := groups[name] == nil && IsAirportInfoProxyName(name)
+		info[name] = v
+		return v
 	}
-
-	firstRealDynamicCandidate := func(idx int) string {
-		if !hasDynamicInclude[idx] || len(dynamicPreview[idx]) == 0 {
-			return ""
-		}
-		gName := str(d.groups[idx], "name")
-		hasInfo := false
-		for _, m := range dynamicPreview[idx] {
-			if !allGroupNames[m] && !isVirtualActionName(m) && IsAirportInfoProxyName(m) {
-				hasInfo = true
-				break
-			}
-		}
-		if !hasInfo {
-			return ""
-		}
-		for _, m := range dynamicPreview[idx] {
-			if m != gName && (allStaticProxyNames[m] || allGroupNames[m]) && !IsAirportInfoProxyName(m) {
-				return m
-			}
-		}
-		return ""
-	}
-
-	chosenFirstByGroup := make(map[string]string, len(d.groups))
-	for i, g := range d.groups {
-		gName := str(g, "name")
-		explicit, _ := g["proxies"].([]string)
-		demoted := demoteAirportInfoProxies(explicit, allGroupNames)
-		if len(demoted) > 0 {
-			chosenFirstByGroup[gName] = demoted[0]
-			continue
-		}
-		for _, m := range dynamicPreview[i] {
-			if !IsAirportInfoProxyName(m) {
-				chosenFirstByGroup[gName] = m
-				break
-			}
-		}
-	}
-
-	resolveSaved := func(idx int) string {
-		if len(savedGroupSelections) == 0 {
-			return ""
-		}
-		gName := str(d.groups[idx], "name")
-		raw := strings.TrimSpace(savedGroupSelections[gName])
-		if raw == "" {
-			if orig := origByNorm[gName]; orig != "" {
-				raw = strings.TrimSpace(savedGroupSelections[orig])
-			}
-		}
-		if raw == "" {
-			return ""
-		}
-		if isValidStaticTarget(raw, idx) && !wouldCreateGroupCycle(gName, raw, chosenFirstByGroup) {
-			return raw
-		}
-		if mapped, ok := d.target(raw); ok && isValidStaticTarget(mapped, idx) && !wouldCreateGroupCycle(gName, mapped, chosenFirstByGroup) {
-			return mapped
-		}
-		return ""
-	}
-
-	applyChoice := func(idx int, preferred string) {
-		g := d.groups[idx]
-		gName := str(g, "name")
-		explicit, _ := g["proxies"].([]string)
-		if preferred != "" {
-			g["proxies"] = moveMemberToFront(preferred, explicit, allGroupNames)
-			chosenFirstByGroup[gName] = preferred
-			return
-		}
-		if len(explicit) > 0 {
-			demoted := demoteAirportInfoProxies(explicit, allGroupNames)
-			if !slices.Equal(demoted, explicit) {
-				g["proxies"] = demoted
-			}
-			chosenFirstByGroup[gName] = demoted[0]
-		} else if fallbackReal := firstRealDynamicCandidate(idx); fallbackReal != "" {
-			g["proxies"] = []string{fallbackReal}
-			chosenFirstByGroup[gName] = fallbackReal
-		}
-	}
-
-	pickAligned := func(idx int, candidates []string) string {
-		gName := str(d.groups[idx], "name")
-		for _, candidate := range candidates {
-			if candidate == "" || isVirtualActionName(candidate) || IsAirportInfoProxyName(candidate) {
+	for name, g := range groups {
+		explicit := d.explicitMembers(g.raw)
+		var real, notes []string
+		seen := make(map[string]bool, len(explicit))
+		for _, m := range explicit {
+			if seen[m] {
 				continue
 			}
-			if isValidStaticTarget(candidate, idx) && !wouldCreateGroupCycle(gName, candidate, chosenFirstByGroup) {
-				return candidate
-			}
-		}
-		return ""
-	}
-
-	isSelect := func(idx int) bool {
-		return str(d.groups[idx], "type") == "select"
-	}
-
-	processed := make(map[int]bool, len(d.groups))
-	googleGroup := d.electGoogleAuthGroup()
-
-	// Phase 1: Primary group first so downstream Google/AI/YouTube/Scholar groups align with it.
-	var primaryEffectiveFirst string
-	if primaryIdx, ok := groupIdxByName[primaryGroup]; ok {
-		if isSelect(primaryIdx) {
-			applyChoice(primaryIdx, resolveSaved(primaryIdx))
-			processed[primaryIdx] = true
-		}
-		primaryEffectiveFirst = chosenFirstByGroup[primaryGroup]
-	}
-
-	// Phase 2: Dedicated Google group (when distinct from primaryGroup).
-	googleHasExplicitSelection := false
-	var googleEffectiveFirst string
-	if googleGroup != "" && googleGroup != primaryGroup {
-		if googleIdx, ok := groupIdxByName[googleGroup]; ok {
-			if isSelect(googleIdx) {
-				if saved := resolveSaved(googleIdx); saved != "" {
-					applyChoice(googleIdx, saved)
-					googleHasExplicitSelection = true
-				} else {
-					aligned := pickAligned(googleIdx, []string{primaryGroup, primaryEffectiveFirst})
-					applyChoice(googleIdx, aligned)
-				}
-				processed[googleIdx] = true
-			}
-			googleEffectiveFirst = chosenFirstByGroup[googleGroup]
-		}
-	}
-
-	// Phase 3: Remaining select groups.
-	for idx, g := range d.groups {
-		if processed[idx] || !isSelect(idx) {
-			continue
-		}
-		gName := str(g, "name")
-		if saved := resolveSaved(idx); saved != "" {
-			applyChoice(idx, saved)
-			continue
-		}
-		if isGoogleEcosystemGroupName(gName) {
-			var candidates []string
-			if googleGroup != "" && googleHasExplicitSelection && isStrictGoogleAccountGroupName(gName) {
-				candidates = []string{googleGroup, googleEffectiveFirst, primaryGroup, primaryEffectiveFirst}
+			seen[m] = true
+			if isInfo(m) {
+				notes = append(notes, m)
 			} else {
-				candidates = []string{primaryGroup, primaryEffectiveFirst, googleGroup}
+				real = append(real, m)
 			}
-			applyChoice(idx, pickAligned(idx, candidates))
+		}
+		if all, _ := g.raw["proxies"].([]string); len(all) > len(explicit) {
+			for _, member := range all {
+				if !seen[member] {
+					g.excluded = append(g.excluded, member)
+				}
+			}
+		}
+		g.explicit = explicit
+		if len(real) > 0 {
+			g.explicit = append(real, notes...)
+		}
+		g.dynamic = d.dynamicMembers(g.raw)
+		if len(g.explicit) > 0 {
+			first[name] = g.explicit[0]
 		} else {
-			applyChoice(idx, "")
+			first[name] = g.dynamic.first
+		}
+	}
+	// Return true only when a saved choice actually won.
+	choose := func(name string, align ...string) bool {
+		g := groups[name]
+		if g == nil || g.raw["type"] != "select" {
+			return false
+		}
+		valid := func(n string) bool {
+			if n == "" || !(slices.Contains(g.explicit, n) || slices.Contains(g.dynamic.names, n)) {
+				return false
+			}
+			return !wouldCreateGroupCycle(name, n, first)
+		}
+		target := strings.TrimSpace(saved[name])
+		if target == "" && original[name] != "" {
+			target = strings.TrimSpace(saved[original[name]])
+		}
+		if !valid(target) {
+			target, _ = d.target(target)
+			if !valid(target) {
+				target = ""
+			}
+		}
+		pinned := target != ""
+		if !pinned {
+			for _, n := range align {
+				if valid(n) && !isVirtualActionName(n) && !IsAirportInfoProxyName(n) {
+					target = n
+					break
+				}
+			}
+		}
+		if target == "" && len(g.explicit) == 0 && g.dynamic.hasInfo {
+			target = g.dynamic.first
+		}
+		if target != "" {
+			members := make([]string, 1, len(g.explicit)+1)
+			members[0] = target
+			for _, m := range g.explicit {
+				if m != target {
+					members = append(members, m)
+				}
+			}
+			g.raw["proxies"] = append(members, g.excluded...)
+			first[name] = target
+		} else if len(g.explicit) > 0 {
+			g.raw["proxies"] = append(g.explicit, g.excluded...)
+		}
+		return pinned
+	}
+	google := d.electGoogleAuthGroup()
+	choose(primary)
+	pinned := google != "" && google != primary && choose(google, primary, first[primary])
+	for _, raw := range d.groups {
+		name := str(raw, "name")
+		if name == primary || name == google {
+			continue
+		}
+		switch {
+		case pinned && isStrictGoogleAccountGroupName(name):
+			choose(name, google, first[google], primary, first[primary])
+		case isGoogleEcosystemGroupName(name):
+			choose(name, primary, first[primary], google)
+		default:
+			choose(name)
 		}
 	}
 }
@@ -502,10 +378,8 @@ func (d *profileData) populateFingerprints(r *Result) {
 	}
 	r.groupMeta = make(map[string]groupMeta, len(d.groups))
 	for _, g := range d.groups {
-		explicit, _ := g["proxies"].([]string)
 		use, _ := g["use"].([]string)
 		r.groupMeta[str(g, "name")] = groupMeta{
-			explicit:      append([]string(nil), explicit...),
 			includeAll:    g["include-all"] == true || g["include-all-proxies"] == true,
 			usesProviders: len(use) > 0 || g["include-all"] == true || g["include-all-providers"] == true,
 		}
@@ -596,10 +470,8 @@ func extractSnapshot(r Result) reconnectSnapshot {
 				}
 				if gs, err := maps(cfg["proxy-groups"], 200); err == nil {
 					for _, g := range gs {
-						explicit, _ := texts(g["proxies"], 4096)
 						use, _ := texts(g["use"], 200)
 						snap.groupMeta[str(g, "name")] = groupMeta{
-							explicit:      explicit,
 							includeAll:    g["include-all"] == true || g["include-all-proxies"] == true,
 							usesProviders: len(use) > 0 || g["include-all"] == true || g["include-all-providers"] == true,
 						}
@@ -614,9 +486,6 @@ func extractSnapshot(r Result) reconnectSnapshot {
 				return snap
 			}
 		}
-	}
-	for name, info := range r.GroupDetails {
-		snap.groupMeta[name] = groupMeta{explicit: info.All}
 	}
 	return snap
 }
@@ -639,254 +508,166 @@ func normalizeGroupType(t string) string {
 // chain, Google auth/ecosystem groups, or routing rules and thus requires
 // reconnecting Mihomo. Pure airport status/quota pseudo-node text changes or
 // additions/edits limited to unselected proxies return false.
-func SubscriptionUpdateRequiresReconnect(prev, next Result, savedSelections, liveSelections map[string]string) bool {
-	if prev.PrimaryGroup == "" || next.PrimaryGroup == "" || prev.PrimaryGroup != next.PrimaryGroup {
+func SubscriptionUpdateRequiresReconnect(prev, next Result, saved, live map[string]string) bool {
+	if prev.PrimaryGroup == "" || prev.PrimaryGroup != next.PrimaryGroup || !slices.Equal(prev.Rules, next.Rules) ||
+		prev.Format != "" && next.Format != "" && prev.Format != next.Format {
 		return true
 	}
-	if prev.Format != "" && next.Format != "" && prev.Format != next.Format {
+	old, fresh := extractSnapshot(prev), extractSnapshot(next)
+	if old.ruleProvidersDigest != fresh.ruleProvidersDigest {
 		return true
 	}
-	if !slices.Equal(prev.Rules, next.Rules) {
-		return true
-	}
-
-	oldSnap := extractSnapshot(prev)
-	newSnap := extractSnapshot(next)
-	if oldSnap.ruleProvidersDigest != newSnap.ruleProvidersDigest {
-		return true
-	}
-	providersChanged := oldSnap.proxyProvidersDigest != newSnap.proxyProvidersDigest
-
-	oldStaticProxySet := make(map[string]bool, len(prev.Proxies)+len(oldSnap.proxyDigests))
-	for _, n := range prev.Proxies {
-		oldStaticProxySet[n] = true
-	}
-	for n := range oldSnap.proxyDigests {
-		oldStaticProxySet[n] = true
-	}
-	newStaticProxySet := make(map[string]bool, len(next.Proxies)+len(newSnap.proxyDigests))
-	for _, n := range next.Proxies {
-		newStaticProxySet[n] = true
-	}
-	for n := range newSnap.proxyDigests {
-		newStaticProxySet[n] = true
-	}
-
-	isStaticProxyUnchanged := func(proxyName string) bool {
-		if oldSnap.hasDigests && newSnap.hasDigests {
-			h1, ok1 := oldSnap.proxyDigests[proxyName]
-			h2, ok2 := newSnap.proxyDigests[proxyName]
-			return ok1 && ok2 && h1 == h2
+	providersChanged := old.proxyProvidersDigest != fresh.proxyProvidersDigest
+	static := func(r Result, s reconnectSnapshot) map[string]bool {
+		names := make(map[string]bool, len(r.Proxies))
+		for _, n := range r.Proxies {
+			names[n] = true
 		}
-		if !oldStaticProxySet[proxyName] || !newStaticProxySet[proxyName] {
-			return false
+		for n := range s.proxyDigests {
+			names[n] = true
 		}
-		t1, ok1 := prev.ProxyTypes[proxyName]
-		t2, ok2 := next.ProxyTypes[proxyName]
-		if ok1 || ok2 {
-			return ok1 && ok2 && t1 == t2
-		}
-		return true
+		return names
 	}
-
-	groupContainsMember := func(groupName, member string) bool {
-		info, ok := next.GroupDetails[groupName]
-		if !ok {
-			return false
+	prior, current := static(prev, old), static(next, fresh)
+	unchanged := func(n string) bool {
+		if old.hasDigests && fresh.hasDigests {
+			a, ok := old.proxyDigests[n]
+			b, found := fresh.proxyDigests[n]
+			return ok && found && a == b
 		}
-		if slices.Contains(info.All, member) {
-			return true
-		}
-		meta := newSnap.groupMeta[groupName]
-		if slices.Contains(meta.explicit, member) {
-			return true
-		}
-		if meta.includeAll {
-			_, isNewGroup := next.GroupDetails[member]
-			return newStaticProxySet[member] || isNewGroup || isVirtualActionName(member)
-		}
-		return false
+		a, ok := prev.ProxyTypes[n]
+		b, found := next.ProxyTypes[n]
+		return current[n] && ok == found && a == b
 	}
-
-	firstNonInfoMember := func(info GroupInfo) string {
-		for _, m := range info.All {
-			if _, isGroup := prev.GroupDetails[m]; isGroup || isVirtualActionName(m) || !IsAirportInfoProxyName(m) {
-				return m
-			}
-		}
-		if len(info.All) > 0 {
-			return info.All[0]
-		}
-		return ""
+	real := func(r Result, m string) bool {
+		_, group := r.GroupDetails[m]
+		return group || !IsAirportInfoProxyName(m)
 	}
-
-	effectiveSelections := make(map[string]string, len(savedSelections)+len(liveSelections))
-	for g, p := range savedSelections {
-		if g != "" {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				effectiveSelections[g] = trimmed
-			}
-		}
-	}
-	for g, p := range liveSelections {
-		if g != "" {
-			if trimmed := strings.TrimSpace(p); trimmed != "" {
-				effectiveSelections[g] = trimmed
-			}
-		}
-	}
-
 	var queue []string
-	queued := map[string]bool{}
-	enqueueGroup := func(name string) {
-		if name == "" || queued[name] {
-			return
-		}
-		if _, ok := prev.GroupDetails[name]; !ok {
-			return
-		}
-		queued[name] = true
-		queue = append(queue, name)
-	}
-
-	enqueueGroup(prev.PrimaryGroup)
-	if googleGroup := ElectGoogleAuthGroupName(prev.Groups, prev.GroupDetails); googleGroup != "" {
-		enqueueGroup(googleGroup)
-	}
-	for gName := range effectiveSelections {
-		enqueueGroup(gName)
-	}
-	for _, gName := range prev.Groups {
-		if isGoogleEcosystemGroupName(gName) {
-			enqueueGroup(gName)
+	seen := map[string]bool{}
+	enqueue := func(n string) {
+		if _, ok := prev.GroupDetails[n]; ok && n != "" && !seen[n] {
+			seen[n] = true
+			queue = append(queue, n)
 		}
 	}
-	// Fallback when prev.Groups was omitted in manually constructed Results.
+	enqueue(prev.PrimaryGroup)
+	enqueue(ElectGoogleAuthGroupName(prev.Groups, prev.GroupDetails))
+	for _, m := range []map[string]string{saved, live} {
+		for g, p := range m {
+			if strings.TrimSpace(p) != "" {
+				enqueue(g)
+			}
+		}
+	}
 	if len(prev.Groups) == 0 {
-		for gName := range prev.GroupDetails {
-			if isGoogleEcosystemGroupName(gName) {
-				enqueueGroup(gName)
+		for n := range prev.GroupDetails {
+			if isGoogleEcosystemGroupName(n) {
+				enqueue(n)
+			}
+		}
+	} else {
+		for _, n := range prev.Groups {
+			if isGoogleEcosystemGroupName(n) {
+				enqueue(n)
 			}
 		}
 	}
-
-	for cursor := 0; cursor < len(queue); cursor++ {
-		groupName := queue[cursor]
-		oldInfo, ok := prev.GroupDetails[groupName]
-		if !ok {
-			continue
-		}
-		newInfo, ok := next.GroupDetails[groupName]
-		if !ok {
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		a := prev.GroupDetails[name]
+		b, ok := next.GroupDetails[name]
+		kind := normalizeGroupType(a.Type)
+		if !ok || kind != normalizeGroupType(b.Type) || (len(a.All) == 0) != (len(b.All) == 0) {
 			return true
 		}
-		oldType := normalizeGroupType(oldInfo.Type)
-		newType := normalizeGroupType(newInfo.Type)
-		if oldType != newType {
-			return true
-		}
-		oldMeta := oldSnap.groupMeta[groupName]
-
-		if oldType == "select" {
-			activeTarget := effectiveSelections[groupName]
-			if activeTarget == "" {
-				activeTarget = firstNonInfoMember(oldInfo)
-			}
-			if activeTarget == "" {
-				if (oldMeta.usesProviders || oldMeta.includeAll) && providersChanged {
-					return true
+		meta := old.groupMeta[name]
+		dynamicChanged := (meta.usesProviders || meta.includeAll) && providersChanged
+		target := strings.TrimSpace(live[name])
+		var members []string
+		if kind == "select" {
+			if target == "" {
+				target = strings.TrimSpace(saved[name])
+				// A removed choice cannot hide a later change to the actual
+				// fallback. Remote-only provider members may be absent offline.
+				if target != "" && !meta.usesProviders && !slices.Contains(a.All, target) {
+					target = ""
 				}
-				continue
 			}
-			if isVirtualActionName(activeTarget) {
-				if !groupContainsMember(groupName, activeTarget) {
-					return true
+			if target == "" {
+				for _, m := range a.All {
+					if real(prev, m) {
+						target = m
+						break
+					}
 				}
-				continue
+				if target == "" && len(a.All) > 0 {
+					target = a.All[0]
+					if prior[target] && !real(prev, target) {
+						continue
+					}
+				}
 			}
-			if _, isOldGroup := prev.GroupDetails[activeTarget]; isOldGroup {
-				if !groupContainsMember(groupName, activeTarget) {
-					return true
-				}
-				enqueueGroup(activeTarget)
-				continue
-			}
-			if oldStaticProxySet[activeTarget] {
-				if IsAirportInfoProxyName(activeTarget) && effectiveSelections[groupName] == "" {
-					continue
-				}
-				if !groupContainsMember(groupName, activeTarget) || !isStaticProxyUnchanged(activeTarget) {
-					return true
-				}
-				continue
-			}
-			// Dynamic member supplied by proxy-providers.
-			if providersChanged {
+			if target == "" && dynamicChanged {
 				return true
 			}
-			continue
-		}
-
-		// Automatic strategy group (fallback / url-test / load-balance / smart / relay).
-		if (oldMeta.usesProviders || oldMeta.includeAll) && providersChanged {
+		} else if dynamicChanged {
 			return true
 		}
-		if oldType != "relay" {
-			if liveNow := strings.TrimSpace(liveSelections[groupName]); liveNow != "" {
-				if isVirtualActionName(liveNow) {
-					if !groupContainsMember(groupName, liveNow) {
-						return true
+		single := kind != "relay" && target != ""
+		if single {
+			members = []string{target}
+		} else if kind != "select" {
+			for _, m := range a.All {
+				if real(prev, m) {
+					members = append(members, m)
+				}
+			}
+			if kind == "relay" {
+				var chain []string
+				for _, m := range b.All {
+					if real(next, m) {
+						chain = append(chain, m)
 					}
-				} else if _, isOldGroup := prev.GroupDetails[liveNow]; isOldGroup {
-					if !groupContainsMember(groupName, liveNow) {
-						return true
-					}
-					enqueueGroup(liveNow)
-				} else if oldStaticProxySet[liveNow] {
-					if !groupContainsMember(groupName, liveNow) || !isStaticProxyUnchanged(liveNow) {
-						return true
-					}
-				} else if providersChanged {
+				}
+				if !slices.Equal(members, chain) {
+					return true
+				}
+			}
+		}
+		// All already includes filtered static members. include-all is not
+		// proof that a newly excluded proxy can still be selected.
+		contains := func(m string) bool {
+			return slices.Contains(b.All, m)
+		}
+		if len(members) > 1 {
+			available := make(map[string]bool, len(b.All))
+			for _, m := range b.All {
+				available[m] = true
+			}
+			contains = func(m string) bool { return available[m] }
+		}
+		for _, m := range members {
+			_, group := prev.GroupDetails[m]
+			switch {
+			case isVirtualActionName(m):
+			case group:
+				enqueue(m)
+			case prior[m]:
+				if !unchanged(m) {
+					return true
+				}
+			default:
+				if single && providersChanged {
 					return true
 				}
 				continue
 			}
-		}
-
-		var oldRealMembers []string
-		for _, member := range oldInfo.All {
-			if _, isOldGroup := prev.GroupDetails[member]; isOldGroup || isVirtualActionName(member) || !IsAirportInfoProxyName(member) {
-				oldRealMembers = append(oldRealMembers, member)
-			}
-		}
-		if oldType == "relay" {
-			var newRealMembers []string
-			for _, member := range newInfo.All {
-				if _, isNewGroup := next.GroupDetails[member]; isNewGroup || isVirtualActionName(member) || !IsAirportInfoProxyName(member) {
-					newRealMembers = append(newRealMembers, member)
-				}
-			}
-			if !slices.Equal(oldRealMembers, newRealMembers) {
+			if !contains(m) {
 				return true
-			}
-		}
-		for _, member := range oldRealMembers {
-			if isVirtualActionName(member) {
-				if !groupContainsMember(groupName, member) {
-					return true
-				}
-			} else if _, isOldGroup := prev.GroupDetails[member]; isOldGroup {
-				if !groupContainsMember(groupName, member) {
-					return true
-				}
-				enqueueGroup(member)
-			} else if oldStaticProxySet[member] {
-				if !groupContainsMember(groupName, member) || !isStaticProxyUnchanged(member) {
-					return true
-				}
 			}
 		}
 	}
-
 	return false
 }

@@ -611,3 +611,39 @@ func TestPropertyNonJSON401NoFalseLogoutAndRefreshLocalProxyFallback(t *testing.
 		})
 	}
 }
+
+func TestPropertySingleSourceMatchesCatalog(t *testing.T) {
+	rng := rand.New(rand.NewPCG(989, 703))
+	for trial := 0; trial < 256; trial++ {
+		s := state{Session: &session{User: user{Status: "active"}}}
+		for n := 0; n < 32; n++ {
+			x := source{SourceInfo: SourceInfo{ID: fmt.Sprint(rng.IntN(12)), Name: fmt.Sprint(n)}, Data: fmt.Sprint(n + 1)}
+			if n%4 == 0 {
+				x.Data = ""
+			}
+			if n%3 == 0 {
+				s.Local = append(s.Local, x)
+			} else {
+				s.Session.Cloud = append(s.Session.Cloud, x)
+			}
+		}
+		switch trial % 4 {
+		case 1:
+			s.Session = nil
+		case 2:
+			s.Session.User.Status = "disabled"
+		case 3:
+			past := time.Unix(1, 0)
+			s.Session.User.ExpiresAt = &past
+		}
+		c := &Client{s: s}
+		all, _ := c.Sources()
+		for i := 0; i <= 12; i++ {
+			id := fmt.Sprint(i)
+			name, got := c.Source(id)
+			if got != string(all[id]) || got == "" && name != "" {
+				t.Fatalf("catalog mismatch %d/%d", trial, i)
+			}
+		}
+	}
+}

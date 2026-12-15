@@ -2,6 +2,7 @@ package platform
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -147,7 +148,10 @@ type policyStore struct {
 	hash [32]byte
 }
 
-func (s *policyStore) policyHash() ([32]byte, error) { return s.hash, nil }
+func (s *policyStore) snapshotPolicy() (proxyState, [32]byte, error) {
+	v, e := s.snapshot()
+	return v, s.hash, e
+}
 func TestConsentAlsoBindsPACAndBypass(t *testing.T) {
 	mockProxyIO(t)
 	for _, phase := range []string{"before launch", "guard startup", "receipt saved", "reconnect"} {
@@ -249,18 +253,30 @@ func TestConsentReplacementDuringFinalPriorCheck(t *testing.T) {
 	}
 }
 
-func TestProxyListSeparators(t *testing.T) {
+func TestPropertyProxyListSeparators(t *testing.T) {
 	mockProxyIO(t)
-	for _, server := range []string{"http=127.0.0.1:7897 https=corp.invalid:8443", "http=localhost:7897\thttps=corp.invalid:8443", "http = 127.0.0.1:7897 ; https = corp.invalid:8443"} {
-		state := proxyState{11, server}
-		if p := state.localPorts(); len(p) != 1 || p[0] != 7897 {
-			t.Errorf("missed reserved port %q", server)
-		}
-		if got := filterLoopbackProxy(state, nil, func(string, int) bool { return true }); got != state {
-			t.Error("rewrote original")
-		}
-		if got := filterLoopbackProxy(state, nil, func(string, int) bool { return false }); got != (proxyState{11, "https=corp.invalid:8443"}) {
-			t.Errorf("unsafe restore %q", got.Server)
+	const remote = "https=corp.invalid:8443"
+	for _, separator := range []string{" ", "\t", " ; ", ";", "\r\n", "  ;\t"} {
+		for _, host := range []string{"localhost", "LOCALHOST.", "127.0.0.1", "[::ffff:127.0.0.1]"} {
+			for _, port := range []int{1, 7897, 65535} {
+				local := fmt.Sprintf("http = %s:%d", host, port)
+				for _, server := range []string{local + separator + remote, remote + separator + local} {
+					state := proxyState{11, server}
+					if p := state.localPorts(); len(p) != 1 || p[0] != port {
+						t.Fatal("missed reserved port", server)
+					}
+					for _, alive := range []bool{false, true} {
+						want := state
+						if !alive {
+							want.Server = remote
+						}
+						got := filterLoopbackProxy(state, nil, func(string, int) bool { return alive })
+						if got != want {
+							t.Fatalf("restore %q with live=%t: %+v", server, alive, got)
+						}
+					}
+				}
+			}
 		}
 	}
 }
@@ -303,5 +319,75 @@ func TestStartupDisablesUnattendedReclaim(t *testing.T) {
 	}
 	if !errors.Is(lease.change(s, sessionEP, false), ErrProxyYielded) || s.writes != 0 {
 		t.Fatal("re-enabled disabled proxy after recovery")
+	}
+}
+
+func TestPropertyBrowserProxyAddress(t *testing.T) {
+	mockProxyIO(t)
+	for _, host := range []string{"127.1", "127.0.1", "0177.01", "0x7F.0x1", "0x7f000001", "2130706433", "%31%32%37.1", "１２７。１", "%EF%BC%91%EF%BC%92%EF%BC%97%E3%80%82%EF%BC%91", "127.1.", "test.localhost"} {
+		for _, replaced := range []bool{false, true} {
+			s := raceFixture().persistentProxy
+			s.live = proxyState{11, "http=" + host + ":17891"}
+			original := s.live
+			if ports := original.localPorts(); len(ports) != 1 || ports[0] != 17891 {
+				t.Fatal("missed port", host)
+			}
+			l := ProxyLease{owner: "test"}
+			if err := l.change(s, sessionEP, true); err != nil {
+				t.Fatal(host, err)
+			}
+			if replaced {
+				s.start[priorEP]++
+			}
+			want := original
+			if replaced {
+				want = withoutManualProxy(original)
+			}
+			if err := l.change(s, "", false); err != nil || s.live != want {
+				t.Fatal("listener identity", host, replaced, s.live, err)
+			}
+			s.live = original
+			delete(s.pids, priorEP)
+			delete(s.start, priorEP)
+			if captureProxyConsent(s).before != nil {
+				t.Fatal("took over an idle listener", host)
+			}
+		}
+	}
+	for raw, port := range map[string]int{"127.1": 80, "socks=localhost": 1080, "https://0177.1": 443, "socks5://127.1": 1080, "socks=localhost:": 1080, "http=127.1:80,other.invalid:8888": 80} {
+		s := raceFixture().persistentProxy
+		s.live = proxyState{3, raw}
+		if ports := s.live.localPorts(); len(ports) != 1 || ports[0] != port || captureProxyConsent(s).before != nil {
+			t.Fatal("unsafe implicit port", raw, ports)
+		}
+	}
+	for _, host := range []string{"127.2", "0x80000001", "127.1.invalid", "localhost.invalid", "127..1", "127.0.0.256", "127.0.0.08", "127.0.65536", "127.0.0.0.1", "0x7f.0_1", "0o177.1", "[::1]"} {
+		if ports := (proxyState{3, host + ":7897"}).localPorts(); len(ports) != 0 {
+			t.Fatal("wrong IPv4 reservation", host, ports)
+		}
+	}
+}
+
+func TestPropertyProxyWebBypass(t *testing.T) {
+	for raw, want := range map[string]int{"**": skipWeb, "*.*": skipWeb, "*:80;*:443": skipWeb, "http://**": skipHTTP, "https://**": skipHTTPS, "*:443": skipHTTPS, "*:80": skipHTTP, "*.test": 0, "http://*:*": 0, "*:*": 0} {
+		if webBypass(raw) != want {
+			t.Fatal("unexpected protocol scope", raw)
+		}
+	}
+	rules := []string{"*", "http://*", "HTTPS://*", "<local>", "*.internal", "*.example.org", "https://*:8443", "127.0.0.1"}
+	for mask := range 256 {
+		var list string
+		for i, rule := range rules {
+			if mask&(1<<i) != 0 {
+				list += []string{", ", "; "}[i%2] + rule
+			}
+		}
+		expected := (mask >> 1) & 3
+		if mask&1 != 0 {
+			expected = skipWeb
+		}
+		if webBypass(list) != expected {
+			t.Fatalf("incorrect bypass decision %q", list)
+		}
 	}
 }

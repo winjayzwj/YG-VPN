@@ -5,40 +5,76 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 )
 
-// GetExtendedUdpTable(AF_INET, UDP_TABLE_OWNER_PID): count and 12-byte rows.
-// Match the entire set in a single snapshot. A wildcard bind also covers loopback.
-func ownsUDP(data []byte, ports []int, pid uint32) (bool, error) {
-	if len(data) < 4 || int(binary.LittleEndian.Uint32(data)) > (len(data)-4)/12 {
-		return false, errors.New("UDP 端口表不完整")
+// Never authenticate the controller using a stale row or a truncated table.
+func ownsEstablished(data []byte, server, client *net.TCPAddr, pid uint32) bool {
+	if pid == 0 || len(data) < 4 || binary.LittleEndian.Uint32(data) > uint32((len(data)-4)/24) {
+		return false
 	}
-	need := make(map[int]bool, len(ports))
-	for _, port := range ports {
-		need[port] = false
-	}
-	n := binary.LittleEndian.Uint32(data)
-	for row := data[4:]; n > 0; n-- {
-		port := int(binary.BigEndian.Uint16(row[4:]))
-		if _, needed := need[port]; needed {
-			addr := binary.BigEndian.Uint32(row)
-			if addr == 0 || (addr == 0x7f000001 && binary.LittleEndian.Uint32(row[8:]) != pid) {
-				return false, fmt.Errorf("UDP 端口 %d 存在冲突", port)
-			}
-			if addr == 0x7f000001 {
-				need[port] = true
-			}
+	for n, row := binary.LittleEndian.Uint32(data), data[4:]; n > 0; n, row = n-1, row[24:] {
+		if binary.LittleEndian.Uint32(row) == 5 && binary.LittleEndian.Uint32(row[20:]) == pid &&
+			int(binary.BigEndian.Uint16(row[8:])) == server.Port && int(binary.BigEndian.Uint16(row[16:])) == client.Port &&
+			net.IP(row[4:8]).Equal(server.IP) && net.IP(row[12:16]).Equal(client.IP) {
+			return true
 		}
-		row = row[12:]
 	}
-	for _, found := range need {
-		if !found {
+	return false
+}
+
+// Windows returns a count followed by 12-byte UDP or 24-byte TCP rows.
+// Scan each snapshot once, including conflicts after an apparent match.
+func ownsListeners(data []byte, ports []int, pid uint32, tcp bool) (bool, error) {
+	stride, offset := 12, 0
+	if tcp {
+		stride, offset = 24, 4
+	}
+	if len(data) < 4 || binary.LittleEndian.Uint32(data) > uint32((len(data)-4)/stride) {
+		return false, errors.New("端口表不完整")
+	}
+	if pid == 0 || len(ports) == 0 {
+		return false, nil
+	}
+	// Two bits per port are enough to record demand and coverage.
+	var want, seen [1 << 10]uint64
+	for _, p := range ports {
+		if p < 1 || p > 65535 {
 			return false, nil
 		}
+		want[p>>6] |= uint64(1) << (p & 63)
 	}
-	return true, nil
+	for n, row := binary.LittleEndian.Uint32(data), data[4:]; n > 0; n, row = n-1, row[stride:] {
+		if tcp && binary.LittleEndian.Uint32(row) != 2 {
+			continue
+		}
+		port := binary.BigEndian.Uint16(row[offset+4:])
+		bit := uint64(1) << (port & 63)
+		if want[port>>6]&bit == 0 {
+			continue
+		}
+		ip := binary.BigEndian.Uint32(row[offset:])
+		if ip != 0 && ip != 0x7f000001 {
+			continue
+		}
+		if binary.LittleEndian.Uint32(row[stride-4:]) != pid || (!tcp && ip == 0) {
+			if tcp {
+				return false, nil
+			}
+			return false, fmt.Errorf("UDP 端口 %d 存在冲突", port)
+		}
+		if ip != 0 {
+			seen[port>>6] |= bit
+		}
+	}
+	return seen == want, nil
 }
+
+func ownsUDP(data []byte, ports []int, pid uint32) (bool, error) {
+	return ownsListeners(data, ports, pid, false)
+}
+
 func awaitUDP(ctx context.Context, proc *child, ports []int) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -62,39 +98,15 @@ func awaitUDP(ctx context.Context, proc *child, ports []int) error {
 }
 
 func ownsTCPListener(data []byte, port int, pid uint32) (bool, error) {
-	if len(data) < 4 || int(binary.LittleEndian.Uint32(data)) > (len(data)-4)/24 {
-		return false, errors.New("TCP 端口表不完整")
-	}
-	n := binary.LittleEndian.Uint32(data)
-	found := false
-	for row := data[4:]; n > 0; n, row = n-1, row[24:] {
-		if binary.LittleEndian.Uint32(row) != 2 || int(binary.BigEndian.Uint16(row[8:])) != port {
-			continue
-		}
-		addr := binary.BigEndian.Uint32(row[4:])
-		if addr != 0 && addr != 0x7f000001 {
-			continue
-		}
-		if pid == 0 || binary.LittleEndian.Uint32(row[20:]) != pid {
-			return false, nil
-		}
-		found = found || addr == 0x7f000001
-	}
-	return found, nil
+	return ownsListeners(data, []int{port}, pid, true)
 }
 
-// Query the two tables once per sample, regardless of the number of
-// process-specific SOCKS listeners. The dedicated exit port proves neither.
 func ownsTUNEndpoints(tcp, udp []byte, ports []int, pid uint32) bool {
-	if ok, err := ownsUDP(udp, ports, pid); err != nil || !ok {
+	if ok, _ := ownsUDP(udp, ports, pid); !ok {
 		return false
 	}
-	for _, port := range ports {
-		if ok, err := ownsTCPListener(tcp, port, pid); err != nil || !ok {
-			return false
-		}
-	}
-	return true
+	ok, _ := ownsListeners(tcp, ports, pid, true)
+	return ok
 }
 
 func (s *session) ownsTUNPorts() bool {

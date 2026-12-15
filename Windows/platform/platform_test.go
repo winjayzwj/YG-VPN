@@ -15,12 +15,12 @@ type fakeProxy struct {
 }
 
 func (f *fakeProxy) snapshot() (proxyState, error) { return f.live, nil }
-func (f *fakeProxy) set(s proxyState) error {
+func (f *fakeProxy) set(w proxyWrite) error {
 	if f.failSet {
 		f.failSet = false
 		return errors.New("write failed")
 	}
-	f.live = s
+	f.live = w.to
 	return nil
 }
 func (f *fakeProxy) receipt() (*proxyReceipt, error) { return f.saved, nil }

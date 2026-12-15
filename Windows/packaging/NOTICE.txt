@@ -1,9 +1,11 @@
 YG VPN for Windows
 
-Mihomo v1.19.34-yg.1 runs as a separate process. YG VPN modified the Windows
-build on 2026-12-14 to separate UDP associations by inbound and destination,
-and to reject unsupported UDP at the first matched non-PASS outbound.
-See licenses/netcore.py.txt for the exact changes and build instructions.
+Mihomo v1.19.34-yg.4 runs as a separate process. YG VPN modified the Windows
+build on 2026-12-15 to isolate UDP flows by listener and destination, bound
+session allocation, use destination-specific socket families for direct UDP,
+reject unsupported UDP, isolate DNS across networks, bind probes to every observable outbound hop, retire stale routes, and fix UDP relay reads, overlapping QUIC sessions, pooled transports and cleanup races.
+The optional memory stream and connection snapshots share an atomic RSS counter.
+See licenses/netcore.py.txt and licenses/mihomo.patch.txt for the build and changes.
 https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34
 licenses/Mihomo.txt contains its GPLv3 license. The release source and dependency
 versions are available at the exact upstream revision:

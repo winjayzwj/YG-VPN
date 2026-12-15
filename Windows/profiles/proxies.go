@@ -298,6 +298,9 @@ func checkHeaders(v any) error {
 }
 
 type profileData struct {
+	filterErr                error
+	views                    map[[3]string]candidates
+	byName                   map[string]obj
 	proxies, groups          []obj
 	providers, ruleProviders obj
 	rules                    []string

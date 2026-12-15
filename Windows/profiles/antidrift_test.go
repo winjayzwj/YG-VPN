@@ -76,7 +76,7 @@ func TestFastDNSSnifferTCPConcurrentAndSSHExclude(t *testing.T) {
 	// TUN uses encrypted bootstrap and a primary-group resolver.
 	dnsCfg, _ := cfg["dns"].(obj)
 	encrypted := []string{"https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"}
-	if dnsCfg["enable"] != true || dnsCfg["ipv6"] != false || dnsCfg["enhanced-mode"] != "fake-ip" || dnsCfg["fake-ip-range"] != "198.18.0.1/16" {
+	if dnsCfg["enable"] != true || dnsCfg["ipv6"] != true || dnsCfg["enhanced-mode"] != "fake-ip" || dnsCfg["fake-ip-range"] != "198.18.0.1/16" {
 		t.Fatalf("unexpected dns header: %+v", dnsCfg)
 	}
 	if !slices.Equal(anyStrings(dnsCfg["nameserver"]), []string{encrypted[0] + "#YG", encrypted[1] + "#YG"}) {

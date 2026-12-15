@@ -269,6 +269,16 @@ func isDirectControlHost(host string) bool {
 
 // Compile performs an offline preflight. With an HTTP provider, call ActivateProviders before launching Mihomo.
 func Compile(raw []byte, opts Options) (Result, error) {
+	return compileProfile(raw, opts, true)
+}
+
+// Inspect validates the same input without generating a credential-bearing
+// runtime configuration. Startup and reconnect comparison still use Compile.
+func Inspect(raw []byte, opts Options) (Result, error) {
+	return compileProfile(raw, opts, false)
+}
+
+func compileProfile(raw []byte, opts Options, runtime bool) (Result, error) {
 	var r Result
 	if e := ValidateOptions(opts); e != nil {
 		return r, e
@@ -314,6 +324,13 @@ func Compile(raw []byte, opts Options) (Result, error) {
 		r.Groups = append(r.Groups, str(g, "name"))
 	}
 	d.populateGroups(&r)
+	if d.filterErr != nil {
+		return Result{}, d.filterErr
+	}
+	if !runtime {
+		r.sources = nil
+		return r, nil
+	}
 	d.populateFingerprints(&r)
 	cfg := header(opts, &r, controlHost, d.proxies, !d.node)
 	if len(d.proxies) > 0 {
@@ -360,7 +377,10 @@ func (d *profileData) configureTunnelDNS(cfg obj, primary, mode string) {
 			filters[i] = zone
 		}
 	}
+	// Node bootstrap has its own resolver and does not inherit the main policy.
+	dns["proxy-server-nameserver-policy"] = local
 	dns["nameserver-policy"] = local
+	dns["ipv6"] = true
 	if mode == "direct" {
 		dns["nameserver"] = upstream
 		return

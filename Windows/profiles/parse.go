@@ -106,6 +106,11 @@ func hostValid(s string) bool {
 	if a, e := netip.ParseAddr(s); e == nil {
 		return a.Zone() == "" && !a.Unmap().IsMulticast() && !a.Unmap().IsUnspecified()
 	}
+	return ValidHostname(s)
+}
+
+// ValidHostname accepts DNS labels only. Callers validate IP literals separately.
+func ValidHostname(s string) bool {
 	if !cleanText(s, 253) || strings.ContainsAny(s, "/:") {
 		return false
 	}

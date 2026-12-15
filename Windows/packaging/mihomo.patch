@@ -1,0 +1,2733 @@
+--- a/adapter/outboundgroup/groupbase.go
++++ b/adapter/outboundgroup/groupbase.go
+@@ -13,0 +14 @@
++	"github.com/metacubex/mihomo/component/nat"
+@@ -21,0 +23,40 @@
++type observedRoute struct {
++	id       string
++	revision uint64
++}
++
++// Record transitions at the choice point, including A -> B -> A
++// between controller polls. Stable flows perform only a load.
++func (gb *GroupBase) observe(p C.Proxy) C.Proxy {
++	identified, ok := p.(interface{ ProbeID() string })
++	if !ok {
++		return p
++	}
++	gb.recordRoute(identified.ProbeID())
++	return p
++}
++
++func (gb *GroupBase) chooseName(name string) {
++	if gb.selected.Swap(name) != name {
++		// A forced selection can change twice before the next dial.
++		gb.recordRoute("")
++	}
++}
++
++func (gb *GroupBase) recordRoute(id string) {
++	for {
++		old := gb.observed.Load()
++		if old.id == id {
++			return
++		}
++		if gb.observed.CompareAndSwap(old, observedRoute{id, old.revision + 1}) {
++			if old.id != "" && gb.Base != nil {
++				nat.Default.Switch(gb.Name())
++			}
++			return
++		}
++	}
++}
++
++func (gb *GroupBase) ProbeRevision() uint64 { return gb.observed.Load().revision }
++
+@@ -22,0 +64,2 @@
++	selected atomic.TypedValue[string]
++	observed atomic.TypedValue[observedRoute]
+--- a/adapter/outboundgroup/selector.go
++++ b/adapter/outboundgroup/selector.go
+@@ -19 +18,0 @@
+-	selected   string
+@@ -86 +85,2 @@
+-			s.selected = name
++			s.selected.Store(name)
++			s.observe(proxy)
+@@ -95 +95 @@
+-	s.selected = name
++	s.chooseName(name)
+@@ -104,0 +105 @@
++	selected := s.selected.Load()
+@@ -106,2 +107,2 @@
+-		if proxy.Name() == s.selected {
+-			return proxy
++		if proxy.Name() == selected {
++			return s.observe(proxy)
+@@ -111 +112 @@
+-	return proxies[0]
++	return s.observe(proxies[0])
+@@ -123 +124 @@
+-	return &Selector{
++	s := &Selector{
+@@ -137 +137,0 @@
+-		selected:   selectorOption.DefaultSelected,
+@@ -140 +140,3 @@
+-	}, nil
++	}
++	s.ForceSet(selectorOption.DefaultSelected)
++	return s, nil
+--- a/adapter/outboundgroup/fallback.go
++++ b/adapter/outboundgroup/fallback.go
+@@ -22 +21,0 @@
+-	selected       string
+@@ -92 +91 @@
+-		"fixed":          f.selected,
++		"fixed":          f.selected.Load(),
+@@ -106,0 +106 @@
++	selected := f.selected.Load()
+@@ -108 +108 @@
+-		if len(f.selected) == 0 {
++		if selected == "" {
+@@ -110 +110 @@
+-				return proxy
++				return f.observe(proxy)
+@@ -113 +113 @@
+-			if proxy.Name() == f.selected {
++			if proxy.Name() == selected {
+@@ -115 +115 @@
+-					return proxy
++					return f.observe(proxy)
+@@ -117 +117,2 @@
+-					f.selected = ""
++					f.selected.CompareAndSwap(selected, "")
++					selected = ""
+@@ -123 +124 @@
+-	return proxies[0]
++	return f.observe(proxies[0])
+@@ -139 +140 @@
+-	f.selected = name
++	f.chooseName(name)
+@@ -151 +152 @@
+-	f.selected = name
++	f.chooseName(name)
+--- a/adapter/outboundgroup/urltest.go
++++ b/adapter/outboundgroup/urltest.go
+@@ -23 +22,0 @@
+-	selected       string
+@@ -52 +51 @@
+-	u.selected = name
++	previous := u.selected.Swap(name)
+@@ -53,0 +53,3 @@
++	if previous != name {
++		u.recordRoute("")
++	}
+@@ -106 +108 @@
+-		if u.selected != "" {
++		if selected := u.selected.Load(); selected != "" {
+@@ -111 +113 @@
+-				if proxy.Name() == u.selected {
++				if proxy.Name() == selected {
+@@ -123 +125 @@
+-			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
++			if u.fastNode != nil && proxy == u.fastNode {
+@@ -148 +150 @@
+-	return elm
++	return u.observe(elm)
+@@ -176 +178 @@
+-		"fixed":          u.selected,
++		"fixed":          u.selected.Load(),
+--- /dev/null
++++ b/adapter/outboundgroup/yg_route_test.go
+@@ -0,0 +1,76 @@
++package outboundgroup
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"sync"
++	"testing"
++)
++
++type observedNode struct {
++	C.Proxy
++	id string
++}
++
++func (n observedNode) ProbeID() string { return n.id }
++func TestYGRouteRevision(t *testing.T) {
++	g := new(GroupBase)
++	for mask := 0; mask < 256; mask++ {
++		prev := ""
++		var changes uint64
++		g := new(GroupBase)
++		for b := 0; b < 8; b++ {
++			id := "A"
++			if mask&(1<<b) != 0 {
++				id = "B"
++			}
++			if prev != id {
++				changes++
++			}
++			n := observedNode{id: id}
++			g.observe(n)
++			g.observe(n)
++			if g.ProbeRevision() != changes {
++				t.Fatalf("sequence %d at %d", mask, b)
++			}
++			prev = id
++		}
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 512; j++ {
++				n := g.ProbeRevision()
++				if j%2 == 0 {
++					g.observe(observedNode{id: "A"})
++				} else {
++					g.observe(observedNode{id: "B"})
++				}
++				if g.ProbeRevision() < n {
++					t.Error("revision regressed")
++					return
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++func TestYGForceSetABA(t *testing.T) {
++	for i := 0; i < 64; i++ {
++		g := new(GroupBase)
++		g.selected.Store("A")
++		g.observe(observedNode{id: "a"})
++		start := g.ProbeRevision()
++		g.chooseName("A")
++		if g.ProbeRevision() != start {
++			t.Fatal("same member invalidated")
++		}
++		g.chooseName("B")
++		g.chooseName("A")
++		if g.ProbeRevision() == start {
++			t.Fatal("unobserved selection ABA")
++		}
++	}
++}
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -68,0 +69,4 @@
++
++type ProbeKey struct{}
++
++var ErrProbeRoute = fmt.Errorf("probe route changed: %w", ErrNotSupport)
+@@ -308,4 +312,5 @@
+-	return &packetAdapter{
+-		packet,
+-		metadata,
+-		packet.LocalAddr().String(),
++	source := packet.LocalAddr()
++	if addr, ok := source.(*net.UDPAddr); ok && addr != nil && addr.Zone == "" && addr.Port >= 0 && addr.Port <= 65535 {
++		if ap := addr.AddrPort(); ap.IsValid() {
++			return &packetAdapter{packet, metadata, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()}
++		}
+@@ -312,0 +318 @@
++	return &packetAdapter{packet, metadata, source.String()}
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -4,0 +5 @@
++	"encoding/binary"
+@@ -44 +45 @@
+-	natTable      = nat.New()
++	natTable      = nat.Default
+@@ -91,0 +93,6 @@
++	// Share a 1024-packet burst budget across workers. Keep the existing
++	// minimum on hosts with more than 16 workers.
++	capacity := 1024 / numUDPWorkers
++	if capacity < queueCapacity {
++		capacity = queueCapacity
++	}
+@@ -93 +100 @@
+-		queue := make(chan C.PacketAdapter, queueCapacity)
++		queue := make(chan C.PacketAdapter, capacity)
+@@ -277,0 +285,3 @@
++	if metadata.Host == "" {
++		return
++	}
+@@ -419,0 +430,24 @@
++func udpKey(packet C.PacketAdapter, m *C.Metadata, mappedHost string, generation uint64) string {
++	// Fields can contain zero bytes. Lengths keep source, listener and DNS identities disjoint.
++	var buf [128]byte
++	b := binary.BigEndian.AppendUint64(buf[:0], generation)
++	field := func(s string) {
++		b = binary.AppendUvarint(b, uint64(len(s)))
++		b = append(b, s...)
++	}
++	field(packet.Key())
++	field(m.InName)
++	b = binary.BigEndian.AppendUint16(b, m.InPort)
++	b = binary.BigEndian.AppendUint16(b, m.DstPort)
++	for _, ip := range [...]netip.Addr{m.InIP, m.DstIP} {
++		b = append(b, byte(ip.BitLen()))
++		b = append(b, ip.AsSlice()...)
++		if ip.Is6() {
++			field(ip.Zone())
++		}
++	}
++	field(m.Host)
++	field(mappedHost)
++	return string(b)
++}
++
+@@ -434 +468,3 @@
+-	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
++	generation := resolver.NetworkGeneration.Load()
++	checked := *metadata
++	if err := preHandleMetadata(&checked); err != nil {
+@@ -440 +476,49 @@
+-	key := packet.Key()
++	mappedHost, mappedIP, mappedMode := checked.Host, checked.DstIP, checked.DNSMode
++	key := udpKey(packet, metadata, mappedHost, generation)
++	if generation != resolver.NetworkGeneration.Load() {
++		packet.Drop()
++		return
++	}
++	base := key
++	var q *sniffer.QUICFlow
++	if sniffingEnable && snifferDispatcher.Enable() {
++		key, q = snifferDispatcher.QUICRoute(metadata, key, packet.Data())
++		if key == "" {
++			packet.Drop()
++			return
++		}
++	}
++	if active := natTable.Lookup(key); active != nil {
++		active.Send(packet)
++		return
++	}
++	if base != key && q == nil {
++		packet.Drop()
++		return
++	}
++	startUDP(packet, key, generation, mappedHost, mappedIP, mappedMode, q)
++}
++
++func udpDependencies(p C.Proxy, m *C.Metadata) C.Chain {
++	var path C.Chain
++	for i := 0; i < 32 && p != nil; i++ {
++		switch p.Type() {
++		case C.Selector, C.URLTest, C.Fallback:
++			path = append(path, p.Name())
++			p = p.Unwrap(m, false)
++		default:
++			via := p.ProxyInfo().DialerProxy
++			if via == "" {
++				return path
++			}
++			path = append(path, via)
++			p = proxies[via]
++		}
++	}
++	return path
++}
++
++// Keep the dial closure and mutable metadata off the established-flow path.
++func startUDP(packet C.PacketAdapter, key string, generation uint64, mappedHost string, mappedIP netip.Addr, mappedMode C.DNSMode, q *sniffer.QUICFlow) {
++	metadata := packet.Metadata()
++	var flow context.Context
+@@ -442,0 +527,2 @@
++		sender.route = q
++		flow = sender.ctx
+@@ -447,0 +534,7 @@
++	if q != nil && (sender == nil || loaded) {
++		q.Close()
++	}
++	if sender == nil {
++		packet.Drop()
++		return
++	}
+@@ -448,0 +542,5 @@
++		if generation != resolver.NetworkGeneration.Load() {
++			natTable.Release(key, sender)
++			packet.Drop()
++			return
++		}
+@@ -458 +556,7 @@
+-			_ = preHandleMetadata(metadata) // error was pre-checked
++			// Keep the mapping used to select the association, unless a
++			// sniffer actually replaced the destination.
++			if metadata.Host == originMetadata.Host && metadata.DstIP == originMetadata.DstIP {
++				metadata.Host, metadata.DstIP, metadata.DNSMode = mappedHost, mappedIP, mappedMode
++			} else if err := preHandleMetadata(metadata); err != nil {
++				return nil, nil, err
++			}
+@@ -465,0 +570,3 @@
++			if !natTable.Plan(key, sender, udpDependencies(proxy, metadata)) {
++				return nil, nil, C.ErrProbeRoute
++			}
+@@ -467 +574 @@
+-			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
++			ctx, cancel := context.WithTimeout(flow, C.DefaultUDPTimeout)
+@@ -476,0 +584,4 @@
++			if flow.Err() != nil || generation != resolver.NetworkGeneration.Load() || !natTable.Bind(key, sender, rawPc.Chains()) {
++				_ = rawPc.Close()
++				return nil, nil, C.ErrProbeRoute
++			}
+@@ -485 +596 @@
+-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
++			go handleUDPToLocal(flow, q, writeBackProxy, pc, sender, key, oAddrPort)
+@@ -492,2 +603 @@
+-				sender.Close()
+-				natTable.Delete(key)
++				natTable.Release(key, sender)
+@@ -686 +796 @@
+-					continue
++					return proxies["REJECT"], rule, nil
+@@ -733 +843 @@
+-	if errors.Is(err, loopback.ErrReject) {
++	if errors.Is(err, loopback.ErrReject) || errors.Is(err, C.ErrProbeRoute) {
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -7,0 +8 @@
++	"runtime"
+@@ -10,0 +12 @@
++	"github.com/metacubex/mihomo/common/contextutils"
+@@ -11,0 +14 @@
++	"github.com/metacubex/mihomo/component/sniffer"
+@@ -16,0 +20 @@
++	route  *sniffer.QUICFlow
+@@ -19,0 +24 @@
++	sendMu sync.Mutex
+@@ -22,2 +27 @@
+-	originToTarget map[string]netip.Addr
+-	targetToOrigin map[netip.Addr]netip.Addr
++	origin, target netip.Addr
+@@ -24,0 +29 @@
++	remote         *net.UDPAddr // Used only by the serial packet writer.
+@@ -29 +34 @@
+-func newPacketSender() C.PacketSender {
++func newPacketSender() *packetSender {
+@@ -36,3 +40,0 @@
+-
+-		originToTarget: make(map[string]netip.Addr),
+-		targetToOrigin: make(map[netip.Addr]netip.Addr),
+@@ -45,8 +47,3 @@
+-	originKey := originMetadata.String()
+-	originAddr := originMetadata.DstIP
+-	targetAddr := metadata.DstIP
+-	if addr := s.originToTarget[originKey]; !addr.IsValid() { // overwrite only if the record is illegal
+-		s.originToTarget[originKey] = targetAddr
+-	}
+-	if addr := s.targetToOrigin[targetAddr]; !addr.IsValid() { // overwrite only if the record is illegal
+-		s.targetToOrigin[targetAddr] = originAddr
++	// Each association has exactly one original destination.
++	if !s.target.IsValid() {
++		s.origin, s.target = originMetadata.DstIP, metadata.DstIP
+@@ -59,2 +56,2 @@
+-	if originAddr := s.targetToOrigin[addr]; originAddr.IsValid() {
+-		return originAddr
++	if addr == s.target && s.origin.IsValid() {
++		return s.origin
+@@ -69,11 +66,9 @@
+-	var addr *net.UDPAddr
+-
+-	s.mappingMutex.RLock()
+-	targetAddr := s.originToTarget[metadata.String()]
+-	s.mappingMutex.RUnlock()
+-
+-	if targetAddr.IsValid() {
+-		addr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(targetAddr, metadata.DstPort))
+-	}
+-
+-	if addr == nil {
++	if s.remote == nil {
++		s.mappingMutex.RLock()
++		target := s.target
++		s.mappingMutex.RUnlock()
++		if target.IsValid() {
++			s.remote = net.UDPAddrFromAddrPort(netip.AddrPortFrom(target, metadata.DstPort))
++		}
++	}
++	if s.remote == nil {
+@@ -99,3 +94,5 @@
+-		addr = metadata.UDPAddr()
+-	}
+-	_ = handleUDPToRemote(packet, pc, addr)
++		s.remote = metadata.UDPAddr()
++	}
++	if s.ctx.Err() == nil {
++		_ = handleUDPToRemote(packet, pc, s.remote)
++	}
+@@ -104,0 +102,2 @@
++	// A deferred close cannot interrupt a blocked WriteTo.
++	contextutils.AfterFunc(s.ctx, func() { _ = pc.Close() })
+@@ -130,15 +129,11 @@
+-	select {
+-	case <-s.ctx.Done():
+-		packet.Drop() // sender closed before Send()
+-		return
+-	default:
+-	}
+-
+-	select {
+-	case s.ch <- packet:
+-		// put ok, so don't drop packet, will process by other side of chan
+-	case <-s.ctx.Done():
+-		packet.Drop() // sender closed when putting data to chan
+-	default:
+-		packet.Drop() // chan is full
+-	}
++	s.sendMu.Lock()
++	if s.ctx.Err() == nil {
++		select {
++		case s.ch <- packet:
++			s.sendMu.Unlock()
++			return
++		default:
++		}
++	}
++	s.sendMu.Unlock()
++	packet.Drop()
+@@ -147,0 +143 @@
++	s.sendMu.Lock()
+@@ -148,0 +145 @@
++	s.sendMu.Unlock()
+@@ -150,3 +147,6 @@
+-}
+-
+-func (s *packetSender) DoSniff(metadata *C.Metadata) error { return nil }
++	if s.route != nil {
++		s.route.Close()
++	}
++}
++
++func (s *packetSender) DoSniff(metadata *C.Metadata) error { return s.ctx.Err() }
+@@ -168 +168 @@
+-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
++func handleUDPToLocal(ctx context.Context, route *sniffer.QUICFlow, writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
+@@ -170,4 +170,4 @@
+-		sender.Close()
+-		_ = pc.Close()
+-		closeAllLocalCoon(key)
+-		natTable.Delete(key)
++		if runtime.GOOS == "linux" { // only TProxy populates these tables
++			closeAllLocalCoon(key)
++		}
++		natTable.Release(key, sender)
+@@ -179,22 +179,20 @@
+-		if err != nil {
+-			return
+-		}
+-
+-		fromUDPAddr, isUDPAddr := from.(*net.UDPAddr)
+-		if !isUDPAddr {
+-			fromUDPAddr = net.UDPAddrFromAddrPort(oAddrPort) // oAddrPort was Unmapped
+-			log.Warnln("server return a [%T](%s) which isn't a *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", from, from, oAddrPort)
+-		} else if fromUDPAddr == nil {
+-			fromUDPAddr = net.UDPAddrFromAddrPort(oAddrPort) // oAddrPort was Unmapped
+-			log.Warnln("server return a nil *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", oAddrPort)
+-		}
+-
+-		fromAddrPort := fromUDPAddr.AddrPort()
+-		fromAddr := fromAddrPort.Addr().Unmap()
+-
+-		// restore DestinationNAT
+-		fromAddr = sender.RestoreReadFrom(fromAddr).Unmap()
+-
+-		fromAddrPort = netip.AddrPortFrom(fromAddr, fromAddrPort.Port())
+-
+-		_, err = writeBack.WriteBack(data, net.UDPAddrFromAddrPort(fromAddrPort))
++		if err != nil || ctx.Err() != nil {
++			if put != nil {
++				put()
++			}
++			return
++		}
++
++		if route != nil {
++			route.Reply(data)
++		}
++		reply, _ := from.(*net.UDPAddr)
++		if reply == nil {
++			reply = net.UDPAddrFromAddrPort(oAddrPort)
++			log.Warnln("server returned an invalid UDP source %T", from)
++		}
++		ap := reply.AddrPort()
++		if original := sender.RestoreReadFrom(ap.Addr().Unmap()).Unmap(); original != ap.Addr() {
++			reply = net.UDPAddrFromAddrPort(netip.AddrPortFrom(original, ap.Port()))
++		}
++		_, err = writeBack.WriteBack(data, reply)
+--- a/component/nat/table.go
++++ b/component/nat/table.go
+@@ -3,0 +4,2 @@
++	"encoding/binary"
++	"golang.org/x/exp/slices"
+@@ -5,0 +8 @@
++	"sync/atomic"
+@@ -10,0 +14,5 @@
++// Bound concurrent sessions, including pending dials. Never evict a live flow to admit another.
++const maxSessions = 8192
++
++var Default = New()
++
+@@ -12 +20,8 @@
+-	mapping xsync.Map[string, *entry]
++	switchMu sync.Mutex
++	network  uint64
++	links    map[*link]struct{}
++	updates  chan struct{}
++	revision atomic.Uint64
++	changed  map[string]uint64
++	active   atomic.Int32
++	mapping  xsync.Map[string, *entry]
+@@ -15,0 +31,2 @@
++	started         atomic.Uint64
++	chain           atomic.Pointer[C.Chain]
+@@ -20,0 +38,7 @@
++func (t *Table) Lookup(key string) C.PacketSender {
++	if e, ok := t.mapping.Load(key); ok {
++		return e.PacketSender
++	}
++	return nil
++}
++
+@@ -22,5 +46,17 @@
+-	item, loaded := t.mapping.LoadOrStoreFn(key, func() *entry {
+-		return &entry{
+-			PacketSender: maker(),
+-		}
+-	})
++	item, loaded := t.mapping.LoadOrCompute(key, func() (*entry, bool) {
++		for {
++			n := t.active.Load()
++			if n >= maxSessions {
++				return nil, true
++			}
++			if t.active.CompareAndSwap(n, n+1) {
++				break
++			}
++		}
++		e := &entry{PacketSender: maker()}
++		e.started.Store(t.revision.Load())
++		return e, false
++	})
++	if item == nil {
++		return nil, false
++	}
+@@ -29,0 +66,89 @@
++// A late close from an earlier dial must not remove the replacement at the same key.
++func (t *Table) Release(key string, sender C.PacketSender) {
++	removed := false
++	t.mapping.Compute(key, func(old *entry, ok bool) (*entry, xsync.ComputeOp) {
++		if !ok || old.PacketSender != sender {
++			return old, xsync.CancelOp
++		}
++		removed = true
++		return nil, xsync.DeleteOp
++	})
++	if removed {
++		t.active.Add(-1)
++		sender.Close()
++	}
++}
++
++// Record the selected groups before a potentially slow dial. A switch
++// can retire that pending sender immediately instead of swallowing new packets.
++func (t *Table) Plan(key string, sender C.PacketSender, chain C.Chain) bool {
++	t.switchMu.Lock()
++	defer t.switchMu.Unlock()
++	item, ok := t.mapping.Load(key)
++	if !ok || item.PacketSender != sender {
++		return false
++	}
++	item.started.Store(t.revision.Load())
++	item.chain.Store(&chain)
++	return true
++}
++
++func (t *Table) Bind(key string, sender C.PacketSender, chain C.Chain) bool {
++	item, ok := t.mapping.Load(key)
++	if !ok || item.PacketSender != sender {
++		return false
++	}
++	t.switchMu.Lock()
++	defer t.switchMu.Unlock()
++	for _, group := range chain {
++		if t.changed[group] > item.started.Load() {
++			return false
++		}
++	}
++	if planned := item.chain.Load(); planned != nil {
++		chain = append(slices.Clone(chain), (*planned)...)
++	}
++	item.chain.Store(&chain)
++	return true
++}
++
++func (t *Table) Updates() <-chan struct{} {
++	t.switchMu.Lock()
++	defer t.switchMu.Unlock()
++	if t.updates == nil {
++		t.updates = make(chan struct{})
++	}
++	return t.updates
++}
++
++func (t *Table) Switch(group string) {
++	t.switchMu.Lock()
++	if t.changed == nil {
++		t.changed = make(map[string]uint64)
++	}
++	rev := t.revision.Add(1)
++	t.changed[group] = rev
++	if t.updates != nil {
++		close(t.updates)
++		t.updates = nil
++	}
++	t.switchMu.Unlock()
++	t.expireLinks(group, rev)
++	t.mapping.Range(func(key string, item *entry) bool {
++		if chain := item.chain.Load(); item.started.Load() < rev && chain != nil && slices.Contains(*chain, group) {
++			t.Release(key, item.PacketSender)
++		}
++		return true
++	})
++}
++
++func (t *Table) ExpireBefore(generation uint64) {
++	t.expireLinks("", generation)
++	t.mapping.Range(func(key string, item *entry) bool {
++		if len(key) >= 8 && binary.BigEndian.Uint64([]byte(key[:8])) < generation {
++			t.Release(key, item.PacketSender)
++		}
++		return true
++	})
++}
++
+@@ -31 +156,3 @@
+-	t.mapping.Delete(key)
++	if _, ok := t.mapping.LoadAndDelete(key); ok {
++		t.active.Add(-1)
++	}
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -7,0 +8 @@
++	"sync/atomic"
+@@ -232,0 +234,2 @@
++var NetworkGeneration atomic.Uint64
++
+@@ -235,3 +238,7 @@
+-		go DefaultResolver.ClearCache()
+-	}
+-	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
++		DefaultResolver.ClearCache()
++	}
++	SystemResolver.ClearCache()
++	if h, ok := DefaultHostMapper.(interface{ ClearMapping() }); ok {
++		h.ClearMapping()
++	}
++	NetworkGeneration.Add(1)
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -6,0 +7 @@
++	"sync"
+@@ -47 +48,2 @@
+-	group                 singleflight.Group[*D.Msg]
++	cacheMu               sync.Mutex
++	group                 *singleflight.Group[*D.Msg]
+@@ -155,0 +158,14 @@
++	// The service forwards to another process. Its old in-flight question
++	// must never absorb a new request after that process cleared its cache.
++	if _, forward := r.cache.(forwardOnly); forward {
++		answer, _, err := batchExchange(ctx, r.main, m)
++		return answer, err
++	}
++	// Network changes start a new singleflight generation. Old lookups
++	// may finish for their callers, but cannot refill the new cache.
++	r.cacheMu.Lock()
++	if r.group == nil {
++		r.group = new(singleflight.Group[*D.Msg])
++	}
++	group := r.group
++	r.cacheMu.Unlock()
+@@ -162 +178 @@
+-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
++				_, _ = r.exchangeWithoutCache(ctx, m, group) // ignore result, just for putMsgToCache
+@@ -182 +198 @@
+-	return r.exchangeWithoutCache(ctx, m)
++	return r.exchangeWithoutCache(ctx, m, group)
+@@ -186 +202 @@
+-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, group *singleflight.Group[*D.Msg]) (msg *D.Msg, err error) {
+@@ -205 +221,5 @@
+-				putMsgToCache(r.cache, q, result)
++				r.cacheMu.Lock()
++				if group == r.group {
++					putMsgToCache(r.cache, q, result)
++				}
++				r.cacheMu.Unlock()
+@@ -223 +243 @@
+-	ch := r.group.DoChan(q.String(), fn)
++	ch := group.DoChan(q.String(), fn)
+@@ -239 +259 @@
+-					r.group.DoChan(q.String(), fn)
++					group.DoChan(q.String(), fn)
+@@ -248 +268 @@
+-		r.group.DoChan(q.String(), fn)
++		group.DoChan(q.String(), fn)
+@@ -394,0 +415,2 @@
++		r.cacheMu.Lock()
++		r.group = nil
+@@ -395,0 +418,2 @@
++		r.cacheMu.Unlock()
++		r.defaultResolver.ClearCache()
+@@ -487,0 +512,8 @@
++// The TUN service forwards to the desktop resolver, which owns the
++// cache. A second cache would survive desktop network-change flushes.
++type forwardOnly struct{}
++
++func (forwardOnly) GetWithExpire(string) (*D.Msg, time.Time, bool) { return nil, time.Time{}, false }
++func (forwardOnly) SetWithExpire(string, *D.Msg, time.Time)        {}
++func (forwardOnly) Clear()                                         {}
++
+@@ -488,0 +521,3 @@
++	if config.CacheAlgorithm == "yg-forward" {
++		return forwardOnly{}
++	}
+@@ -506,0 +542 @@
++	systemGeneration.Add(1)
+--- a/dns/system.go
++++ b/dns/system.go
+@@ -28,0 +29 @@
++	generation uint64
+--- a/dns/system_common.go
++++ b/dns/system_common.go
+@@ -6,0 +7 @@
++	"sync/atomic"
+@@ -14,0 +16,2 @@
++var systemGeneration atomic.Uint64
++
+@@ -18,0 +22,5 @@
++	if generation := systemGeneration.Load(); c.generation != generation {
++		c.dnsClients = make(map[string]*systemDnsClient)
++		c.lastFlush = time.Time{}
++		c.generation = generation
++	}
+--- a/dns/enhancer.go
++++ b/dns/enhancer.go
+@@ -5,0 +6 @@
++	"sync"
+@@ -12,0 +14,2 @@
++	mappingMu     sync.Mutex
++	generation    uint64
+@@ -118,0 +122,10 @@
++// Only clear real-IP reverse mappings. Fake-IP pools belong to live flows.
++func (h *ResolverEnhancer) ClearMapping() {
++	h.mappingMu.Lock()
++	defer h.mappingMu.Unlock()
++	h.generation++
++	if h.mapping != nil {
++		h.mapping.Clear()
++	}
++}
++
+@@ -188 +201 @@
+-		e.mapping = lru.New(lru.WithSize[netip.Addr, string](4096))
++		e.mapping = lru.New(lru.WithSize[netip.Addr, string](4096), lru.WithAge[netip.Addr, string](300))
+--- a/dns/middleware.go
++++ b/dns/middleware.go
+@@ -99 +99 @@
+-func withMapping(mapping *lru.LruCache[netip.Addr, string]) middleware {
++func withMapping(mapper *ResolverEnhancer) middleware {
+@@ -107,0 +108,3 @@
++			mapper.mappingMu.Lock()
++			gen := mapper.generation
++			mapper.mappingMu.Unlock()
+@@ -110,0 +114,5 @@
++			}
++			mapper.mappingMu.Lock()
++			defer mapper.mappingMu.Unlock()
++			if mapper.generation != gen {
++				return msg, nil
+@@ -141 +149 @@
+-				mapping.SetWithExpire(ip, host, time.Now().Add(time.Second*time.Duration(ttl)))
++				mapper.mapping.SetWithExpire(ip, host, time.Now().Add(time.Second*time.Duration(ttl)))
+@@ -245 +253 @@
+-		middlewares = append(middlewares, withMapping(mapper.mapping))
++		middlewares = append(middlewares, withMapping(mapper))
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -5,0 +6 @@
++	"errors"
+@@ -35,0 +37 @@
++	probeID string
+@@ -55 +57,36 @@
+-// DialContext implements C.ProxyAdapter
++// The desktop pins its CONNECT to the actual outbound instance, even
++// when a group changes between the controller query and this dial.
++func (p *Proxy) ProbeID() string { return p.probeID }
++
++func (p *Proxy) allowProbe(m *C.Metadata) bool {
++	if m == nil || m.InName != "yg-probe" {
++		return true
++	}
++	switch p.Type() {
++	case C.Selector, C.URLTest, C.Fallback:
++		return true
++	case C.Direct, C.Compatible, C.Pass, C.PassRule, C.Rematch, C.Dns, C.Reject, C.RejectDrop, C.Relay, C.LoadBalance:
++		return false
++	default:
++		head, tail, more := strings.Cut(m.ProbeInstance, ",")
++		return p.probeID != "" && p.probeID == head && (p.ProxyInfo().DialerProxy != "") == more && (!more || tail != "")
++	}
++}
++
++func (p *Proxy) pin(ctx context.Context, m *C.Metadata) (context.Context, error) {
++	if m == nil || m.InName != "yg-probe" {
++		return ctx, nil
++	}
++	if !p.allowProbe(m) {
++		return ctx, C.ErrProbeRoute
++	}
++	switch p.Type() {
++	case C.Selector, C.Fallback, C.URLTest:
++		return ctx, nil
++	}
++	if _, via, ok := strings.Cut(m.ProbeInstance, ","); ok {
++		return context.WithValue(ctx, C.ProbeKey{}, via), nil
++	}
++	return ctx, nil
++}
++
+@@ -57,2 +94,5 @@
+-	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
+-	return conn, err
++	ctx, err := p.pin(ctx, metadata)
++	if err != nil {
++		return nil, err
++	}
++	return p.ProxyAdapter.DialContext(ctx, metadata)
+@@ -63,2 +103,5 @@
+-	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
+-	return pc, err
++	ctx, err := p.pin(ctx, metadata)
++	if err != nil {
++		return nil, err
++	}
++	return p.ProxyAdapter.ListenPacketContext(ctx, metadata)
+@@ -169,0 +213,3 @@
++		if errors.Is(err, C.ErrProbeRoute) {
++			return
++		}
+@@ -208,0 +255,4 @@
++	if pin, ok := ctx.Value(C.ProbeKey{}).(string); ok {
++		addr.InName = "yg-probe"
++		addr.ProbeInstance = pin
++	}
+@@ -288,0 +339 @@
++		probeID:      utils.NewUUIDV4().String(),
+--- a/adapter/inbound/https.go
++++ b/adapter/inbound/https.go
+@@ -18,0 +19,3 @@
++	if metadata.InName == "yg-probe" {
++		metadata.ProbeInstance = request.Header.Get("X-YG-Probe")
++	}
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -215,0 +216,2 @@
++	ProbeInstance string `json:"-"`
++
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -70,0 +71,4 @@
++	if r.URL.Query().Get("yg-route") == "1" {
++		render.JSON(w, r, inspectRoute(proxy))
++		return
++	}
+@@ -125 +129 @@
+-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
++	ctx, cancel := context.WithTimeout(r.Context(), time.Millisecond*time.Duration(timeout))
+@@ -126,0 +131,3 @@
++	if pin := r.Header.Get("X-YG-Probe"); pin != "" {
++		ctx = context.WithValue(ctx, C.ProbeKey{}, pin)
++	}
+--- a/adapter/outbound/direct.go
++++ b/adapter/outbound/direct.go
+@@ -45 +45,5 @@
+-	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
++	network := "udp6"
++	if metadata.DstIP.Unmap().Is4() {
++		network = "udp4"
++	}
++	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, network, "", metadata.AddrPort())
+--- /dev/null
++++ b/dns/yg_test.go
+@@ -0,0 +1,86 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++type controlledDNS struct {
++	n              atomic.Int32
++	start, release chan struct{}
++}
++
++func (c *controlledDNS) Address() string  { return "loopback-fixture" }
++func (c *controlledDNS) ResetConnection() {}
++func (c *controlledDNS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	n := c.n.Add(1)
++	if n == 1 && c.start != nil {
++		close(c.start)
++		<-c.release
++	}
++	v := new(D.Msg).SetReply(m)
++	q := m.Question[0]
++	h := D.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 120}
++	if q.Qtype == D.TypeA {
++		v.Answer = []D.RR{&D.A{Hdr: h, A: net.IPv4(192, 0, 2, byte(n))}}
++	} else {
++		v.Answer = []D.RR{&D.AAAA{Hdr: h, AAAA: net.ParseIP("2001:db8::" + string(rune('0'+n)))}}
++	}
++	return v, nil
++}
++func TestYGReset(t *testing.T) {
++	for _, kind := range []uint16{D.TypeA, D.TypeAAAA} {
++		for mask := 0; mask < 16; mask++ {
++			overlap := mask&1 != 0
++			c := &controlledDNS{start: make(chan struct{}), release: make(chan struct{})}
++			r := NewResolverFromClient(c)
++			query := func() byte {
++				msg, err := r.ExchangeContext(context.Background(), new(D.Msg).SetQuestion("switch.yg.test.", kind))
++				if err != nil {
++					return 0
++				}
++				return msgToIP(msg)[0].As16()[15]
++			}
++			prev := make(chan byte, 1)
++			go func() { prev <- query() }()
++			<-c.start
++			for i := 0; i <= mask/2; i++ {
++				r.ClearCache()
++			}
++			var fresh byte
++			if overlap {
++				next := make(chan byte, 1)
++				go func() { next <- query() }()
++				select {
++				case fresh = <-next:
++				case <-time.After(2 * time.Second):
++				}
++			}
++			close(c.release)
++			if <-prev != 1 {
++				t.Fatal("initial lookup")
++			}
++			got := query()
++			t.Logf("family=%d overlap=%v new=%d cached=%d queries=%d", kind, overlap, fresh, got, c.n.Load())
++			if got != 2 || overlap && fresh != 2 || c.n.Load() != 2 {
++				t.Error("stale DNS flight crossed network change")
++			}
++		}
++	}
++}
++func TestYGForward(t *testing.T) {
++	c := new(controlledDNS)
++	r := NewResolverFromClient(c)
++	r.cache = Config{CacheAlgorithm: "yg-forward"}.newCache()
++	for i := 1; i <= 64; i++ {
++		m, err := r.ExchangeContext(context.Background(), new(D.Msg).SetQuestion("service.yg.test.", D.TypeA))
++		if err != nil || int(msgToIP(m)[0].As16()[15]) != i {
++			t.Fatal("stale TUN service cache")
++		}
++	}
++}
+--- /dev/null
++++ b/dns/yg_network_test.go
+@@ -0,0 +1,83 @@
++package dns
++
++import (
++	"context"
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	ic "github.com/metacubex/mihomo/context"
++	D "github.com/miekg/dns"
++	"net/netip"
++	"testing"
++	"time"
++)
++
++func TestYGForwardOverlap(t *testing.T) {
++	for _, typ := range []uint16{D.TypeA, D.TypeAAAA} {
++		c := &controlledDNS{start: make(chan struct{}), release: make(chan struct{})}
++		r := NewResolverFromClient(c)
++		r.cache = Config{CacheAlgorithm: "yg-forward"}.newCache()
++		query := func(done chan byte) {
++			msg, err := r.ExchangeContext(context.Background(), new(D.Msg).SetQuestion("handoff.yg.test.", typ))
++			if err != nil {
++				done <- 0
++				return
++			}
++			done <- msgToIP(msg)[0].As16()[15]
++		}
++		prev, next := make(chan byte, 1), make(chan byte, 1)
++		go query(prev)
++		<-c.start
++		go query(next)
++		var answer byte
++		select {
++		case answer = <-next:
++		case <-time.After(time.Second):
++		}
++		close(c.release)
++		if <-prev != 1 || answer != 2 {
++			t.Errorf("forwarding cached concurrent old answer for type %d", typ)
++		}
++	}
++}
++
++func TestYGReverseMappingBoundary(t *testing.T) {
++	old := resolver.DefaultHostMapper
++	defer func() { resolver.DefaultHostMapper = old }()
++	h := NewEnhancer(EnhancerConfig{EnhancedMode: C.DNSMapping, IPv6: true})
++	resolver.DefaultHostMapper = h
++	ip := netip.MustParseAddr("192.0.2.1")
++	h.mapping.SetWithExpire(ip, "expired.test", time.Now().Add(-time.Second))
++	if _, ok := h.FindHostByIP(ip); ok {
++		t.Error("expired mapping survived")
++	}
++	h.InsertHostByIP(ip, "old.test")
++	if _, ok := h.FindHostByIP(ip); !ok {
++		t.Fatal("positive control")
++	}
++	resolver.ClearCache()
++	if _, ok := h.FindHostByIP(ip); ok {
++		t.Error("old network mapping survived")
++	}
++	for _, typ := range []uint16{D.TypeA, D.TypeAAAA} {
++		c := &controlledDNS{start: make(chan struct{}), release: make(chan struct{})}
++		answer := newHandler(NewResolverFromClient(c), h)
++		done := make(chan error, 1)
++		go func() {
++			_, err := answer(ic.NewDNSContext(context.Background()), new(D.Msg).SetQuestion("stale.test.", typ))
++			done <- err
++		}()
++		<-c.start
++		resolver.ClearCache()
++		close(c.release)
++		if err := <-done; err != nil {
++			t.Fatal(err)
++		}
++		target := ip
++		if typ == D.TypeAAAA {
++			target = netip.MustParseAddr("2001:db8::1")
++		}
++		if _, ok := h.FindHostByIP(target); ok {
++			t.Error("delayed reverse mapping republished", typ)
++		}
++	}
++}
+--- /dev/null
++++ b/component/nat/yg_test.go
+@@ -0,0 +1,79 @@
++package nat
++
++import (
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type stub struct{ C.PacketSender }
++
++func TestYGCap(t *testing.T) {
++	table := New()
++	var wg sync.WaitGroup
++	var accepted atomic.Int32
++	makeOne := func() C.PacketSender { return &stub{} }
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func(n int) {
++			defer wg.Done()
++			for j := 0; j < 300; j++ {
++				x, hit := table.GetOrCreate(strconv.Itoa(300*n+j), makeOne)
++				if x != nil && !hit {
++					accepted.Add(1)
++				}
++			}
++		}(i)
++	}
++	wg.Wait()
++	t.Log("accepted", accepted.Load(), "of", 9600)
++	if accepted.Load() != 8192 {
++		t.Error("bound not enforced")
++	}
++	for i := 0; i < 9600; i++ {
++		key := strconv.Itoa(i)
++		if old, ok := table.getEntry(key); ok {
++			if x, hit := table.GetOrCreate(key, makeOne); !hit || x != old.PacketSender {
++				t.Fatal("active flow evicted")
++			}
++			table.Delete(key)
++			table.Delete(key)
++		}
++	}
++	for i := 0; i < 8192; i++ {
++		if x, _ := table.GetOrCreate(strconv.Itoa(i), makeOne); x == nil {
++			t.Fatal("slot not released", i)
++		}
++	}
++	if x, _ := table.GetOrCreate("overflow", makeOne); x != nil {
++		t.Error("counter drift after duplicate delete")
++	}
++}
++
++func TestYGNoOverReservation(t *testing.T) {
++	table := New()
++	for i := 0; i < maxSessions; i++ {
++		table.GetOrCreate(strconv.Itoa(i), func() C.PacketSender { return &stub{} })
++	}
++	var wg sync.WaitGroup
++	var faults atomic.Int32
++	for worker := 0; worker < 12; worker++ {
++		wg.Add(1)
++		go func(n int) {
++			defer wg.Done()
++			key := "overflow-" + strconv.Itoa(n)
++			for i := 0; i < 2000; i++ {
++				if sender, _ := table.GetOrCreate(key, func() C.PacketSender { return &stub{} }); sender != nil || table.active.Load() != maxSessions {
++					faults.Add(1)
++				}
++			}
++		}(worker)
++	}
++	wg.Wait()
++	if faults.Load() != 0 {
++		t.Fatalf("full-table counter excursions %d", faults.Load())
++	}
++}
+--- /dev/null
++++ b/tunnel/yg_test.go
+@@ -0,0 +1,33 @@
++package tunnel
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"net/netip"
++	"testing"
++)
++
++func TestYGRestore(t *testing.T) {
++	a := netip.MustParseAddr("198.18.0.10")
++	b := netip.MustParseAddr("2001:db8::3")
++	c := netip.MustParseAddr("2001:db8::4")
++	s := newPacketSender()
++	defer s.Close()
++	s.AddMapping(&C.Metadata{DstIP: a}, &C.Metadata{})
++	s.AddMapping(&C.Metadata{DstIP: a}, &C.Metadata{DstIP: b})
++	if s.RestoreReadFrom(b) != a || s.RestoreReadFrom(c) != c {
++		t.Error("invalid reverse mapping")
++	}
++}
++func BenchmarkYGSender(b *testing.B) {
++	a := &C.Metadata{DstIP: netip.MustParseAddr("198.18.0.10")}
++	dest := &C.Metadata{DstIP: netip.MustParseAddr("2001:db8::3")}
++	b.ReportAllocs()
++	for i := 0; i < b.N; i++ {
++		s := newPacketSender()
++		s.AddMapping(a, dest)
++		if s.RestoreReadFrom(dest.DstIP) != a.DstIP {
++			b.Fatal("bad mapping")
++		}
++		s.Close()
++	}
++}
+--- /dev/null
++++ b/tunnel/yg_key_test.go
+@@ -0,0 +1,50 @@
++package tunnel
++
++import (
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type ygPacket struct {
++	C.PacketAdapter
++	src string
++}
++
++func (p ygPacket) Key() string { return p.src }
++func TestYGKey(t *testing.T) {
++	ports := []uint16{1, 255, 256, 443, 7897, 32768, 65535}
++	addresses := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.IPv6Loopback()}
++	destinations := []netip.Addr{netip.MustParseAddr("198.18.0.5"), netip.MustParseAddr("198.18.0.6"), netip.MustParseAddr("2001:db8::1")}
++	seen := map[string]bool{}
++	check := func(p ygPacket, m C.Metadata, h string) {
++		k := udpKey(p, &m, h, 0)
++		if k == udpKey(p, &m, h, 1) || seen[k] || k != udpKey(p, &m, h, 0) {
++			t.Fatalf("association identity changed or collided: %s %s %d %d %s", p.src, m.InName, m.InPort, m.DstPort, h)
++		}
++		seen[k] = true
++	}
++	for _, source := range []string{"127.0.0.1:50000", "127.0.0.1:50001", "[::1]:50000"} {
++		for _, name := range []string{"DEFAULT-SOCKS", "yg-tun-app-1"} {
++			for _, ip := range addresses {
++				for _, port := range ports {
++					for _, dst := range ports {
++						m := C.Metadata{InName: name, InPort: port, InIP: ip, DstPort: dst}
++						for _, host := range []string{"a.test", "b.test"} {
++							m.Host = host
++							check(ygPacket{src: source}, m, host)
++						}
++						m.Host = ""
++						for _, addr := range destinations {
++							m.DstIP = addr
++							for _, host := range []string{"", "a.test", "b.test"} {
++								check(ygPacket{src: source}, m, host)
++							}
++						}
++					}
++				}
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/adapter/yg_probe_test.go
+@@ -0,0 +1,27 @@
++package adapter
++
++import (
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++	"testing"
++)
++
++func TestYGProbeIdentity(t *testing.T) {
++	makeNode := func(kind C.AdapterType) *Proxy {
++		return NewProxy(outbound.NewBase(outbound.BaseOption{Name: "same", Type: kind}))
++	}
++	for _, kind := range []C.AdapterType{C.Http, C.Socks5, C.WireGuard, C.Direct, C.Compatible, C.Reject, C.LoadBalance} {
++		a, b := makeNode(kind), makeNode(kind)
++		for _, claimed := range []string{"", a.ProbeID(), b.ProbeID()} {
++			m := &C.Metadata{InName: "yg-probe", ProbeInstance: claimed}
++			want := claimed == a.ProbeID() && (kind == C.Http || kind == C.Socks5 || kind == C.WireGuard)
++			if a.allowProbe(m) != want {
++				t.Fatal("inconsistent probe identity", kind)
++			}
++			m.InName = "DEFAULT-MIXED"
++			if !a.allowProbe(m) {
++				t.Fatal("affected user traffic")
++			}
++		}
++	}
++}
+--- a/adapter/outbound/socks5.go
++++ b/adapter/outbound/socks5.go
+@@ -218 +218 @@
+-	rAddr   net.Addr
++	rAddr   *net.UDPAddr
+@@ -235,17 +235,18 @@
+-	n, _, e := uc.PacketConn.ReadFrom(b)
+-	if e != nil {
+-		return 0, nil, e
+-	}
+-	addr, payload, err := socks5.DecodeUDPPacket(b)
+-	if err != nil {
+-		return 0, nil, err
+-	}
+-
+-	udpAddr := addr.UDPAddr()
+-	if udpAddr == nil {
+-		return 0, nil, errors.New("parse udp addr error")
+-	}
+-
+-	// due to DecodeUDPPacket is mutable, record addr length
+-	copy(b, payload)
+-	return n - len(addr) - 3, udpAddr, nil
++	relay := uc.rAddr.AddrPort()
++	for {
++		n, src, err := uc.PacketConn.ReadFrom(b)
++		if err != nil {
++			return 0, nil, err
++		}
++		var peer C.Metadata
++		if src == nil || peer.SetRemoteAddr(src) != nil || peer.DstPort != relay.Port() || peer.DstIP != relay.Addr().Unmap() {
++			continue
++		}
++		addr, payload, err := socks5.DecodeUDPPacket(b[:n])
++		if err != nil {
++			continue
++		}
++		if remote := addr.UDPAddr(); remote != nil {
++			return copy(b, payload), remote, nil
++		}
++	}
+--- /dev/null
++++ b/adapter/outbound/yg_socks_test.go
+@@ -0,0 +1,60 @@
++package outbound
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"github.com/metacubex/mihomo/transport/socks5"
++	"io"
++	"net"
++	"testing"
++)
++
++type relayInput struct {
++	net.PacketConn
++	bad, good    []byte
++	first, relay net.Addr
++	reads        int
++}
++
++func (s *relayInput) ReadFrom(b []byte) (int, net.Addr, error) {
++	s.reads++
++	switch s.reads {
++	case 1:
++		return copy(b, s.bad), s.first, nil
++	case 2:
++		return copy(b, s.good), s.relay, nil
++	}
++	return 0, nil, io.EOF
++}
++func TestYGRelaySourceAndLength(t *testing.T) {
++	for _, relayIP := range []string{"127.0.0.1", "::1"} {
++		relay := &net.UDPAddr{IP: net.ParseIP(relayIP), Port: 22312}
++		for _, dest := range []string{"127.0.0.1:443", "[::1]:443"} {
++			good, err := socks5.EncodeUDPPacket(socks5.ParseAddr(dest), []byte("right"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			for n := 0; n <= len(good)-5; n++ {
++				bad := good[:n]
++				first := relay
++				if n == len(good)-5 {
++					first = &net.UDPAddr{IP: relay.IP, Port: 22313}
++					bad, _ = socks5.EncodeUDPPacket(socks5.ParseAddr(dest), []byte("wrong"))
++				}
++				input := &relayInput{bad: bad, good: good, first: first, relay: relay}
++				c := socksPacketConn{PacketConn: input, rAddr: relay}
++				b := bytes.Repeat([]byte{0x7f}, 4096)
++				copy(b, good)
++				size, addr, e := c.ReadFrom(b)
++				if e != nil || size != 5 || addr.String() != dest || string(b[:size]) != "right" || input.reads != 2 {
++					t.Errorf("%s to %s omitted length %d: size=%d reads=%d err=%v", relayIP, dest, n, size, input.reads, e)
++				}
++				_, _, e = c.ReadFrom(b)
++				if !errors.Is(e, io.EOF) {
++					t.Errorf("read error not propagated: %s", fmt.Sprint(e))
++				}
++			}
++		}
++	}
++}
+--- a/component/loopback/detector.go
++++ b/component/loopback/detector.go
+@@ -26,0 +27,10 @@
++// Direct creates separate udp4 and udp6 sockets; the other family may reuse a port.
++type udpBind struct {
++	port uint16
++	v6   bool
++}
++
++func bindFor(addr netip.AddrPort) udpBind {
++	return udpBind{addr.Port(), addr.Addr().Unmap().Is6()}
++}
++
+@@ -29 +39 @@
+-	packetConnMap xsync.Map[uint16, struct{}]
++	packetConnMap xsync.Map[udpBind, int]
+@@ -69,2 +79,2 @@
+-	port := connAddr.Port()
+-	l.packetConnMap.Store(port, struct{}{})
++	key := bindFor(connAddr)
++	l.packetConnMap.Compute(key, func(n int, _ bool) (int, xsync.ComputeOp) { return n + 1, xsync.UpdateOp })
+@@ -72 +82,6 @@
+-		l.packetConnMap.Delete(port)
++		l.packetConnMap.Compute(key, func(n int, _ bool) (int, xsync.ComputeOp) {
++			if n <= 1 {
++				return 0, xsync.DeleteOp
++			}
++			return n - 1, xsync.UpdateOp
++		})
+@@ -99,5 +114 @@
+-	isLocalIp, err := iface.IsLocalIp(connAddr.Addr())
+-	if err != nil {
+-		return err
+-	}
+-	if !isLocalIp && !connAddr.Addr().IsLoopback() {
++	if _, ok := l.packetConnMap.Load(bindFor(connAddr)); !ok {
+@@ -106,3 +117,5 @@
+-
+-	if _, ok := l.packetConnMap.Load(connAddr.Port()); ok {
+-		return fmt.Errorf("%w to: %s", ErrReject, metadata.RemoteAddress())
++	if !connAddr.Addr().IsLoopback() {
++		local, err := iface.IsLocalIp(connAddr.Addr())
++		if err != nil || !local {
++			return err
++		}
+@@ -110 +123 @@
+-	return nil
++	return fmt.Errorf("%w to: %s", ErrReject, metadata.RemoteAddress())
+--- /dev/null
++++ b/component/loopback/yg_detector_test.go
+@@ -0,0 +1,48 @@
++package loopback
++
++import (
++	"errors"
++	C "github.com/metacubex/mihomo/constant"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++type testConn struct {
++	C.PacketConn
++	addr *net.UDPAddr
++}
++
++func (c testConn) LocalAddr() net.Addr { return c.addr }
++func (c testConn) Close() error        { return nil }
++
++func TestYGLookupByFamily(t *testing.T) {
++	for _, src := range []string{"::1", "127.0.0.1", "::ffff:127.0.0.1"} {
++		for _, bind := range []string{"::", "0.0.0.0", "::ffff:0.0.0.0"} {
++			for _, port := range []uint16{1, 443, 7897, 32768, 65535} {
++				d := &Detector{}
++				m := &C.Metadata{SrcIP: netip.MustParseAddr(src), SrcPort: port}
++				addr := netip.MustParseAddr(bind)
++				p := testConn{addr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, port))}
++				a, b := d.NewPacketConn(p), d.NewPacketConn(p)
++				same := addr.Unmap().Is6() == m.SrcIP.Unmap().Is6()
++				check := func(reject bool) {
++					t.Helper()
++					err := d.CheckPacketConn(m)
++					if (err != nil) != reject || reject && !errors.Is(err, ErrReject) {
++						t.Errorf("%s via %s port %d expected reject %v: %v", src, bind, port, reject, err)
++					}
++				}
++				check(same)
++				a.Close()
++				a.Close()
++				check(same)
++				m.SrcPort ^= 1
++				check(false)
++				b.Close()
++				m.SrcPort = port
++				check(false)
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/component/nat/yg_link.go
+@@ -0,0 +1,62 @@
++package nat
++
++import (
++	"io"
++
++	C "github.com/metacubex/mihomo/constant"
++	"golang.org/x/exp/slices"
++)
++
++// A pooled transport (e.g. SSH or TUIC) can outlive every flow that opened it.
++type LinkStamp struct{ network, selection uint64 }
++type link struct {
++	LinkStamp
++	chain C.Chain
++	io.Closer
++}
++
++func (t *Table) Stamp() LinkStamp {
++	t.switchMu.Lock()
++	defer t.switchMu.Unlock()
++	return LinkStamp{t.network, t.revision.Load()}
++}
++func (t *Table) Track(opened LinkStamp, chain C.Chain, c io.Closer) func() {
++	t.switchMu.Lock()
++	defer t.switchMu.Unlock()
++	if opened.network != t.network {
++		return nil
++	}
++	for _, name := range chain {
++		if t.changed[name] > opened.selection {
++			return nil
++		}
++	}
++	if t.links == nil {
++		t.links = make(map[*link]struct{})
++	}
++	ref := &link{opened, slices.Clone(chain), c}
++	t.links[ref] = struct{}{}
++	return func() {
++		t.switchMu.Lock()
++		delete(t.links, ref)
++		t.switchMu.Unlock()
++	}
++}
++
++func (t *Table) expireLinks(group string, version uint64) {
++	t.switchMu.Lock()
++	if group == "" && version > t.network {
++		t.network = version
++	}
++	var obsolete []*link
++	for ref := range t.links {
++		if ref.network < t.network || ref.selection < version && group != "" && slices.Contains(ref.chain, group) {
++			delete(t.links, ref)
++			obsolete = append(obsolete, ref)
++		}
++	}
++	t.switchMu.Unlock()
++	for _, ref := range obsolete {
++		_ = ref.Close()
++	}
++}
+--- /dev/null
++++ b/component/nat/yg_switch_test.go
+@@ -0,0 +1,139 @@
++package nat
++
++import (
++	"encoding/binary"
++	C "github.com/metacubex/mihomo/constant"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++)
++
++type trackedFlow struct {
++	C.PacketSender
++	closes atomic.Int32
++}
++
++func (s *trackedFlow) Close() { s.closes.Add(1) }
++func openFlow(t *testing.T, m *Table, key string) *trackedFlow {
++	t.Helper()
++	s := new(trackedFlow)
++	got, hit := m.GetOrCreate(key, func() C.PacketSender { return s })
++	if hit || got != s {
++		t.Fatal("failed reservation")
++	}
++	return s
++}
++func TestYGSwitchAndLateClose(t *testing.T) {
++	for i := 0; i < 256; i++ {
++		m := New()
++		k := strconv.Itoa(i)
++		s := openFlow(t, m, k)
++		others := openFlow(t, m, "peer")
++		if !m.Bind("peer", others, C.Chain{"Stable"}) {
++			t.Fatal("control")
++		}
++		watch := m.Updates()
++		if i&1 == 0 && !m.Bind(k, s, C.Chain{"Node", "Hop", "Root"}) {
++			t.Fatal(i)
++		}
++		m.Switch("Hop")
++		select {
++		case <-watch:
++		default:
++			t.Fatal("missing notification")
++		}
++		if i&1 != 0 && m.Bind(k, s, C.Chain{"Node", "Hop", "Root"}) {
++			t.Fatal("old dial survived")
++		}
++		m.Release(k, s)
++		next := openFlow(t, m, k)
++		m.Release(k, s)
++		if !m.Bind(k, next, C.Chain{"Root"}) || m.Lookup(k) != next || m.Lookup("peer") != others || s.closes.Load() != 1 || m.active.Load() != 2 {
++			t.Fatal(i)
++		}
++	}
++}
++
++func TestYGFullTableHandoff(t *testing.T) {
++	table := New()
++	var old []*trackedFlow
++	for i := 0; i < maxSessions; i++ {
++		key := string(binary.BigEndian.AppendUint64(nil, 4)) + strconv.Itoa(i)
++		flow := openFlow(t, table, key)
++		old = append(old, flow)
++		if i&1 == 0 && !table.Bind(key, flow, C.Chain{"Main"}) {
++			t.Fatal("bind")
++		}
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); table.ExpireBefore(5) }()
++	}
++	wg.Add(1)
++	go func() { defer wg.Done(); table.Switch("Main") }()
++	wg.Wait()
++	for _, s := range old {
++		if s.closes.Load() != 1 {
++			t.Fatal("duplicate or incomplete cleanup")
++		}
++	}
++	if table.active.Load() != 0 {
++		t.Fatal("leaked capacity")
++	}
++	key := string(binary.BigEndian.AppendUint64(nil, 5)) + "live"
++	live := openFlow(t, table, key)
++	table.ExpireBefore(5)
++	if table.Lookup(key) != live || table.active.Load() != 1 {
++		t.Fatal("newer flow lost")
++	}
++}
++
++type routeHandle struct{ closed atomic.Int32 }
++
++func (r *routeHandle) Close() error { r.closed.Add(1); return nil }
++func TestYGPoolAndPendingFlows(t *testing.T) {
++	for _, trigger := range []string{"other", "group", "network"} {
++		table := New()
++		key := string(binary.BigEndian.AppendUint64(nil, 0)) + "active"
++		pending := openFlow(t, table, key)
++		table.Switch("Hop")
++		if !table.Plan(key, pending, C.Chain{"Leaf", "Hop"}) {
++			t.Fatal("initial automatic choice rejected")
++		}
++		stamp := table.Stamp()
++		pc := new(routeHandle)
++		release := table.Track(stamp, C.Chain{"A", "Hop"}, pc)
++		if release == nil {
++			t.Fatal("fresh pool not registered")
++		}
++		switch trigger {
++		case "other":
++			table.Switch("Different")
++		case "group":
++			table.Switch("Hop")
++		case "network":
++			table.ExpireBefore(1)
++		}
++		keep := trigger == "other"
++		if keep != (table.Lookup(key) == pending) || keep != table.Bind(key, pending, C.Chain{"Leaf"}) || keep != (pc.closed.Load() == 0) {
++			t.Fatal(trigger, "scope or pending handoff")
++		}
++		late := table.Track(stamp, C.Chain{"A", "Hop"}, new(routeHandle))
++		if (late != nil) != keep {
++			t.Fatal("late pooled dial", trigger)
++		}
++		if late != nil {
++			late()
++		}
++		release()
++		if len(table.links) != 0 {
++			t.Fatal("retained pool handle")
++		}
++		table.Release(key, pending)
++		if pending.closes.Load() != 1 {
++			t.Fatal("duplicate close")
++		}
++	}
++}
+--- a/component/proxydialer/proxydialer.go
++++ b/component/proxydialer/proxydialer.go
+@@ -9,0 +10 @@
++	"github.com/metacubex/mihomo/common/callback"
+@@ -10,0 +12 @@
++	"github.com/metacubex/mihomo/component/nat"
+@@ -42,0 +45,2 @@
++	pinDialer(ctx, currentMeta)
++	stamp := nat.Default.Stamp()
+@@ -48 +52,6 @@
+-		conn = statistic.NewTCPTracker(conn, statistic.DefaultManager, currentMeta, nil, 0, 0, false)
++		release := nat.Default.Track(stamp, conn.Chains(), conn)
++		if release == nil {
++			_ = conn.Close()
++			return nil, C.ErrProbeRoute
++		}
++		conn = statistic.NewTCPTracker(callback.NewCloseCallbackConn(conn, release), statistic.DefaultManager, currentMeta, nil, 0, 0, false)
+@@ -60,0 +70,7 @@
++func pinDialer(ctx context.Context, m *C.Metadata) {
++	if pin, ok := ctx.Value(C.ProbeKey{}).(string); ok {
++		m.InName = "yg-probe"
++		m.ProbeInstance = pin
++	}
++}
++
+@@ -61,0 +78 @@
++	pinDialer(ctx, currentMeta)
+@@ -62,0 +80 @@
++	stamp := nat.Default.Stamp()
+@@ -68 +86,6 @@
+-		pc = statistic.NewUDPTracker(pc, statistic.DefaultManager, currentMeta, nil, 0, 0, false)
++		release := nat.Default.Track(stamp, pc.Chains(), pc)
++		if release == nil {
++			_ = pc.Close()
++			return nil, C.ErrProbeRoute
++		}
++		pc = statistic.NewUDPTracker(callback.NewCloseCallbackPacketConn(pc, release), statistic.DefaultManager, currentMeta, nil, 0, 0, false)
+--- a/component/resolver/host.go
++++ b/component/resolver/host.go
+@@ -32,0 +33,3 @@
++	if domain == "" {
++		return nil, false
++	}
+--- /dev/null
++++ b/component/sniffer/yg_initial_test.go
+@@ -0,0 +1,55 @@
++package sniffer
++
++import (
++	"encoding/binary"
++	"fmt"
++	"testing"
++)
++
++func TestYGInitialAndRetry(t *testing.T) {
++	for _, v := range listQUICVersions {
++		makeHeader := func(kind byte, to, from string) []byte {
++			data := binary.BigEndian.AppendUint32([]byte{0xc0 | kind<<4}, v.ver)
++			data = append(append(data, byte(len(to))), to...)
++			data = append(append(data, byte(len(from))), from...)
++			return append(data, make([]byte, 1200-len(data))...)
++		}
++		for _, client := range []string{"", "client-a"} {
++			tuple := fmt.Sprintf("12345678%v%s", v.ver, client)
++			initial := makeHeader(v.typeInitial, "original", client)
++			key, f := routeQUIC(tuple, initial)
++			if f == nil {
++				t.Fatal("missing first connection")
++			}
++			if got, _ := routeQUIC(tuple, initial); got != key {
++				t.Fatal("retransmission")
++			}
++			f.Reply(makeHeader(v.typeRetry, client, "retry CID"))
++			if got, _ := routeQUIC(tuple, makeHeader(v.typeInitial, "retry CID", client)); got != key {
++				t.Fatal("server Retry")
++			}
++			other, g := routeQUIC(tuple, makeHeader(v.typeInitial, "next CID", "client-b"))
++			if g == nil || other == key {
++				t.Fatal("new handshake reused session")
++			}
++			g.Reply(makeHeader(v.typeInitial, "client-b", "other"))
++			for id, want := range map[string]string{"retry CID": key, "other": other, "unknown": ""} {
++				if got, _ := routeQUIC(tuple, append([]byte{0x40}, id...)); got != want {
++					t.Fatal("ambiguous short header", id)
++				}
++			}
++			g.Reply(makeHeader(v.typeInitial, "client-b", "retry"))
++			if k, _ := routeQUIC(tuple, append([]byte{0x40}, "retry CID"...)); k != "" {
++				t.Fatal("overlapping CID not rejected")
++			}
++			f.Close()
++			g.Close()
++			if k, _ := routeQUIC(tuple, append([]byte{0x40}, "other"...)); k != "" {
++				t.Fatal("stale datagram rebound")
++			}
++			for n := 0; n < 7; n++ {
++				ids(initial[:n])
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/component/sniffer/yg_quic_route.go
+@@ -0,0 +1,137 @@
++package sniffer
++
++import (
++	"bytes"
++	"encoding/binary"
++	"sync"
++
++	"github.com/metacubex/mihomo/common/lru"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// The original UDP tuple may carry several live QUIC connections with different rules.
++type QUICFlow struct {
++	tuple, key, initial, client, server string
++	learned, shared                     bool
++}
++
++var routes struct {
++	sync.Mutex
++	next uint64
++	live map[string][]*QUICFlow
++}
++var retired = lru.New(lru.WithSize[string, bool](8192), lru.WithAge[string, bool](60))
++
++func (sd *Dispatcher) QUICRoute(m *C.Metadata, key string, data []byte) (string, *QUICFlow) {
++	for _, s := range sd.sniffers {
++		if _, ok := s.Sniffer.(*QUICSniffer); ok && s.SupportPort(m.DstPort) && sd.shouldOverride(m) {
++			return routeQUIC(key, data)
++		}
++	}
++	return key, nil
++}
++
++func ids(b []byte) (dst, src []byte, initial, retry, valid bool) {
++	if len(b) < 7 || b[0]&0xc0 != 0xc0 {
++		return
++	}
++	version := binary.BigEndian.Uint32(b[1:5])
++	for _, v := range listQUICVersions {
++		if version != v.ver {
++			continue
++		}
++		end := 6 + int(b[5])
++		if b[5] > 20 || end >= len(b) || b[end] > 20 || end+1+int(b[end]) > len(b) {
++			return
++		}
++		kind := b[0] >> 4 & 3
++		return b[6:end], b[end+1 : end+1+int(b[end])], kind == v.typeInitial, kind == v.typeRetry, true
++	}
++	return
++}
++
++func routeQUIC(tuple string, b []byte) (string, *QUICFlow) {
++	dst, src, initial, _, long := ids(b)
++	short := len(b) > 0 && b[0]&0xc0 == 0x40
++	if !long && !short {
++		return tuple, nil
++	}
++	routes.Lock()
++	defer routes.Unlock()
++	set := routes.live[tuple]
++	var match *QUICFlow
++	for _, f := range set {
++		same := long && string(src) == f.client && (string(dst) == f.initial || f.learned && string(dst) == f.server)
++		if short {
++			same = f.server != "" && bytes.HasPrefix(b[1:], []byte(f.server))
++		}
++		if same {
++			if match != nil {
++				return "", nil
++			}
++			match = f
++		}
++	}
++	if match != nil {
++		return match.key, nil
++	}
++	if !initial || len(b) < 1200 || len(dst) == 0 {
++		// Allow encrypted CID rotation only for an unambiguous, single active connection.
++		if len(set) == 1 && !set[0].shared {
++			return set[0].key, nil
++		}
++		if len(set) > 0 {
++			return "", nil
++		}
++		if _, recent := retired.Get(tuple[8:]); recent {
++			return "", nil
++		}
++		return tuple, nil
++	}
++	if len(set) >= 64 {
++		return "", nil
++	}
++	for _, prior := range set {
++		prior.shared = true
++	}
++	_, recent := retired.Get(tuple[8:])
++	routes.next++
++	key := tuple + string(binary.BigEndian.AppendUint64(nil, routes.next))
++	f := &QUICFlow{tuple: tuple, key: key, initial: string(dst), client: string(src), shared: len(set) != 0 || recent}
++	if routes.live == nil {
++		routes.live = make(map[string][]*QUICFlow)
++	}
++	routes.live[tuple] = append(set, f)
++	return key, f
++}
++
++// A server Initial or Retry legitimately changes the client's destination ID.
++func (f *QUICFlow) Reply(data []byte) {
++	dst, src, initial, retry, ok := ids(data)
++	if !ok || !initial && !retry || string(dst) != f.client {
++		return
++	}
++	routes.Lock()
++	f.server, f.learned = string(src), true
++	routes.Unlock()
++}
++
++func (f *QUICFlow) Close() {
++	routes.Lock()
++	defer routes.Unlock()
++	set := routes.live[f.tuple]
++	for i, flow := range set {
++		if flow != f {
++			continue
++		}
++		retired.Set(f.tuple[8:], true)
++		if len(set) == 1 {
++			delete(routes.live, f.tuple)
++		} else {
++			set[i] = set[len(set)-1]
++			set[len(set)-1] = nil
++			routes.live[f.tuple] = set[:len(set)-1]
++		}
++		return
++	}
++}
+--- a/hub/route/cache.go
++++ b/hub/route/cache.go
+@@ -3,0 +4 @@
++	"github.com/metacubex/mihomo/component/nat"
+@@ -29,0 +31 @@
++	nat.Default.ExpireBefore(resolver.NetworkGeneration.Load())
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -19,0 +20 @@
++	"github.com/metacubex/mihomo/component/nat"
+@@ -22,0 +24 @@
++	"github.com/metacubex/mihomo/tunnel"
+@@ -49,4 +51,7 @@
+-	Up        int64 `json:"up"`
+-	Down      int64 `json:"down"`
+-	UpTotal   int64 `json:"upTotal"`
+-	DownTotal int64 `json:"downTotal"`
++	Route     string `json:"route,omitempty"`
++	At        int64  `json:"at,omitempty"`
++	Event     bool   `json:"event,omitempty"`
++	Up        int64  `json:"up"`
++	Down      int64  `json:"down"`
++	UpTotal   int64  `json:"upTotal"`
++	DownTotal int64  `json:"downTotal"`
+@@ -391 +396,26 @@
+-	for range tick.C {
++	name := r.URL.Query().Get("yg-watch")
++	var events <-chan struct{}
++	var last string
++	if name != "" {
++		ready := make(chan struct{})
++		close(ready)
++		events = ready
++	}
++	for {
++		var msg Traffic
++		select {
++		case <-r.Context().Done():
++			return
++		case <-tick.C:
++		case <-events:
++			events = nat.Default.Updates()
++			msg.Event = true
++		}
++		if name != "" {
++			msg.At = time.Now().UnixMilli()
++			msg.Route = inspectRoute(tunnel.Proxies()[name]).Stamp
++			if msg.Event && msg.Route == last {
++				continue
++			}
++			last = msg.Route
++		}
+@@ -393,8 +423,3 @@
+-		up, down := t.Now()
+-		upTotal, downTotal := t.Total()
+-		if err := json.NewEncoder(buf).Encode(Traffic{
+-			Up:        up,
+-			Down:      down,
+-			UpTotal:   upTotal,
+-			DownTotal: downTotal,
+-		}); err != nil {
++		msg.Up, msg.Down = t.Now()
++		msg.UpTotal, msg.DownTotal = t.Total()
++		if err := json.NewEncoder(buf).Encode(msg); err != nil {
+--- /dev/null
++++ b/hub/route/yg_path.go
+@@ -0,0 +1,83 @@
++package route
++
++import (
++	"strconv"
++	"strings"
++
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++type routeView struct {
++	Type     string `json:"type"`
++	Now      string `json:"now"`
++	Instance string `json:"instance"`
++	Revision uint64 `json:"revision"`
++	Stamp    string `json:"stamp"`
++	Pin      string `json:"pin"`
++	Reason   string `json:"reason,omitempty"`
++}
++
++// Walk the actual proxy objects, including the dialer chain and provider replacements.
++func inspectRoute(p C.Proxy) (v routeView) {
++	v.Type = "Node"
++	v.Reason = "route_unknown"
++	var trace, pin strings.Builder
++	defer func() { v.Stamp = trace.String() + v.Reason }()
++	for i := 0; i < 32 && p != nil; i++ {
++		node, ok := p.(interface{ ProbeID() string })
++		if !ok || node.ProbeID() == "" {
++			return
++		}
++		id := node.ProbeID()
++		if i == 1 && pin.Len() == 0 {
++			v.Instance = id
++		}
++		trace.WriteString(id)
++		if i == 0 {
++			v.Now = p.Name()
++			v.Instance = id
++		}
++		switch p.Type() {
++		case C.Selector, C.Fallback, C.URLTest:
++			g, ok := p.Adapter().(interface{ ProbeRevision() uint64 })
++			if !ok {
++				return
++			}
++			child := p.Unwrap(&C.Metadata{}, false)
++			if child == nil {
++				return
++			}
++			version := g.ProbeRevision()
++			trace.WriteByte(':')
++			trace.WriteString(strconv.FormatUint(version, 10))
++			if i == 0 {
++				v.Type = p.Type().String()
++				v.Now = child.Name()
++				v.Revision = version
++			}
++			p = child
++		case C.Compatible, C.Direct:
++			if pin.Len() == 0 {
++				v.Reason = "direct_selection"
++			}
++			return
++		case C.Pass, C.PassRule, C.Rematch, C.Dns, C.Reject, C.RejectDrop, C.Relay, C.LoadBalance:
++			return
++		default:
++			if pin.Len() != 0 {
++				pin.WriteByte(',')
++			}
++			pin.WriteString(id)
++			via := p.ProxyInfo().DialerProxy
++			if via == "" {
++				v.Pin = pin.String()
++				v.Reason = ""
++				return
++			}
++			p = tunnel.Proxies()[via]
++		}
++		trace.WriteByte('/')
++	}
++	return
++}
+--- /dev/null
++++ b/hub/route/yg_path_test.go
+@@ -0,0 +1,66 @@
++package route
++
++import (
++	"fmt"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type routeProxy struct {
++	C.Proxy
++	id      string
++	kind    C.AdapterType
++	version uint64
++	child   C.Proxy
++}
++
++func (p *routeProxy) Name() string                         { return "stable-name" }
++func (p *routeProxy) ProbeID() string                      { return p.id }
++func (p *routeProxy) Type() C.AdapterType                  { return p.kind }
++func (p *routeProxy) Adapter() C.ProxyAdapter              { return p }
++func (p *routeProxy) ProbeRevision() uint64                { return p.version }
++func (p *routeProxy) Unwrap(_ *C.Metadata, _ bool) C.Proxy { return p.child }
++func (p *routeProxy) ProxyInfo() C.ProxyInfo               { return C.ProxyInfo{} }
++
++func TestYGRouteTree(t *testing.T) {
++	for depth := 1; depth <= 32; depth++ {
++		for _, kind := range []C.AdapterType{C.Selector, C.Fallback, C.URLTest} {
++			leaf := &routeProxy{id: "leaf", kind: C.Http}
++			root := leaf
++			for n := 0; n < depth; n++ {
++				root = &routeProxy{kind: kind, id: fmt.Sprint(n), child: root}
++			}
++			valid := inspectRoute(root)
++			if depth >= 32 {
++				if valid.Reason != "route_unknown" || valid.Pin != "" {
++					t.Fatal("depth guard")
++				}
++				continue
++			}
++			if valid.Reason != "" || valid.Pin != "leaf" {
++				t.Fatal(depth, kind, valid)
++			}
++			leaf.id = "new"
++			if inspectRoute(root).Stamp == valid.Stamp {
++				t.Fatal("same-name replacement")
++			}
++			leaf.id = "leaf"
++			root.version += 2
++			if inspectRoute(root).Stamp == valid.Stamp {
++				t.Fatal("ABA")
++			}
++			for _, bad := range []C.AdapterType{C.Direct, C.Reject, C.LoadBalance, C.Compatible, C.Pass, C.Relay} {
++				leaf.kind = bad
++				r := inspectRoute(root)
++				if r.Reason == "" || r.Pin != "" {
++					t.Fatal("unverified path", bad)
++				}
++			}
++			root.child = root
++			if inspectRoute(root).Reason != "route_unknown" {
++				t.Fatal("cycle")
++			}
++		}
++	}
++}
+--- a/listener/socks/udp.go
++++ b/listener/socks/udp.go
+@@ -5,0 +6 @@
++	"sync/atomic"
+@@ -8 +9 @@
+-	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/common/pool"
+@@ -19 +20 @@
+-	closed     bool
++	closed     atomic.Bool
+@@ -34 +35 @@
+-	l.closed = true
++	l.closed.Store(true)
+@@ -62 +62,0 @@
+-	conn := N.NewEnhancePacketConn(l)
+@@ -65 +65,3 @@
+-			data, put, remoteAddr, err := conn.WaitReadFrom()
++			// One idle buffer per listener, not per association.
++			data := pool.Get(pool.UDPBufferSize)
++			n, remoteAddr, err := l.ReadFrom(data)
+@@ -67,4 +69,2 @@
+-				if put != nil {
+-					put()
+-				}
+-				if sl.closed {
++				_ = pool.Put(data)
++				if sl.closed.Load() {
+@@ -75 +75 @@
+-			handleSocksUDP(l, tunnel, data, put, remoteAddr, additions...)
++			handleSocksUDP(l, tunnel, data[:n], remoteAddr, additions...)
+@@ -82 +82 @@
+-func handleSocksUDP(pc net.PacketConn, tunnel C.Tunnel, buf []byte, put func(), addr net.Addr, additions ...inbound.Addition) {
++func handleSocksUDP(pc net.PacketConn, tunnel C.Tunnel, buf []byte, addr net.Addr, additions ...inbound.Addition) {
+@@ -86,3 +86 @@
+-		if put != nil {
+-			put()
+-		}
++		_ = pool.Put(buf)
+@@ -95 +93 @@
+-		put:     put,
++		frame:   buf,
+--- a/listener/socks/utils.go
++++ b/listener/socks/utils.go
+@@ -5,0 +6 @@
++	"github.com/metacubex/mihomo/common/pool"
+@@ -13 +14 @@
+-	put     func()
++	frame   []byte
+@@ -21,0 +23,16 @@
++	if u, ok := addr.(*net.UDPAddr); ok && u != nil {
++		ap := u.AddrPort()
++		if ip := ap.Addr().Unmap(); ip.IsValid() {
++			size := 6 + ip.BitLen()/8
++			buf := pool.Get(size + len(b))
++			defer pool.Put(buf)
++			buf[0], buf[1], buf[2], buf[3] = 0, 0, 0, socks5.AtypIPv4
++			if ip.Is6() {
++				buf[3] = socks5.AtypIPv6
++			}
++			copy(buf[4:], ip.AsSlice())
++			buf[size-2], buf[size-1] = byte(ap.Port()>>8), byte(ap.Port())
++			copy(buf[size:], b)
++			return c.pc.WriteTo(buf, c.rAddr)
++		}
++	}
+@@ -35,3 +52,3 @@
+-	if c.put != nil {
+-		c.put()
+-		c.put = nil
++	if c.frame != nil {
++		_ = pool.Put(c.frame)
++		c.frame = nil
+--- /dev/null
++++ b/listener/socks/yg_packet_test.go
+@@ -0,0 +1,36 @@
++package socks
++
++import (
++	"bytes"
++	"github.com/metacubex/mihomo/transport/socks5"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++type packetSink struct {
++	net.PacketConn
++	data []byte
++}
++
++func (s *packetSink) WriteTo(b []byte, _ net.Addr) (int, error) {
++	s.data = bytes.Clone(b)
++	return len(b), nil
++}
++func TestYGReturnEnvelope(t *testing.T) {
++	out := &packetSink{}
++	c := packet{pc: out}
++	for _, ip := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1", "2001:db8::1234", "198.18.3.5"} {
++		for _, port := range []uint16{1, 53, 443, 65535} {
++			addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(ip), port))
++			for _, n := range []int{0, 1, 64, 1024, 1350, 4096, 16384, 65504} {
++				data := bytes.Repeat([]byte{byte(port)}, n)
++				count, e := c.WriteBack(data, addr)
++				want, err := socks5.EncodeUDPPacket(socks5.ParseAddrToSocksAddr(addr), data)
++				if err != nil || e != nil || count != len(want) || !bytes.Equal(out.data, want) {
++					t.Fatal(ip, port, n)
++				}
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/transport/tuic/types/yg_writes.go
+@@ -0,0 +1,56 @@
++package types
++
++import (
++	"bytes"
++	"net"
++	"sync"
++	"time"
++
++	"github.com/metacubex/quic-go"
++)
++
++// Cancel only this association's flow-controlled streams, never the shared connection.
++type PacketWrites struct {
++	mu     sync.Mutex
++	active map[*quic.SendStream]struct{}
++	closed bool
++}
++
++func (w *PacketWrites) Cancel() {
++	w.mu.Lock()
++	w.closed = true
++	active := w.active
++	w.active = nil
++	w.mu.Unlock()
++	for stream := range active {
++		stream.CancelWrite(0)
++	}
++}
++func (w *PacketWrites) Send(conn *quic.Conn, b *bytes.Buffer, final bool) error {
++	s, err := conn.OpenUniStream()
++	if err != nil {
++		return err
++	}
++	if final {
++		timer := time.AfterFunc(time.Second, func() { s.CancelWrite(0) })
++		defer timer.Stop()
++	} else {
++		w.mu.Lock()
++		if w.closed {
++			w.mu.Unlock()
++			s.CancelWrite(0)
++			return net.ErrClosed
++		}
++		if w.active == nil {
++			w.active = make(map[*quic.SendStream]struct{})
++		}
++		w.active[s] = struct{}{}
++		w.mu.Unlock()
++		defer func() { w.mu.Lock(); delete(w.active, s); w.mu.Unlock() }()
++	}
++	if _, err = b.WriteTo(s); err != nil {
++		s.CancelWrite(0)
++		return err
++	}
++	return s.Close()
++}
+--- a/transport/tuic/v4/packet.go
++++ b/transport/tuic/v4/packet.go
+@@ -30 +30,2 @@
+-	closed    bool
++	closed    atomic.Bool
++	writes    types.PacketWrites
+@@ -35 +36,2 @@
+-		q.closed = true
++		q.closed.Store(true)
++		q.writes.Cancel()
+@@ -52 +53,0 @@
+-		q.inputConn = nil
+@@ -60,13 +61 @@
+-		var stream *quic.SendStream
+-		stream, err = q.quicConn.OpenUniStream()
+-		if err != nil {
+-			return
+-		}
+-		_, err = buf.WriteTo(stream)
+-		if err != nil {
+-			return
+-		}
+-		err = stream.Close()
+-		if err != nil {
+-			return
+-		}
++		err = q.writes.Send(q.quicConn, buf, true)
+@@ -128 +117 @@
+-	if q.closed {
++	if q.closed.Load() {
+@@ -152,7 +141 @@
+-		var stream *quic.SendStream
+-		stream, err = q.quicConn.OpenUniStream()
+-		if err != nil {
+-			return
+-		}
+-		defer stream.Close()
+-		_, err = buf.WriteTo(stream)
++		err = q.writes.Send(q.quicConn, buf, false)
+--- /dev/null
++++ b/transport/tuic/v4/yg_close_test.go
+@@ -0,0 +1,29 @@
++package v4
++
++import (
++	"github.com/metacubex/mihomo/common/atomic"
++	"net"
++	"sync"
++	"testing"
++)
++
++func TestYGCloseRace(t *testing.T) {
++	for i := 0; i < 32; i++ {
++		disabled := atomic.NewBool(true)
++		pc := &quicStreamPacketConn{writeClosed: &disabled}
++		var wg sync.WaitGroup
++		for j := 0; j < 8; j++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				if _, err := pc.WriteTo([]byte("test"), &net.UDPAddr{}); err != net.ErrClosed {
++					t.Error(err)
++				}
++				if err := pc.Close(); err != nil {
++					t.Error(err)
++				}
++			}()
++		}
++		wg.Wait()
++	}
++}
+--- a/transport/tuic/v5/packet.go
++++ b/transport/tuic/v5/packet.go
+@@ -32 +32,2 @@
+-	closed    bool
++	closed    atomic.Bool
++	writes    types.PacketWrites
+@@ -39 +40,2 @@
+-		q.closed = true
++		q.closed.Store(true)
++		q.writes.Cancel()
+@@ -56 +57,0 @@
+-		q.inputConn = nil
+@@ -64,13 +65 @@
+-		var stream *quic.SendStream
+-		stream, err = q.quicConn.OpenUniStream()
+-		if err != nil {
+-			return
+-		}
+-		_, err = buf.WriteTo(stream)
+-		if err != nil {
+-			return
+-		}
+-		err = stream.Close()
+-		if err != nil {
+-			return
+-		}
++		err = q.writes.Send(q.quicConn, buf, true)
+@@ -142 +131 @@
+-	if q.closed {
++	if q.closed.Load() {
+@@ -168,7 +157 @@
+-		var stream *quic.SendStream
+-		stream, err = q.quicConn.OpenUniStream()
+-		if err != nil {
+-			return
+-		}
+-		defer stream.Close()
+-		_, err = buf.WriteTo(stream)
++		err = q.writes.Send(q.quicConn, buf, false)
+--- /dev/null
++++ b/transport/tuic/v5/yg_close_test.go
+@@ -0,0 +1,29 @@
++package v5
++
++import (
++	"github.com/metacubex/mihomo/common/atomic"
++	"net"
++	"sync"
++	"testing"
++)
++
++func TestYGCloseRace(t *testing.T) {
++	for i := 0; i < 32; i++ {
++		disabled := atomic.NewBool(true)
++		pc := &quicStreamPacketConn{writeClosed: &disabled}
++		var wg sync.WaitGroup
++		for j := 0; j < 8; j++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				if _, err := pc.WriteTo([]byte("test"), &net.UDPAddr{}); err != net.ErrClosed {
++					t.Error(err)
++				}
++				if err := pc.Close(); err != nil {
++					t.Error(err)
++				}
++			}()
++		}
++		wg.Wait()
++	}
++}
+--- /dev/null
++++ b/tunnel/yg_boundary_test.go
+@@ -0,0 +1,33 @@
++package tunnel
++
++import (
++	"fmt"
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestYGKeyBoundaries(t *testing.T) {
++	for _, ip := range []netip.Addr{netip.Addr{}, netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("fe80::1%12")} {
++		m := C.Metadata{InIP: ip, InPort: 9000, DstPort: 443}
++		for i := 0; i < 32; i++ {
++			host := fmt.Sprintf("case%d.test", i)
++			p := ygPacket{src: "127.0.0.1:59999"}
++			m.Host = host
++			k := udpKey(p, &m, "mapped", 99)
++			m.Host = host + "\x00mapped"
++			if udpKey(p, &m, m.Host, 99) == k {
++				t.Fatal("original and mapped identities alias")
++			}
++			m.Host = host
++			m.InName = "one\x00two"
++			k = udpKey(p, &m, host, 99)
++			p.src += "\x00one"
++			m.InName = "two"
++			if udpKey(p, &m, host, 99) == k {
++				t.Fatal("source and inbound identities alias")
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/tunnel/yg_pending_test.go
+@@ -0,0 +1,60 @@
++package tunnel
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type pendingSocket struct {
++	C.PacketConn
++	entered, stopped chan struct{}
++	once             sync.Once
++	count            atomic.Int32
++}
++
++func (p *pendingSocket) WriteTo([]byte, net.Addr) (int, error) {
++	close(p.entered)
++	<-p.stopped
++	return 0, net.ErrClosed
++}
++func (p *pendingSocket) Close() error {
++	p.count.Add(1)
++	p.once.Do(func() { close(p.stopped) })
++	return nil
++}
++
++type pendingPacket struct{ countedDatagram }
++
++func (*pendingPacket) Metadata() *C.Metadata { return &C.Metadata{NetWork: C.UDP, DstPort: 443} }
++func (*pendingPacket) Data() []byte          { return []byte("synthetic") }
++
++func TestYGCancelBlockedWrite(t *testing.T) {
++	p := &pendingSocket{entered: make(chan struct{}), stopped: make(chan struct{})}
++	s := newPacketSender()
++	s.AddMapping(&C.Metadata{}, &C.Metadata{DstIP: netip.IPv6Loopback()})
++	done := make(chan struct{})
++	go func() { s.Process(p, nil); close(done) }()
++	frame := &pendingPacket{}
++	s.Send(frame)
++	select {
++	case <-p.entered:
++	case <-time.After(time.Second):
++		t.Fatal("control failed")
++	}
++	s.Close()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		p.Close()
++		<-done
++		t.Fatal("canceled sender retained blocked socket")
++	}
++	if p.count.Load() != 1 || frame.releases.Load() != 1 {
++		t.Fatal("sender ownership", p.count.Load(), frame.releases.Load())
++	}
++}
+--- /dev/null
++++ b/tunnel/yg_retire_test.go
+@@ -0,0 +1,44 @@
++package tunnel
++
++import (
++	C "github.com/metacubex/mihomo/constant"
++	"sync"
++	"sync/atomic"
++	"testing"
++)
++
++type countedDatagram struct {
++	C.PacketAdapter
++	releases atomic.Int32
++}
++
++func (d *countedDatagram) Drop() { d.releases.Add(1) }
++func TestYGSendCloseExactlyOnce(t *testing.T) {
++	for i := 0; i < 160; i++ {
++		sender := newPacketSender()
++		var data [192]countedDatagram
++		var wg sync.WaitGroup
++		start := make(chan struct{})
++		for j := 0; j < 6; j++ {
++			wg.Add(1)
++			go func(offset int) {
++				defer wg.Done()
++				<-start
++				for k := offset; k < len(data); k += 6 {
++					sender.Send(&data[k])
++				}
++			}(j)
++		}
++		close(start)
++		sender.Close()
++		wg.Wait()
++		if len(sender.ch) != 0 {
++			t.Fatal("queued after close")
++		}
++		for n := range data {
++			if data[n].releases.Load() != 1 {
++				t.Fatalf("trial %d packet %d released %d times", i, n, data[n].releases.Load())
++			}
++		}
++	}
++}
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -37 +37 @@
+-	memory        uint64
++	memory        atomic.Uint64
+@@ -80,2 +80,4 @@
+-	m.updateMemory()
+-	return m.memory
++	if stat, err := memory.GetMemoryInfo(m.pid); err == nil {
++		m.memory.Store(stat.RSS)
++	}
++	return m.memory.Load()
+@@ -94 +96 @@
+-		Memory:        m.memory,
++		Memory:        m.memory.Load(),
+@@ -96,8 +97,0 @@
+-}
+-
+-func (m *Manager) updateMemory() {
+-	stat, err := memory.GetMemoryInfo(m.pid)
+-	if err != nil {
+-		return
+-	}
+-	m.memory = stat.RSS
+--- /dev/null
++++ b/tunnel/statistic/yg_memory_test.go
+@@ -0,0 +1,38 @@
++package statistic
++
++import (
++	"sync"
++	"testing"
++)
++
++// Concurrency contract between the opt-in memory stream and ordinary
++// connection snapshots. Only this process's counters are touched.
++func TestPropertyConcurrentMemoryAndSnapshot(t *testing.T) {
++	m := DefaultManager
++	if m.Memory() == 0 {
++		t.Fatal("cannot measure the current process")
++	}
++	for _, readers := range []int{1, 4, 16} {
++		start := make(chan struct{})
++		var wg sync.WaitGroup
++		for i := 0; i <= readers; i++ {
++			wg.Add(1)
++			go func(writer bool) {
++				defer wg.Done()
++				<-start
++				for j := 0; j < 64; j++ {
++					if writer {
++						if m.Memory() == 0 {
++							t.Error("lost RSS")
++						}
++					}
++					if m.Snapshot().Memory == 0 {
++						t.Error("uninitialized snapshot")
++					}
++				}
++			}(i == 0)
++		}
++		close(start)
++		wg.Wait()
++	}
++}

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,25 +144,40 @@ func TestNativeRustPipe(t *testing.T) {
 	}
 }
 
-func TestProbeYieldsToDisconnect(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	var events []string
-	bridge := nativeBridge{session: launchInfo{Host: "127.0.0.1:1"}, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/source/probe" {
-			<-r.Context().Done()
+func TestPropertyProbeYieldsToDisconnect(t *testing.T) {
+	// All nonempty command streams up to six requests, including a probe at EOF.
+	for code := 2; code < 128; code++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		var input, output bytes.Buffer
+		var want, got []string
+		for bits := code; bits > 1; bits >>= 1 {
+			action := []string{"disconnect", "source/probe"}[bits&1]
+			fmt.Fprintf(&input, "{\"action\":%q,\"body\":{}}\n", action)
+			want = append(want, "/api/"+action)
 		}
-		events = append(events, r.URL.Path)
-		reply(w, nil, r.Context().Err())
-	})}
-	var out bytes.Buffer
-	err := bridge.serve(ctx, strings.NewReader("{\"action\":\"source/probe\",\"body\":{}}\n{\"action\":\"disconnect\",\"body\":{}}\n"), &out)
-	if err != nil || ctx.Err() != nil || strings.Join(events, ",") != "/api/source/probe,/api/disconnect" {
-		t.Fatalf("disconnect delayed: %v/%v %v", err, ctx.Err(), events)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "error") || !strings.Contains(lines[1], "ok") {
-		t.Fatal("pipe replies out of order")
+		bridge := nativeBridge{session: launchInfo{Host: "127.0.0.1:1"}, handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/source/probe" {
+				<-r.Context().Done()
+			}
+			got = append(got, r.URL.Path)
+			reply(w, nil, r.Context().Err())
+		})}
+		err := bridge.serve(ctx, &input, &output)
+		stopped := ctx.Err()
+		cancel()
+		lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+		if err != nil || stopped != nil || !slices.Equal(got, want) || len(lines) != len(want) {
+			t.Fatalf("stream %b: %v %v %v", code, err, stopped, got)
+		}
+		for i, path := range want {
+			field := `"ok"`
+			if path == "/api/source/probe" {
+				field = `"error"`
+			}
+			if !strings.Contains(lines[i], field) {
+				t.Fatalf("reply %d out of order for %b", i, code)
+			}
+		}
 	}
 }
 

@@ -96,6 +96,10 @@ func (d *desktop) guardAction(action func()) func() {
 func (d *desktop) trayActions(show func(), elevate func() error) platform.TrayActions {
 	power := func(sleep bool) {
 		d.suspended.Store(sleep)
+		if d.engine != nil {
+			d.engine.MarkNetworkEvent()
+		}
+		d.powerChanged.Store(true)
 		d.signalPath()
 	}
 	return platform.TrayActions{

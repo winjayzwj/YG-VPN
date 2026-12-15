@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"encoding/binary"
 	"errors"
 	"net"
 	"syscall"
@@ -24,28 +23,8 @@ func ownedSocket(conn net.Conn, pid uint32) bool {
 	if !client.IP.IsLoopback() || !server.IP.IsLoopback() {
 		return false
 	}
-	buf := make([]byte, 16<<10)
-	for attempt := 0; attempt < 3; attempt++ {
-		size := uint32(len(buf))
-		code, _, _ := tcpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, 5, 0)
-		if errors.Is(syscall.Errno(code), windows.ERROR_INSUFFICIENT_BUFFER) && size <= 16<<20 {
-			buf = make([]byte, size)
-			continue
-		}
-		if code != 0 || size < 4 || size > uint32(len(buf)) {
-			return false
-		}
-		n := binary.LittleEndian.Uint32(buf)
-		rows := buf[4:size]
-		for i := uint32(0); i < n && len(rows) >= 24; i++ {
-			if binary.LittleEndian.Uint32(rows[20:]) == pid && net.IP(rows[4:8]).Equal(server.IP) && net.IP(rows[12:16]).Equal(client.IP) && int(binary.BigEndian.Uint16(rows[8:])) == server.Port && int(binary.BigEndian.Uint16(rows[16:])) == client.Port {
-				return true
-			}
-			rows = rows[24:]
-		}
-		break
-	}
-	return false
+	data, err := readOwnerTable(tcpTable, 5)
+	return err == nil && ownsEstablished(data, server, client, pid)
 }
 
 func readTCPListeners() ([]byte, error) { return readOwnerTable(tcpTable, 3) }
@@ -62,7 +41,7 @@ func readOwnerTable(table *windows.LazyProc, class uintptr) ([]byte, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		size := uint32(len(buf))
 		code, _, _ := table.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0, windows.AF_INET, class, 0)
-		if syscall.Errno(code) == windows.ERROR_INSUFFICIENT_BUFFER && size <= 16<<20 {
+		if syscall.Errno(code) == windows.ERROR_INSUFFICIENT_BUFFER && size > uint32(len(buf)) && size <= 16<<20 {
 			buf = make([]byte, size)
 			continue
 		}

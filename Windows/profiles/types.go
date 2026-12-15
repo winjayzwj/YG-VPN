@@ -47,7 +47,6 @@ type BridgePlan struct {
 }
 
 type groupMeta struct {
-	explicit      []string
 	includeAll    bool
 	usesProviders bool
 }

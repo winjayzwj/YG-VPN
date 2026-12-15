@@ -13,12 +13,15 @@ import (
 
 var ipHelper = windows.NewLazySystemDLL("iphlpapi.dll")
 
-func WatchNetwork(changed func()) (func(), error) {
-	return watchPaths(subscribeIP, readPaths, changed, 200*time.Millisecond)
+func WatchNetwork(changed, dirty func()) (func(), error) {
+	subscribe := func(name string, notify func(uintptr)) (func(), error) {
+		return subscribeIP(name, notify, dirty)
+	}
+	return watchPaths(subscribe, readPaths, changed, 200*time.Millisecond)
 }
 
 // One subscription pair per desktop. No system calls on the IP Helper thread.
-func subscribeIP(name string, notify func(uintptr)) (func(), error) {
+func subscribeIP(name string, notify func(uintptr), dirty func()) (func(), error) {
 	subscribe := ipHelper.NewProc(name)
 	cancel := ipHelper.NewProc("CancelMibChangeNotify2")
 	if err := subscribe.Find(); err != nil {
@@ -27,7 +30,14 @@ func subscribeIP(name string, notify func(uintptr)) (func(), error) {
 	if err := cancel.Find(); err != nil {
 		return nil, err
 	}
-	callback := syscall.NewCallback(func(_, _, kind uintptr) uintptr {
+	routes := name == "NotifyRouteChange2"
+	callback := syscall.NewCallback(func(_ uintptr, row unsafe.Pointer, kind uintptr) uintptr {
+		// Per-host route churn must not tear down unrelated UDP associations.
+		if kind <= 2 {
+			if routes && (row == nil || (*forwardRow)(row).prefixLength <= 1) || !routes && kind != 0 {
+				dirty()
+			}
+		}
 		notify(kind)
 		return 0
 	})

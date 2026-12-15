@@ -1,8 +1,6 @@
 package main
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -97,20 +95,7 @@ func TestLocalSessionAndLibrary(t *testing.T) {
 }
 
 func TestUpdateChannel(t *testing.T) {
-	makeZip := func(platform string) []byte {
-		var buf bytes.Buffer
-		z := zip.NewWriter(&buf)
-		f, err := z.Create("release.json")
-		if err != nil {
-			t.Fatal(err)
-		}
-		json.NewEncoder(f).Encode(map[string]any{"platform": platform, "version": "1.2.0", "forceUpdate": true, "assets": map[string]any{"amd64": map[string]any{"sha256": strings.Repeat("1", 64), "size": 400}}})
-		if err := z.Close(); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Bytes()
-	}
-	b := makeZip("windows")
+	b := testChannel(t, "windows", nil, 0)
 	r, err := readChannel(b, "1.1.1", "amd64")
 	if err != nil || !r.Available || !r.ForceUpdate {
 		t.Fatal(r, err)
@@ -118,10 +103,10 @@ func TestUpdateChannel(t *testing.T) {
 	if r, err = readChannel(b, "1.2.0", "amd64"); err != nil || r.Available {
 		t.Fatal(r, err)
 	}
-	if _, err = readChannel(b, "1.0.0", "arm64"); err == nil {
+	if _, err = readChannel(b, "1.0.0", "arm"); err == nil {
 		t.Fatal("accepted wrong architecture")
 	}
-	if _, err = readChannel(makeZip("macos"), "1.0.0", "amd64"); err == nil {
+	if _, err = readChannel(testChannel(t, "macos", nil, 0), "1.0.0", "amd64"); err == nil {
 		t.Fatal("accepted wrong platform")
 	}
 }

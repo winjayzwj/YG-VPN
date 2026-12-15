@@ -17,7 +17,10 @@ func Unseal([]byte) ([]byte, error)                           { return nil, ErrU
 func CaptureProxyConsent() *ProxyConsent                      { return &ProxyConsent{} }
 func SystemProxyPorts() ([]int, error)                        { return nil, nil }
 func (*ProxyLease) Apply(string, *ProxyConsent, ...int) error { return ErrUnsupported }
+func (l *ProxyLease) BlockAuto() error                        { l.yield(); return nil }
+func (*ProxyLease) Relinquish(string) error                   { return nil }
 func (*ProxyLease) Restore() error                            { return nil }
+func ProxyChanges(context.Context) <-chan struct{}            { return nil }
 func ProxyActive(string) (bool, error)                        { return false, ErrUnsupported }
 func RecoverStartupProxy() (ProxyLease, error)                { return ProxyLease{}, nil }
 func RestoreProxy() error                                     { return nil }
@@ -37,7 +40,7 @@ func CheckTUNService() error                { return ErrUnsupported }
 func TUNInterface() (string, uint64, error) { return "", 0, ErrUnsupported }
 func RunTUNService() error                  { return ErrUnsupported }
 
-func ActivateNativeWindow(uint32)         {}
-func WatchNetwork(func()) (func(), error) { return func() {}, ErrUnsupported }
+func ActivateNativeWindow(uint32)                 {}
+func WatchNetwork(func(), func()) (func(), error) { return func() {}, ErrUnsupported }
 
 func readPaths() (networkPaths, error) { return nil, ErrUnsupported }

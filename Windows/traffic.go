@@ -90,13 +90,19 @@ func (p *reconnectPlan) reserve(now time.Time) bool {
 	return true
 }
 
+// A new selection invalidates old health evidence, not the monitor's
+// rolling budget for automatic repairs, crash restarts and TUN rebinds.
+func (p *reconnectPlan) reset(selected string) {
+	*p = reconnectPlan{selected: selected, delay: 5 * time.Second, attempts: p.attempts}
+}
+
 func (p *reconnectPlan) due(now time.Time, st engine.Status, selected string, enabled bool) bool {
 	if !enabled || selected == "" {
-		*p = reconnectPlan{}
+		p.reset("")
 		return false
 	}
 	if selected != p.selected {
-		*p = reconnectPlan{selected: selected, delay: 5 * time.Second}
+		p.reset(selected)
 	}
 	if st.Running {
 		return p.repairDue(now, st)
@@ -169,7 +175,7 @@ func (m *recoveryMonitor) canRebind(now time.Time, st engine.Status, selected st
 	}
 	p := &m.plan
 	if p.selected != selected {
-		*p = reconnectPlan{selected: selected, delay: 5 * time.Second}
+		p.reset(selected)
 	}
 	if now.Before(p.retryAt) || !p.reserve(now) {
 		return false
@@ -180,6 +186,11 @@ func (m *recoveryMonitor) canRebind(now time.Time, st engine.Status, selected st
 
 func (m *recoveryMonitor) network(d *desktop, now time.Time, changed bool, sample func() (bool, bool, error)) {
 	sleep := d.suspended.Load()
+	// Suspend and resume can coalesce into one notification.
+	if d.powerChanged.Swap(false) {
+		m.lost = lostUplink{}
+		changed = true
+	}
 	if !changed && !sleep && m.lost.session.IsZero() && !m.checked.IsZero() && now.Sub(m.checked) < 30*time.Second && (m.readErrors == 0 || m.readErrors >= 3) {
 		return
 	}
@@ -271,7 +282,7 @@ func (m *recoveryMonitor) advance(d *desktop, now time.Time) {
 	if !d.wantConnection {
 		m.paused = time.Time{}
 		m.resume = false
-		m.plan = reconnectPlan{}
+		m.plan.reset("")
 		return
 	}
 	defer d.refreshTray()
@@ -293,7 +304,7 @@ func (m *recoveryMonitor) advance(d *desktop, now time.Time) {
 		return
 	}
 	if d.checkSwitch(now, st) {
-		m.plan = reconnectPlan{}
+		m.plan.reset("")
 		return
 	}
 	if !m.plan.due(now, st, d.lib.Selected, d.lib.AutoReconnect) {

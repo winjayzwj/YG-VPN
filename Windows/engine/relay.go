@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"ygvpn/windows/profiles"
 )
 
 type relayConfig struct {
@@ -72,6 +74,7 @@ type relayAttempt struct {
 }
 
 type relayHandle struct {
+	active   *atomic.Pointer[relayAttemptStdin]
 	endpoint string
 	done     <-chan struct{}
 	redial   func()
@@ -146,41 +149,10 @@ func validateRelayHost(raw string) (string, error) {
 		}
 		return ip.Unmap().String(), nil
 	}
-	if !isValidRelayHostname(raw) {
+	if !profiles.ValidHostname(raw) {
 		return "", errors.New("invalid SSH relay hostname")
 	}
 	return raw, nil
-}
-
-func isValidRelayHostname(host string) bool {
-	if len(host) == 0 || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
-		return false
-	}
-	labels := strings.Split(host, ".")
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			c := label[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
-				return false
-			}
-		}
-	}
-	// Require at least one letter in the last label so malformed numeric strings
-	// such as "999.999.999.999" are not accepted as hostnames.
-	last := labels[len(labels)-1]
-	for i := 0; i < len(last); i++ {
-		c := last[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-			return true
-		}
-	}
-	return false
 }
 
 func hasControlChars(s string) bool {
@@ -298,14 +270,6 @@ func waitRelayAttemptReady(
 		return false, false, session.Err()
 	}
 	return false, false, errors.New("SSH relay authentication or remote startup failed")
-}
-
-func setupRelay(ctx context.Context, cfg relayConfig) (endpoint string, done <-chan struct{}, stop func(), err error) {
-	h, err := setupRelayHandle(ctx, cfg, relayOptions{})
-	if err != nil {
-		return "", nil, nil, err
-	}
-	return h.Endpoint(), h.Done(), h.Stop, nil
 }
 
 func setupRelayHandle(ctx context.Context, cfg relayConfig, opts relayOptions) (*relayHandle, error) {
@@ -496,6 +460,7 @@ func setupRelayHandle(ctx context.Context, cfg relayConfig, opts relayOptions) (
 
 	var stopOnce sync.Once
 	return &relayHandle{
+		active:   &activeStdin,
 		endpoint: udp.LocalAddr().String(),
 		done:     finished,
 		redial: func() {

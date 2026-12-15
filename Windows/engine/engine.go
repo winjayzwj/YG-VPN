@@ -9,13 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,6 +93,7 @@ type Engine struct {
 	status        Status
 	stats         func(string, int64, int64)
 
+	pathHints          atomic.Uint64
 	networkUnavailable bool
 	networkPath        string
 	probeMu            sync.Mutex // A canceled session can still be draining its last request.
@@ -102,13 +103,12 @@ type session struct {
 	cancel                context.CancelFunc
 	dir, profile, primary string
 	isSubscription        bool
-	groups                []string
-	global                bool
+	routeRoot             string
 	contentHash           string
 	cacheDir              string
-	cacheMu               sync.Mutex
 	cacheOwner            string
 	selectMu              sync.Mutex
+	changing              atomic.Int32
 	control               controller
 	providerErrors        func() map[string]string
 	probe                 int
@@ -119,6 +119,13 @@ type session struct {
 	resetDNS              bool
 	failedProbes          int
 	firstFailure          time.Time
+	probeRoute            []string
+	proofEpoch            uint64
+	watchRoute            bool
+	watchStamp            string
+	watchTime             time.Time
+	relaySlot             *atomic.Pointer[relayAttemptStdin]
+	verifiedRelay         *relayAttemptStdin
 	probeClientOnce       sync.Once
 	probeClient           atomic.Pointer[http.Client]
 	process               *child
@@ -130,6 +137,9 @@ type session struct {
 	tunPortsLost          bool
 	restoreProxy          func() error
 	systemPort            int
+	proxyMu               sync.Mutex
+	withdrawn             bool
+	bypassed              bool
 	sampleMu              sync.Mutex
 	lastSample            time.Time
 	rx, tx                int64
@@ -162,7 +172,7 @@ func New(dir, assetsDir string, lease platform.ProxyLease) (*Engine, error) {
 			return nil, errors.New("无法清理上次运行的 VPN 临时文件")
 		}
 	}
-	return &Engine{dir: dir, assets: assets, proxyLease: lease, status: Status{Phase: "stopped"}}, nil
+	return &Engine{dir: dir, assets: assets, proxyLease: lease, status: Status{Phase: "stopped", LastError: lease.ReviewMessage()}}, nil
 }
 func (e *Engine) Status() Status {
 	e.mu.RLock()
@@ -182,9 +192,18 @@ func (e *Engine) Status() Status {
 	switch {
 	case e.networkUnavailable:
 		st.clearProbe("network_unavailable")
+	case e.active != nil && e.active.relaySlot != nil && (e.active.verifiedRelay == nil || e.active.relaySlot.Load() != e.active.verifiedRelay):
+		st.clearProbe("relay_reconnecting")
+		st.Health = HealthDegraded
+	case e.active != nil && e.active.bypassed:
+		st.clearProbe("route_unknown")
 	case e.active != nil && e.active.tunPortsLost:
 		st.clearProbe("tun_ports_unverified")
 		st.Health = HealthDegraded
+	case e.active != nil && (e.active.changing.Load() != 0 || e.active.proofEpoch != e.pathHints.Load()):
+		st.clearProbe("route_changed")
+	case (st.Health == HealthHealthy || st.Health == HealthUnreachable && !localFailure(st.Evidence.Reason)) && e.active != nil && !e.active.routeCurrent(time.Now()):
+		st.clearProbe("route_unknown")
 	case st.Health == HealthChecking:
 		st.clearProbe("checking")
 	case e.active == nil || e.active.ctx.Err() != nil || !st.freshProbe(time.Now().UTC()):
@@ -306,6 +325,43 @@ func (e *Engine) SetStatsCallback(f func(id string, rxDelta, txDelta int64)) {
 	e.mu.Unlock()
 }
 
+// Revoke the new permission, but leave the active receipt intact for
+// normal restoration when rolling back a failed settings save.
+func (e *Engine) CancelProxyConsent() error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	return e.proxyLease.BlockAuto()
+}
+
+// A competing proxy can select a port while Mihomo is starting.
+func checkProxyPorts(needed []int) error {
+	ports, err := platform.SystemProxyPorts()
+	if err != nil {
+		return err
+	}
+	for _, port := range ports {
+		if slices.Contains(needed, port) {
+			return fmt.Errorf("系统代理已在启动期间选用本地端口 %d，已停止启动", port)
+		}
+	}
+	return nil
+}
+
+// Ask for a specific private port only after checking exclusions. Binding
+// port zero first would temporarily occupy an idle third-party proxy port.
+func privateListener(reserved map[int]bool, bind func(string, string) (net.Listener, error)) (net.Listener, error) {
+	for range 16 {
+		port := 49152 + randv2.IntN(1<<14)
+		if !reserved[port] {
+			if l, err := bind("tcp4", loopback(port)); err == nil {
+				reserved[port] = true
+				return l, nil
+			}
+		}
+	}
+	return nil, errors.New("无法分配本地端口")
+}
+
 func (e *Engine) Start(raw []byte, opts profiles.Options) error {
 	return e.StartWithProxyConsent(raw, opts, false)
 }
@@ -337,19 +393,12 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 		}
 	}()
 	reserve := func() (int, error) {
-		for i := 0; i < 16; i++ {
-			l, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				return 0, err
-			}
-			p := l.Addr().(*net.TCPAddr).Port
-			ports = append(ports, l)
-			if !reserved[p] {
-				reserved[p] = true
-				return p, nil
-			}
+		l, err := privateListener(reserved, net.Listen)
+		if err != nil {
+			return 0, err
 		}
-		return 0, errors.New("无法分配本地端口")
+		ports = append(ports, l)
+		return l.Addr().(*net.TCPAddr).Port, nil
 	}
 	controlPort, err := reserve()
 	if err != nil {
@@ -424,11 +473,12 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 		ctx:            ctx,
 		cancel:         cancel,
 		primary:        result.PrimaryGroup,
+		watchRoute:     true,
+		proofEpoch:     e.pathHints.Load(),
 		probe:          opts.ProbePort,
 		profile:        profileID,
 		isSubscription: result.Format == "clash",
-		groups:         result.Groups,
-		global:         opts.Mode == "global" || opts.Mode == "all",
+		routeRoot:      result.PrimaryGroup,
 		contentHash:    contentHash,
 	}
 	defer func() {
@@ -442,6 +492,12 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 			e.mu.Unlock()
 		}
 	}()
+	if opts.Mode == "global" || opts.Mode == "all" {
+		s.routeRoot = "GLOBAL"
+	}
+	if !validItem(s.primary) {
+		return errors.New("无法确认主代理组")
+	}
 	if !s.isSubscription {
 		savedSelections = nil
 	}
@@ -519,6 +575,7 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 					endpoint = handle.Endpoint()
 					s.bridgeDone = handle.Done()
 					s.bridgeStop = handle.Stop
+					s.relaySlot = handle.active
 					s.bridgeRedial = handle.Redial
 				}
 			}
@@ -600,7 +657,7 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 	if err = awaitReady(s); err != nil {
 		return err
 	}
-	needed := []int{opts.ProbePort, tunPort, dnsPort}
+	needed := []int{opts.ProbePort, tunPort, dnsPort, controlPort}
 	if opts.ProxyEnabled {
 		needed = append(needed, opts.HTTPPort, opts.MixedPort, opts.SocksPort)
 	}
@@ -608,15 +665,18 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 	if err = verifyListeners(s, needed); err != nil {
 		return err
 	}
+	if err = checkProxyPorts(needed); err != nil {
+		return err
+	}
 	if err = os.Remove(config); err != nil {
 		return errors.New("清理临时配置失败")
 	}
-	if opts.Mode == "all" || opts.Mode == "global" {
+	if s.routeRoot == "GLOBAL" {
 		if err = s.control.selectProxy(ctx, "GLOBAL", s.primary); err != nil {
 			return err
 		}
 	}
-	pendingChoices, err := e.replaySelections(s, false)
+	pendingChoices, err := e.replaySelections(s)
 	if err != nil {
 		return err
 	}
@@ -648,18 +708,32 @@ func (e *Engine) StartWithProxyConsent(raw []byte, opts profiles.Options, explic
 			return errors.New("系统代理需要启用 HTTP 或混合端口")
 		}
 		s.systemPort = p
-		s.restoreProxy = e.proxyLease.Restore
+		s.restoreProxy = func() error {
+			s.proxyMu.Lock()
+			defer s.proxyMu.Unlock()
+			if s.withdrawn {
+				e.proxyLease.Withdraw()
+			}
+			return e.proxyLease.Restore()
+		}
 		if err = e.proxyLease.Apply(loopback(p), consent, needed...); errors.Is(err, platform.ErrProxyYielded) {
-			s.restoreProxy = nil
+			// The setter may have completed before another manager took over.
+			// Keep the owner-checked cleanup callback through child exit.
+			s.systemPort = 0
 			err = nil
 		} else if err != nil {
+			return err
+		}
+	}
+	if s.systemPort == 0 {
+		if err = checkProxyPorts(needed); err != nil {
 			return err
 		}
 	}
 	if s.ended() {
 		return errors.New("线路在启动完成前已退出")
 	}
-	status := Status{TUNUplink: uplink, Phase: "connected", Running: true, Health: HealthChecking, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, SystemProxy: s.restoreProxy != nil, TUN: s.tun != nil}
+	status := Status{TUNUplink: uplink, Phase: "connected", Running: true, Health: HealthChecking, StartedAt: time.Now(), Mode: opts.Mode, PrimaryGroup: s.primary, Bridge: bridgeMode, TUN: s.tun != nil}
 	if opts.ProxyEnabled {
 		status.MixedPort, status.HTTPPort, status.SocksPort = opts.MixedPort, opts.HTTPPort, opts.SocksPort
 	}
@@ -743,7 +817,7 @@ func awaitReady(s *session) error {
 		if s.control.get(ctx, "/version", &v) == nil && v.Version != "" {
 			// Never use the simplified rules with a stock core that can
 			// silently reuse a DIRECT association for another target.
-			if v.Version != "v1.19.34-yg.1" {
+			if v.Version != "v1.19.34-yg.4" {
 				return errors.New("内置核心版本不匹配，无法确认 UDP 分流保护")
 			}
 			return nil
@@ -756,6 +830,18 @@ func awaitReady(s *session) error {
 		case <-ctx.Done():
 			return errors.New("等待本地控制器超时")
 		case <-tick.C:
+		}
+	}
+}
+
+// A lost RPC reply cannot prove that the old path survived the operation.
+func (e *Engine) changingSelection(s *session) func() {
+	s.changing.Add(1)
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if s.changing.Add(-1) == 0 {
+			e.requestProbeLocked(s, probeSelection)
 		}
 	}
 }
@@ -789,29 +875,28 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 	// while keeping e.preferencesMu out of the network RPC path.
 	s.selectMu.Lock()
 	defer s.selectMu.Unlock()
-	if err := s.control.selectProxy(reqCtx, group, proxy); err != nil {
+	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	e.requestProbe(s, probeSelection)
-	// Close only connections traversing this group so old-IP HTTP/2 & QUIC pools reset
-	// immediately without tearing down unrelated sessions in other groups.
-	_ = s.control.CloseGroupConnections(reqCtx, group)
+	// A snapshot taken after the switch can also contain new QUIC and probe connections.
+	ids, _ := s.control.groupConnections(reqCtx, []string{group})
+	defer e.changingSelection(s)()
+	if err := s.control.selectProxy(reqCtx, group, proxy); err != nil {
+		// The controller may have applied the choice before the reply was lost.
+		s.cacheOwner = ""
+		return err
+	}
+	_ = s.control.closeIDs(reqCtx, ids)
 	var saveErr error
 	if e.dir != "" {
 		e.preferencesMu.Lock()
 		var updated map[string]string
 		updated, saveErr = e.saveChoiceAndReturn(s.profile, group, proxy)
-		if saveErr == nil && s.isSubscription {
-			nextOwner := selectedCacheOwnerToken(s.profile, s.primary, s.contentHash, updated)
-			s.cacheMu.Lock()
-			s.cacheOwner = nextOwner
-			s.cacheMu.Unlock()
-			if s.cacheDir != "" {
-				_ = writeFileAtomic(filepath.Join(s.cacheDir, selectedCacheOwnerFile), []byte(nextOwner), 0600)
-			}
-			if s.dir != "" {
-				_ = writeFileAtomic(filepath.Join(s.dir, selectedCacheOwnerFile), []byte(nextOwner), 0600)
-			}
+		// Once a choice is uncertain, another group's save cannot repair this DB.
+		if saveErr != nil {
+			s.cacheOwner = ""
+		} else if s.cacheOwner != "" {
+			s.cacheOwner = selectedCacheOwnerToken(s.profile, s.primary, s.contentHash, updated)
 		}
 		e.preferencesMu.Unlock()
 	}
@@ -819,137 +904,6 @@ func (e *Engine) selectProxy(ctx context.Context, group, proxy, profileID string
 		return errors.New("已切换本次连接，保存策略组选择失败")
 	}
 	return nil
-}
-
-func selectedCacheOwnerToken(profileID, primaryGroup, contentHash string, selections map[string]string) string {
-	if profileID == "" {
-		return ""
-	}
-	keys := make([]string, 0, len(selections))
-	for k, v := range selections {
-		if k != "" && v != "" {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteString(profileID)
-	b.WriteByte('\n')
-	b.WriteString(primaryGroup)
-	b.WriteByte('\n')
-	b.WriteString(contentHash)
-	for _, k := range keys {
-		b.WriteByte('\n')
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(selections[k])
-	}
-	sum := sha256.Sum256([]byte(b.String()))
-	return hex.EncodeToString(sum[:])
-}
-
-func removeIfExists(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Chmod(perm)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
-}
-
-func copyFileAtomic(src, dst string, perm os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".cache-")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err = io.Copy(tmp, in); err == nil {
-		err = tmp.Chmod(perm)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, dst)
-}
-
-// reconcileSelectedCache keeps dir/cache.db only when ownerToken is non-empty and
-// matches dir/.selected-cache-owner; otherwise it removes stale cache.db and updates
-// (or clears) the marker file before Mihomo launches.
-func reconcileSelectedCache(dir, ownerToken string) error {
-	ownerPath := filepath.Join(dir, selectedCacheOwnerFile)
-	cachePath := filepath.Join(dir, mihomoCacheDBFile)
-	if ownerToken == "" {
-		return errors.Join(removeIfExists(cachePath), removeIfExists(ownerPath))
-	}
-	existing, err := os.ReadFile(ownerPath)
-	sameOwner := err == nil && strings.TrimSpace(string(existing)) == ownerToken
-	if !sameOwner {
-		if rmErr := removeIfExists(cachePath); rmErr != nil {
-			return rmErr
-		}
-	}
-	return writeFileAtomic(ownerPath, []byte(ownerToken), 0600)
-}
-
-func seedSessionSelectedCache(cacheDir, sessionDir, ownerToken string) error {
-	if ownerToken == "" {
-		return nil
-	}
-	if err := writeFileAtomic(filepath.Join(sessionDir, selectedCacheOwnerFile), []byte(ownerToken), 0600); err != nil {
-		return err
-	}
-	src := filepath.Join(cacheDir, mihomoCacheDBFile)
-	if !regularFile(src) {
-		return nil
-	}
-	return copyFileAtomic(src, filepath.Join(sessionDir, mihomoCacheDBFile), 0600)
-}
-
-func (s *session) persistSelectedCache() {
-	s.cacheMu.Lock()
-	owner := s.cacheOwner
-	s.cacheMu.Unlock()
-	if owner == "" || s.cacheDir == "" || s.dir == "" {
-		return
-	}
-	src := filepath.Join(s.dir, mihomoCacheDBFile)
-	if !regularFile(src) {
-		return
-	}
-	_ = copyFileAtomic(src, filepath.Join(s.cacheDir, mihomoCacheDBFile), 0600)
-	_ = writeFileAtomic(filepath.Join(s.cacheDir, selectedCacheOwnerFile), []byte(owner), 0600)
 }
 
 func (s *session) close() error {
@@ -1007,7 +961,7 @@ func (e *Engine) stopLocked() error {
 	s := e.active
 	e.mu.RUnlock()
 	if s == nil {
-		return platform.RestoreProxy()
+		return e.proxyLease.Restore()
 	}
 	e.sample(s)
 	e.mu.Lock()
@@ -1022,28 +976,66 @@ func (e *Engine) stopLocked() error {
 	e.status.TUN = false
 	e.status.TUNUplink = 0
 	e.mu.Unlock()
-	return s.close()
+	err := s.close()
+	if warning := e.proxyLease.ReviewMessage(); warning != "" {
+		e.mu.Lock()
+		e.status.LastError = warning
+		e.mu.Unlock()
+	}
+	return err
 }
-func (e *Engine) showProxy(s *session, owned bool) {
+func (e *Engine) showProxy(s *session, owned, bypassed bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.active == s {
-		e.status.SystemProxy = owned
+	if e.active != s {
+		return
 	}
+	// The endpoint can still belong to us while a protocol bypasses it.
+	// Retain the switch for explicit disconnect, but require new proof
+	// after coverage returns.
+	if owned && !bypassed && (s.bypassed || !e.status.SystemProxy && e.status.Health == HealthHealthy) {
+		e.requestProbeLocked(s, probeSelection)
+	}
+	s.bypassed = bypassed
+	e.status.SystemProxy = owned
 }
 
 // An explicit handoff ends this watch. An inconclusive lookup immediately
 // removes the positive indication, but needs a second miss before teardown.
 func (e *Engine) checkProxy(s *session) (owned, yielded bool) {
-	live, err := platform.ProxyActive(loopback(s.systemPort))
-	if err == nil && live {
-		live, err = ownsListener(s.systemPort, s.process.pid)
-	} else if err == nil {
-		yielded = true
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	endpoint := loopback(s.systemPort)
+	live, err := platform.ProxyActive(endpoint)
+	if live && err == nil || errors.Is(err, platform.ErrProxyBypassed) {
+		if ours, lookup := ownsListener(s.systemPort, s.process.pid); lookup != nil || !ours {
+			e.showProxy(s, false, false)
+			return false, false
+		}
+		// The listener lookup may outlast the settings it was checking.
+		live, err = platform.ProxyActive(endpoint)
+	}
+	if errors.Is(err, platform.ErrProxyBypassed) {
+		// Keep observing the same endpoint. Removing an exception must not
+		// require us to write anything or grant a stale exit proof.
+		e.showProxy(s, true, true)
+		return true, false
+	}
+	if err == nil && !live {
+		s.withdrawn, yielded = true, true
 	}
 	owned = live && err == nil
-	e.showProxy(s, owned)
+	e.showProxy(s, owned, false)
 	return
+}
+
+func (e *Engine) relinquishProxy(s *session) error {
+	e.lifecycle.Lock()
+	defer e.lifecycle.Unlock()
+	if s.ctx.Err() != nil {
+		return nil
+	}
+	return e.proxyLease.Relinquish(loopback(s.systemPort))
 }
 
 func (e *Engine) rearmProxy(s *session) error {
@@ -1052,10 +1044,17 @@ func (e *Engine) rearmProxy(s *session) error {
 	if s.ctx.Err() != nil {
 		return platform.ErrProxyYielded
 	}
-	e.showProxy(s, false)
+	e.showProxy(s, false, false)
 	err := platform.RecoverProxyWatchdog(loopback(s.systemPort))
 	if err == nil {
-		e.checkProxy(s)
+		if _, yielded := e.checkProxy(s); yielded {
+			err = platform.ErrProxyYielded
+		}
+	}
+	if errors.Is(err, platform.ErrProxyYielded) {
+		if cleanup := e.proxyLease.Relinquish(loopback(s.systemPort)); cleanup != nil {
+			return cleanup
+		}
 	}
 	return err
 }
@@ -1089,17 +1088,27 @@ func (e *Engine) waitForFailure(s *session) string {
 	}
 	var check <-chan time.Time
 	var tick *time.Ticker
-	var guard <-chan struct{}
+	var guard, changes, initial <-chan struct{}
+	var stopChanges context.CancelFunc
 	if len(s.tunPorts) > 0 || s.restoreProxy != nil && s.systemPort > 0 {
 		tick = time.NewTicker(5 * time.Second)
 		defer tick.Stop()
 		check = tick.C
-		if s.restoreProxy != nil {
+		if s.restoreProxy != nil && s.systemPort > 0 {
+			var ctx context.Context
+			ctx, stopChanges = context.WithCancel(s.ctx)
+			defer stopChanges()
+			changes = platform.ProxyChanges(ctx)
 			guard = platform.ProxyWatchDone()
+			// Publish ownership only after subscribing and verifying both sides.
+			ready := make(chan struct{})
+			close(ready)
+			initial = ready
 		}
 	}
 	misses := 0
 	for {
+		timed := false
 		select {
 		case <-guard:
 			guard = nil
@@ -1107,13 +1116,19 @@ func (e *Engine) waitForFailure(s *session) string {
 			switch {
 			case errors.Is(err, platform.ErrProxyYielded):
 				tick.Stop()
-				check = nil
+				stopChanges()
+				check, changes, initial = nil, nil, nil
 			case err != nil:
 				return "系统代理守护已停止"
 			default:
 				guard = platform.ProxyWatchDone()
 			}
+			continue
+		case <-initial:
+			initial = nil
+		case <-changes:
 		case <-check:
+			timed = true
 			if len(s.tunPorts) > 0 {
 				if e.checkTUNPorts(s) {
 					misses = 0
@@ -1125,19 +1140,6 @@ func (e *Engine) waitForFailure(s *session) string {
 				}
 				continue
 			}
-			owned, yielded := e.checkProxy(s)
-			switch {
-			case yielded:
-				tick.Stop()
-				check, guard = nil, nil
-			case owned:
-				misses = 0
-			default:
-				misses++
-				if misses >= 2 {
-					return "系统代理或监听端口无法核实"
-				}
-			}
 		case <-s.ctx.Done():
 			return ""
 		case <-s.process.done:
@@ -1146,6 +1148,23 @@ func (e *Engine) waitForFailure(s *session) string {
 			return "中继意外退出"
 		case <-tunDone:
 			return "TUN 服务已断开"
+		}
+		owned, yielded := e.checkProxy(s)
+		switch {
+		case yielded:
+			if e.relinquishProxy(s) != nil {
+				return "无法撤销系统代理恢复授权"
+			}
+			tick.Stop()
+			stopChanges()
+			check, guard, changes, initial = nil, nil, nil, nil
+		case owned:
+			misses = 0
+		case timed:
+			misses++
+			if misses >= 2 {
+				return "系统代理或监听端口无法核实"
+			}
 		}
 	}
 }

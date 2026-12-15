@@ -83,34 +83,35 @@ func TestSelectedPathEvidence(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/proxies/GLOBAL":
-					return healthResponse(`{"type":"Selector","now":"DIRECT"}`)
+					return healthResponse(`{"reason":"direct_selection"}`)
 				case "/proxies/primary":
 					if scenario == "controller down" {
 						return nil, errors.New("controller down")
 					}
-					return healthResponse(`{"type":"Selector","now":"nested"}`)
-				case "/proxies/nested":
+
 					n := reads.Add(1)
 					switch scenario {
 					case "nested direct":
-						return healthResponse(`{"type":"Fallback","now":"DIRECT"}`)
+						return healthResponse(`{"reason":"direct_selection"}`)
 					case "load balance":
 						return healthResponse(`{"type":"LoadBalance","all":["provider","DIRECT"]}`)
 					case "cycle":
 						return healthResponse(`{"type":"Selector","now":"primary"}`)
 					case "switch":
 						if n > 1 {
-							return healthResponse(`{"type":"URLTest","now":"DIRECT"}`)
+							return healthResponse(`{"reason":"direct_selection"}`)
 						}
 					}
-					return healthResponse(`{"type":"URLTest","now":"provider"}`)
+					return healthResponse(`{"stamp":"nested/provider","pin":"` + probeA + `"}`)
 				}
 				return nil, errors.New("unexpected request")
 			})
-			s.groups = []string{"primary", "nested"}
+			s.routeRoot = "primary"
 			s.primary = "primary"
 			s.isSubscription = true
-			s.global = scenario == "global direct"
+			if scenario == "global direct" {
+				s.routeRoot = "GLOBAL"
+			}
 			waitHealth(t, e.requestProbe(s, probeRegular))
 			st := e.Status()
 			if scenario == "nested proxy" {
@@ -146,9 +147,9 @@ func TestStaleExitWithoutAge(t *testing.T) {
 						return healthResponse(`{"type":"Selector","now":"n","all":["DIRECT","other"]}`)
 					}
 					if mode == "new-route-while-failing" && n > 1 {
-						return healthResponse(`{"type":"Selector","now":"DIRECT"}`)
+						return healthResponse(`{"reason":"direct_selection"}`)
 					}
-					return healthResponse(`{"type":"Selector","now":"n","all":["n"]}`)
+					return healthResponse(`{"stamp":"n","pin":"` + probeA + `"}`)
 				}
 				if mode == "new-route-while-failing" {
 					return nil, errors.New("down")
@@ -170,7 +171,7 @@ func TestStaleExitWithoutAge(t *testing.T) {
 				return res, nil
 			})
 			s.primary = "g"
-			s.groups = []string{"g"}
+			s.routeRoot = "g"
 			if mode == "new-route-while-failing" {
 				s.failedProbes = 2
 				s.firstFailure = time.Now().Add(-time.Minute)
@@ -251,11 +252,11 @@ func TestTUNHandshakeRequiresLiveSession(t *testing.T) {
 }
 
 func TestCoreVersionRequiresDestinationIsolation(t *testing.T) {
-	for _, version := range []string{"v1.19.34", "v1.19.34-yg.1"} {
+	for _, version := range []string{"v1.19.34", "v1.19.34-yg.1", "v1.19.34-yg.2", "v1.19.34-yg.3", "v1.19.34-yg.4"} {
 		_, s := healthEngine(t, func(*http.Request) (*http.Response, error) {
 			return healthResponse(`{"version":"` + version + `"}`)
 		})
-		if err := awaitReady(s); (err == nil) != (version == "v1.19.34-yg.1") {
+		if err := awaitReady(s); (err == nil) != (version == "v1.19.34-yg.4") {
 			t.Fatalf("%s: %v", version, err)
 		}
 	}

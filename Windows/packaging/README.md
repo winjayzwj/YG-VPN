@@ -1,16 +1,18 @@
 # 意构加速（YG VPN）Windows 离线安装包
 
-在 Apple Silicon macOS 的仓库根目录运行。需要 Python 3.9+、与 `Windows/go.mod` 兼容的 Go、Cargo、curl 和 tar。先备好 Rust 工具链、两种 Windows 目标和 llvm-mingw，再按顺序执行。已在本工作树准备好对应输入的步骤可以跳过。
+在 Apple Silicon macOS 的仓库根目录运行。需要 Python 3.9+、与 `Windows/go.mod` 兼容的 Go、Cargo、curl、patch 和 tar。先备好 Rust 工具链、两种 Windows 目标和 llvm-mingw，再按顺序执行。已在本工作树准备好对应输入的步骤可以跳过。
 
 ```sh
 python3 Windows/packaging/release.py prepare
 export CARGO_HOME="$PWD/Windows/.cache/cargo"
 cargo fetch --locked --manifest-path Windows/gpui/Cargo.toml --target x86_64-pc-windows-gnullvm --target aarch64-pc-windows-gnullvm
 python3 Windows/gpui/cross/build.py
-GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.19
+GOMAXPROCS=2 python3 Windows/packaging/release.py package --version 1.0.23
 ```
 
-prepare 下载并校验 Mihomo v1.19.34 源码、Wintun 0.14.1 与 NSIS 3.13，准备客户端和核心的 Go 模块缓存。package 用 `netcore.py` 从锁定的源码压缩包离线构建独立进程 `v1.19.34-yg.1`，精确核对两个替换点。版本不符时客户端拒绝启动不兼容的核心。`assets/licenses/netcore.py.txt` 随包提供变更和构建逻辑。对外分发前需核实对应源码与第三方授权材料。下载和工具位于 Windows/.cache/。package 关闭 Go 网络代理，依次构建 amd64 和 arm64。单架构使用 --arch amd64 或 --arch arm64。实际 Go 二进制使用 -X main.version=1.0.19，版本随 --version 替换。命令在临时源码副本中嵌入图标和 asInvoker 清单。
+prepare 下载并校验 Mihomo v1.19.34 源码、Wintun 0.14.1 与 NSIS 3.13，准备客户端和核心的 Go 模块缓存。package 用 `netcore.py` 从锁定的源码压缩包离线构建独立进程 `v1.19.34-yg.4`，仅在校验 SHA-256 后的临时目录内应用 `mihomo.patch`，禁止模糊匹配。版本不符时客户端拒绝启动不兼容的核心。`assets/licenses/netcore.py.txt` 与 `assets/licenses/mihomo.patch.txt` 随包提供变更和构建逻辑，复建时去除两个文件的 `.txt` 后缀。对外分发前需核实对应源码与第三方授权材料。下载和工具位于 Windows/.cache/。package 关闭 Go 网络代理，依次构建 amd64 和 arm64。单架构使用 --arch amd64 或 --arch arm64。实际 Go 二进制使用 -X main.version=1.0.23，版本随 --version 替换。命令在临时源码副本中嵌入图标和 asInvoker 清单。
+
+核心补丁还包含 `TestYG` 回归测试。在校验并应用补丁的临时 Mihomo 源码目录内，使用已准备的模块缓存和 `GOPROXY=off go test -tags with_gvisor -run ^TestYG ./dns ./component/nat ./tunnel`，验证映射、并发上限与跨网络缓存隔离。
 
 `cargo fetch` 属于联网准备阶段。`package` 不执行 Rust 编译，从下表的固定目录复制 `yg-desktop.exe`，与 `YG-VPN.exe` 同级安装。只有 Go 启动器接收快捷方式、文件关联和 SCM 启动请求。
 
@@ -42,7 +44,7 @@ Windows 真机验收应覆盖两种 CPU 上的首次安装、开始菜单启动�
 
 ## 发布 Windows 更新
 
-在同一份正式 GitHub Release（如 `windows-v1.0.19`）上传两个 Setup EXE、`Windows/dist/channel/` 中的全部制品、`SHA256SUMS.txt` 和 `accept-windows.ps1`。同一版本的制品使用固定字节，重新构建后请递增版本号。
+在同一份正式 GitHub Release（如 `windows-v1.0.23`）上传两个 Setup EXE、`Windows/dist/channel/` 中的全部制品、`SHA256SUMS.txt` 和 `accept-windows.ps1`。同一版本的制品使用固定字节，重新构建后请递增版本号。
 
 在管理后台的「版本推送」选择 Windows，指定对应 tag 和强更设置后发布。Worker 从同一 tag 核对两种架构的摘要，将版本 ZIP 和清单写入 R2，然后激活 Windows 版本。客户端及提权安装器通过原有的 `YG-VPN-Windows-Channel.zip` 地址获取当前版本和强更设置。后台撤回或重新激活版本后，下次检查会读取新的设置。
 

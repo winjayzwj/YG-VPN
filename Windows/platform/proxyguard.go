@@ -48,23 +48,38 @@ func (g *proxyGuard) channel() <-chan struct{} {
 func (l *ProxyLease) applyWatched(s proxyStore, g *proxyGuard, start guardStart, endpoint string, consent *ProxyConsent, ports []int) error {
 	// An explicit action covers only the exact configuration visible before
 	// launching the core. Do not persist a replacement baseline on failure.
+	pref, durable := s.(proxyPreference)
+	if durable && consent == nil {
+		blocked, err := pref.autoBlocked()
+		if err != nil || blocked {
+			l.yield()
+			return ErrProxyYielded
+		}
+	}
 	plan := *l
 	if consent != nil {
+		plan.withdrawn = false
 		plan.baseline = consent.before
 		plan.yielded = plan.baseline == nil
 	}
-	current, err := s.snapshot()
-	if err != nil {
+	read := func() (proxyState, [32]byte, error) { return settings(s) }
+	if p, ok := s.(claimReader); ok {
+		read = p.claimPolicy
+	}
+	current, policy, err := read()
+	if err != nil && !errors.Is(err, ErrProxyYielded) {
 		return err
 	}
-	if !plan.mayReclaim(s, current) {
-		l.yield()
+	if err != nil || !plan.mayReclaim(s, current) {
+		if err := l.block(s); err != nil {
+			return err
+		}
 		return ErrProxyYielded
 	}
 	// Automatic startup may only replace the exact DIRECT setting that
 	// passed preflight, not a second disabled setting selected during startup.
 	if plan.baseline == nil {
-		r := &proxyReceipt{Before: current}
+		r := &proxyReceipt{Before: current, PolicyHash: policy}
 		if _, err := r.prior(s, true, nil); err != nil {
 			l.yield()
 			return ErrProxyYielded
@@ -79,10 +94,22 @@ func (l *ProxyLease) applyWatched(s proxyStore, g *proxyGuard, start guardStart,
 	l.owner = owner
 	plan.owner = owner
 	if err = plan.change(s, endpoint, false, ports...); err != nil {
-		l.yield()
+		if plan.withdrawn {
+			l.Withdraw()
+		} else {
+			l.yield()
+		}
+		if errors.Is(err, ErrProxyYielded) {
+			if persist := l.block(s); persist != nil {
+				return persist
+			}
+		}
 		return err
 	}
 	*l = plan
+	if durable && consent != nil {
+		return pref.blockAuto(false)
+	}
 	return nil
 }
 
@@ -144,17 +171,22 @@ func (g *proxyGuard) recover(s guardStore, endpoint string, start guardStart) er
 	return err
 }
 
+// A listener lookup may outlast the settings it was meant to confirm.
+func confirmEndpoint(s interface{ snapshot() (proxyState, error) }, endpoint string) error {
+	current, err := s.snapshot()
+	if err == nil && !current.usesProxy(endpoint) {
+		return ErrProxyYielded
+	}
+	return err
+}
+
 func (g *proxyGuard) checkSession(s guardStore, endpoint string) error {
 	r, err := s.receipt()
 	if err != nil {
 		return err
 	}
-	current, err := s.snapshot()
-	if err != nil {
+	if err := confirmEndpoint(s, endpoint); err != nil {
 		return err
-	}
-	if !current.usesProxy(endpoint) {
-		return ErrProxyYielded
 	}
 	if r == nil || g.owner == "" || r.Owner == "" {
 		return errors.New("系统代理守护回执丢失")
@@ -172,7 +204,7 @@ func (g *proxyGuard) checkSession(s guardStore, endpoint string) error {
 	if id != r.AppliedListener {
 		return ErrProxyYielded
 	}
-	return nil
+	return confirmEndpoint(s, endpoint)
 }
 
 const guardReady = "R"

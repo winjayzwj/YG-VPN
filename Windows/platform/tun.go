@@ -80,7 +80,7 @@ func (r tunRequest) config() ([]byte, error) {
 		"mode": "rule", "log-level": "warning", "ipv6": true, "allow-lan": false, "geo-auto-update": false, "find-process-mode": "always",
 		"hosts":   object{tunTestName: []string{tunAnswer4, tunAnswer6}},
 		"tun":     object{"enable": true, "device": tunDevice, "inet6-address": []string{tunIPv6 + "/126"}, "stack": "mixed", "auto-route": true, "auto-detect-interface": true, "route-exclude-address": exclude, "dns-hijack": []string{"any:53", "tcp://any:53"}},
-		"dns":     object{"enable": true, "use-hosts": true, "ipv6": true, "enhanced-mode": "redir-host", "fake-ip-range": tunIPv4 + "/16", "nameserver": dns, "default-nameserver": dns},
+		"dns":     object{"enable": true, "use-hosts": true, "ipv6": true, "enhanced-mode": "normal", "cache-algorithm": "yg-forward", "fake-ip-range": tunIPv4 + "/16", "nameserver": dns, "default-nameserver": dns},
 		"proxies": proxies, "rules": rules, "rule-providers": providers,
 	})
 }

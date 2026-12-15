@@ -145,7 +145,7 @@ func cloudSources(nodes []wireNode, subs []wireSubscription, key []byte, d devic
 				if old, ok := prev[id]; ok && old.Data == raw {
 					entry.Data = old.Data
 					entry.ContentHash = old.ContentHash
-				} else if _, err := profiles.Compile(data, profiles.DefaultOptions()); err == nil {
+				} else if _, err := profiles.Inspect(data, profiles.DefaultOptions()); err == nil {
 					entry.Data = raw
 					entry.ContentHash = hash(raw)
 				}
@@ -182,11 +182,10 @@ func inspectYAML(raw string, info *SourceInfo) error {
 	if len(raw) == 0 || len(raw) > maxYAML {
 		return bad("订阅须为 16 MiB 以内的 Clash YAML")
 	}
-	result, err := profiles.Compile([]byte(raw), profiles.DefaultOptions())
+	result, err := profiles.Inspect([]byte(raw), profiles.DefaultOptions())
 	if err != nil || result.Format != "clash" {
 		return bad("订阅不包含可用的 Clash 配置")
 	}
-	clear(result.Config)
 	info.ContentHash = hash(raw)
 	info.ProxyCount, info.GroupCount, info.RuleCount = len(result.Proxies), len(result.Groups), len(result.Rules)
 	return nil

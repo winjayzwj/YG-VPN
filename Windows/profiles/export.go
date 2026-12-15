@@ -52,6 +52,9 @@ func SplitNodes(raw []byte) ([]NamedNode, error) {
 		displayByTag[d.names[original]] = original
 	}
 	d.populateGroups(&r)
+	if d.filterErr != nil {
+		return nil, d.filterErr
+	}
 	groupsByTag := map[string][]string{}
 	if len(declaredGroups) > 0 {
 		for _, g := range d.groups {

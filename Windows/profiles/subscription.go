@@ -327,13 +327,25 @@ func (d *profileData) group(g obj, generated bool) error {
 }
 func (d *profileData) checkCycles() error {
 	edges := map[string][]string{}
-	for _, g := range d.groups {
-		ss, _ := g["proxies"].([]string)
-		edges[str(g, "name")] = ss
-	}
+	var dialers []obj
 	for _, p := range d.proxies {
 		if n := str(p, "dialer-proxy"); n != "" {
 			edges[str(p, "name")] = []string{n}
+			dialers = append(dialers, p)
+		}
+	}
+	for _, g := range d.groups {
+		name := str(g, "name")
+		// The core sorts the full dependency graph before applying exclusions.
+		ss, _ := g["proxies"].([]string)
+		edges[name] = ss[:len(ss):len(ss)]
+		if len(dialers) > 0 && (g["include-all"] == true || g["include-all-proxies"] == true) {
+			accept := d.previewFilter(g)
+			for _, p := range dialers {
+				if accept(p) {
+					edges[name] = append(edges[name], str(p, "name"))
+				}
+			}
 		}
 	}
 	state := map[string]int{}
@@ -362,7 +374,7 @@ func (d *profileData) primary() string {
 	live := map[string]bool{}
 	for _, g := range d.groups {
 		n := str(g, "name")
-		ss, _ := g["proxies"].([]string)
+		ss := d.explicitMembers(g)
 		use, _ := g["use"].([]string)
 		live[n] = len(use) > 0 || g["include-all"] == true || g["include-all-proxies"] == true || g["include-all-providers"] == true
 		for _, s := range ss {
@@ -418,7 +430,11 @@ func (d *profileData) resolveDialers() error {
 			if !ok {
 				return errors.New("unknown dialer-proxy")
 			}
-			p["dialer-proxy"] = n
+			if n == "DIRECT" {
+				delete(p, "dialer-proxy")
+			} else {
+				p["dialer-proxy"] = n
+			}
 		}
 	}
 	return d.checkCycles()

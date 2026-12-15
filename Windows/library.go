@@ -7,10 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
-	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -87,8 +84,8 @@ func newID() (string, error) {
 }
 
 func (l library) index(id string) int {
-	for i, v := range l.Entries {
-		if v.ID == id {
+	for i := range l.Entries {
+		if l.Entries[i].ID == id {
 			return i
 		}
 	}
@@ -110,49 +107,17 @@ func displayName(raw string) string {
 }
 
 func fetchSubscription(ctx context.Context, raw string, port int) ([]byte, string, map[string]uint64, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
-		return nil, "", nil, errors.New("订阅地址须为 HTTP 或 HTTPS")
-	}
-	if port < 0 || port > 65535 {
-		return nil, "", nil, errors.New("本机代理端口无效")
-	}
-	if port > 0 {
-		if err := account.ValidateProxyTargetHost(u.Hostname()); err != nil {
-			return nil, "", nil, err
-		}
-	}
-	client := account.NewSafeHTTPClient(port, 30*time.Second)
-	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	b, u, h, err := account.DownloadSubscription(ctx, raw, port)
 	if err != nil {
-		return nil, "", nil, errors.New("订阅地址无效")
+		return nil, "", nil, err
 	}
-	req.Header.Set("User-Agent", "clash-verge/v2.0.0 mihomo/1.19")
-	req.Header.Set("Accept", "application/yaml, text/yaml, text/plain, */*")
-	resp, err := client.Do(req)
-	if err != nil {
-		if port == 0 {
-			if pubErr := account.ValidatePublicHost(ctx, u.Hostname()); pubErr != nil {
-				return nil, "", nil, pubErr
-			}
-		}
-		return nil, "", nil, errors.New("无法获取订阅，请检查地址或代理")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", nil, fmt.Errorf("订阅服务器返回 HTTP %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, profileLimit+1))
-	if err != nil || len(b) == 0 || len(b) > profileLimit {
-		return nil, "", nil, errors.New("订阅为空、超过 16 MiB 或读取失败")
-	}
-	_, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+	_, params, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
 	name := displayName(params["filename"])
 	if name == "" {
 		name = u.Hostname()
 	}
 	usage := map[string]uint64{}
-	for _, item := range strings.Split(resp.Header.Get("Subscription-Userinfo"), ";") {
+	for _, item := range strings.Split(h.Get("Subscription-Userinfo"), ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(item), "=")
 		if ok && (k == "upload" || k == "download" || k == "total" || k == "expire") {
 			if n, e := strconv.ParseUint(strings.TrimSpace(v), 10, 64); e == nil {

@@ -1,42 +1,42 @@
 package profiles
 
 import (
-	"regexp"
+	"errors"
 	"slices"
 	"strings"
-	"sync"
+	"time"
+
+	"github.com/dlclark/regexp2"
 )
 
-type cachedRegexp struct {
-	re  *regexp.Regexp
-	err error
-}
-
-var (
-	regexCache      sync.Map
-	regexCacheCount int
-	regexCacheMu    sync.Mutex
-)
-
-func compileCachedRegex(pattern string) (*regexp.Regexp, error) {
-	if pattern == "" {
-		return nil, nil
+// Compile with the pinned core's Unicode and lookaround semantics.
+func (d *profileData) matcher(raw string) func(string) bool {
+	if raw == "" {
+		return nil
 	}
-	if v, ok := regexCache.Load(pattern); ok {
-		c := v.(cachedRegexp)
-		return c.re, c.err
+	var patterns []*regexp2.Regexp
+	for part := range strings.SplitSeq(raw, "\x60") {
+		re, err := regexp2.Compile(part, regexp2.None)
+		if err != nil {
+			d.filterErr = errors.New("策略组正则表达式无效")
+			return nil
+		}
+		re.MatchTimeout = 50 * time.Millisecond
+		patterns = append(patterns, re)
 	}
-	re, err := regexp.Compile(pattern)
-	regexCacheMu.Lock()
-	if regexCacheCount >= 512 {
-		regexCache.Clear()
-		regexCacheCount = 0
+	return func(name string) bool {
+		for _, re := range patterns {
+			match, err := re.MatchString(name)
+			if err != nil {
+				d.filterErr = errors.New("策略组过滤超时，已保留原配置")
+				return false
+			}
+			if match {
+				return true
+			}
+		}
+		return false
 	}
-	if _, loaded := regexCache.LoadOrStore(pattern, cachedRegexp{re: re, err: err}); !loaded {
-		regexCacheCount++
-	}
-	regexCacheMu.Unlock()
-	return re, err
 }
 
 type GroupInfo struct {
@@ -55,31 +55,111 @@ func sortedKeys(m obj) []string {
 	return keys
 }
 
-func previewFilter(g obj) func(obj) bool {
-	incPattern := str(g, "filter")
-	excPattern := str(g, "exclude-filter")
-	include, ie := compileCachedRegex(incPattern)
-	exclude, ee := compileCachedRegex(excPattern)
+func (d *profileData) previewFilter(g obj) func(obj) bool {
+	include := d.matcher(str(g, "filter"))
+	exclude := d.matcher(str(g, "exclude-filter"))
 	var types []string
 	if raw := str(g, "exclude-type"); raw != "" {
 		types = strings.Split(raw, "|")
 	}
 	return func(p obj) bool {
-		// Mihomo can use regex constructs outside Go's regexp grammar. Leave the
-		// corresponding dynamic membership to the controller in that case.
-		if ie != nil || ee != nil {
+		if d.filterErr != nil {
 			return false
 		}
 		n := str(p, "name")
-		if include != nil && !include.MatchString(n) {
+		if include != nil && !include(n) {
 			return false
 		}
-		if exclude != nil && exclude.MatchString(n) {
+		if exclude != nil && exclude(n) {
 			return false
 		}
-		return len(types) == 0 || !slices.Contains(types, str(p, "type"))
+		if len(types) == 0 {
+			return true
+		}
+		kind := str(p, "type")
+		if g["type"] != "inline" {
+			switch kind {
+			case "select":
+				kind = "Selector"
+			case "url-test", "smart":
+				kind = "URLTest"
+			case "load-balance":
+				kind = "LoadBalance"
+			case "REJECT-DROP":
+				kind = "RejectDrop"
+			case "PASS-RULE":
+				kind = "PassRule"
+			case "ss":
+				kind = "Shadowsocks"
+			case "ssr":
+				kind = "ShadowsocksR"
+			case "gost-relay":
+				kind = "GostRelay"
+			}
+		}
+		return !slices.ContainsFunc(types, func(t string) bool { return strings.EqualFold(t, kind) })
 	}
 }
+
+// Mihomo applies group exclusions to explicit members, but not the include filter.
+func (d *profileData) explicitMembers(g obj) []string {
+	members, _ := g["proxies"].([]string)
+	if len(members) == 0 || g["exclude-type"] == nil && g["exclude-filter"] == nil {
+		return members
+	}
+	accept := d.previewFilter(obj{"exclude-type": g["exclude-type"], "exclude-filter": g["exclude-filter"]})
+	if d.byName == nil {
+		d.byName = make(map[string]obj, len(d.proxies)+len(d.groups))
+		for _, list := range [][]obj{d.proxies, d.groups} {
+			for _, item := range list {
+				d.byName[str(item, "name")] = item
+			}
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(members), func(name string) bool {
+		item := d.byName[name]
+		if item == nil {
+			item = obj{"name": name, "type": name}
+		}
+		return !accept(item)
+	})
+}
+
+type candidates struct {
+	names   []string
+	first   string
+	hasInfo bool
+}
+
+// Cache only within this compilation. All static proxy names are unique.
+func (d *profileData) dynamicMembers(g obj) candidates {
+	if g["include-all"] != true && g["include-all-proxies"] != true {
+		return candidates{}
+	}
+	key := [3]string{str(g, "filter"), str(g, "exclude-filter"), str(g, "exclude-type")}
+	if view, ok := d.views[key]; ok {
+		return view
+	}
+	if d.views == nil {
+		d.views = make(map[[3]string]candidates)
+	}
+	accept := d.previewFilter(g)
+	view := candidates{}
+	for _, p := range d.proxies {
+		if accept(p) {
+			n := str(p, "name")
+			view.names = append(view.names, n)
+			if IsAirportInfoProxyName(n) {
+				view.hasInfo = true
+			} else if view.first == "" {
+				view.first = n
+			}
+		}
+	}
+	d.views[key] = view
+	return view
+}
+
 func (d *profileData) populateGroups(r *Result) {
 	r.GroupDetails = make(map[string]GroupInfo, len(d.groups))
 	r.ProxyTypes = map[string]string{}
@@ -94,7 +174,7 @@ func (d *profileData) populateGroups(r *Result) {
 			continue
 		}
 		ps, _ := maps(src["payload"], 1000)
-		accept := previewFilter(src)
+		accept := d.previewFilter(src)
 		for _, p := range ps {
 			if accept(p) {
 				localProviders[name] = append(localProviders[name], p)
@@ -103,32 +183,40 @@ func (d *profileData) populateGroups(r *Result) {
 		}
 	}
 	for _, g := range d.groups {
-		ss, _ := g["proxies"].([]string)
+		ss := d.explicitMembers(g)
 		hidden, _ := g["hidden"].(bool)
 		info := GroupInfo{Type: str(g, "type"), All: append([]string{}, ss...), Hidden: hidden}
-		seen := map[string]bool{}
-		for _, s := range ss {
-			seen[s] = true
-		}
-		accept := previewFilter(g)
-		appendNodes := func(ps []obj) {
-			for _, p := range ps {
-				n := str(p, "name")
-				if !seen[n] && accept(p) {
-					info.All = append(info.All, n)
-					seen[n] = true
-				}
-			}
-		}
-		if g["include-all"] == true || g["include-all-proxies"] == true {
-			appendNodes(d.proxies)
-		}
+		nodes := d.dynamicMembers(g).names
 		use, _ := g["use"].([]string)
 		if g["include-all"] == true || g["include-all-providers"] == true {
 			use = names
 		}
-		for _, n := range use {
-			appendNodes(localProviders[n])
+		if len(ss) == 0 && len(use) == 0 {
+			info.All = append(info.All, nodes...)
+		} else if len(nodes)+len(use) > 0 {
+			seen := make(map[string]bool, len(ss)+len(nodes))
+			for _, s := range ss {
+				seen[s] = true
+			}
+			add := func(n string) {
+				if !seen[n] {
+					seen[n] = true
+					info.All = append(info.All, n)
+				}
+			}
+			for _, n := range nodes {
+				add(n)
+			}
+			if len(use) > 0 {
+				accept := d.previewFilter(g)
+				for _, name := range use {
+					for _, p := range localProviders[name] {
+						if accept(p) {
+							add(str(p, "name"))
+						}
+					}
+				}
+			}
 		}
 		if len(info.All) > 0 {
 			info.Now = info.All[0]

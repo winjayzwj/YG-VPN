@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"time"
 
@@ -25,37 +28,81 @@ type preview struct {
 	Selections   map[string]string `json:"selections"`
 }
 
+// One display-only snapshot under d.mu. Never cache the compiled config or source credentials.
+type previewCache struct {
+	sum     [32]byte
+	options profiles.Options
+	value   preview
+	body    []byte
+}
+
 func (d *desktop) preview() (preview, error) {
-	p := preview{ID: d.lib.Selected, Groups: []groupView{}, Proxies: []string{}, Rules: []string{}, Selections: map[string]string{}}
-	if p.ID == "" {
-		return p, nil
+	id := d.lib.Selected
+	if id == "" {
+		d.lastPreview = nil
+		return preview{Groups: []groupView{}, Proxies: []string{}, Rules: []string{}, Selections: map[string]string{}}, nil
 	}
-	b, err := d.raw(d.lib, p.ID)
+	data, err := d.raw(d.lib, id)
 	if err != nil {
-		return p, err
+		d.lastPreview = nil
+		return preview{}, err
 	}
+	choices, err := d.engine.OfflineSelections(id)
+	if err != nil {
+		d.lastPreview = nil
+		return preview{}, err
+	}
+	sum := sha256.Sum256(data)
 	opts := d.lib.Settings
 	opts.ControlPlaneURL = d.account.ServerURL()
-	result, err := profiles.Compile(b, opts)
-	if err != nil {
-		return p, err
+	opts.SavedGroupSelections = choices
+	c := d.lastPreview
+	if c == nil || c.value.ID != id || c.sum != sum || !reflect.DeepEqual(c.options, opts) {
+		d.lastPreview = nil
+		result, err := profiles.Inspect(data, opts)
+		if err != nil {
+			return preview{}, err
+		}
+		p := preview{ID: id, Selections: choices, PrimaryGroup: result.PrimaryGroup, Proxies: result.Proxies, Rules: result.Rules, Groups: make([]groupView, 0, len(result.Groups))}
+		for _, name := range result.Groups {
+			g := result.GroupDetails[name]
+			p.Groups = append(p.Groups, groupView{Name: name, Type: g.Type, All: g.All, Hidden: g.Hidden})
+		}
+		opts.Rules = slices.Clone(opts.Rules)
+		opts.PolicyRules = slices.Clone(opts.PolicyRules)
+		c = &previewCache{sum: sum, options: opts, value: p}
+		d.lastPreview = c
 	}
-	defer clear(result.Config)
-	for _, name := range result.Groups {
-		g := result.GroupDetails[name]
-		p.Groups = append(p.Groups, groupView{Name: name, Type: g.Type, All: g.All, Hidden: g.Hidden})
-	}
-	p.Proxies, p.Rules, p.PrimaryGroup = result.Proxies, result.Rules, result.PrimaryGroup
-	p.Selections, err = d.engine.OfflineSelections(p.ID)
-	return p, err
+	return c.value, nil
 }
 
 func (d *desktop) previewRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/preview", func(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
-		defer d.mu.Unlock()
 		p, err := d.preview()
-		reply(w, p, err)
+		c := d.lastPreview
+		if err != nil || c == nil {
+			d.mu.Unlock()
+			reply(w, p, err)
+			return
+		}
+		if c.body == nil {
+			c.body, err = json.Marshal(p)
+			if err == nil {
+				c.body = append(c.body, '\n')
+			}
+		}
+		body := c.body
+		if len(body) > 1<<20 {
+			d.lastPreview = nil
+		}
+		d.mu.Unlock()
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(body)
 	})
 	m.HandleFunc("POST /api/preview/select", func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ ID, Group, Proxy string }

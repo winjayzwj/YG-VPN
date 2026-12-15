@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,28 +22,7 @@ func (e *Engine) dataPath(prefix, key string) string {
 	return filepath.Join(e.dir, prefix+"-"+hex.EncodeToString(hash[:])+".bin")
 }
 func writeSealed(path string, value any) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	defer clear(raw)
-	encrypted, err := platform.Seal(raw)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "pending-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(encrypted); err == nil {
-		err = tmp.Sync()
-	}
-	err = errors.Join(err, tmp.Close())
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return platform.WriteSealedJSON(path, value, platform.Seal)
 }
 func readSealed(path string, value any) error {
 	raw, err := os.ReadFile(path)
@@ -98,12 +78,9 @@ func (e *Engine) saveChoiceAndReturn(profileID, group, member string) (map[strin
 	}
 	return choices, nil
 }
-func (e *Engine) replaySelections(s *session, pathChanged bool) (pending bool, err error) {
-	defer func() {
-		if pathChanged {
-			e.requestProbe(s, probeSelection)
-		}
-	}()
+func (e *Engine) replaySelections(s *session) (pending bool, err error) {
+	s.selectMu.Lock()
+	defer s.selectMu.Unlock()
 	e.preferencesMu.Lock()
 	defer e.preferencesMu.Unlock()
 	selections, err := e.OfflineSelections(s.profile)
@@ -125,15 +102,18 @@ func (e *Engine) replaySelections(s *session, pathChanged bool) (pending bool, e
 			continue
 		}
 		if g.Now != member {
-			if err := s.control.selectProxy(s.ctx, group, member); err != nil {
-				return false, err
-			}
-			pathChanged = true
 			changedGroups = append(changedGroups, group)
 		}
 	}
 	if len(changedGroups) > 0 {
-		_ = s.control.closeGroupsConnections(s.ctx, changedGroups)
+		ids, _ := s.control.groupConnections(s.ctx, changedGroups)
+		defer e.changingSelection(s)()
+		for _, group := range changedGroups {
+			if err := s.control.selectProxy(s.ctx, group, selections[group]); err != nil {
+				return false, err
+			}
+		}
+		_ = s.control.closeIDs(s.ctx, ids)
 	}
 	return pending, nil
 }
@@ -145,7 +125,7 @@ func (e *Engine) replayWhenProvidersLoad(s *session) {
 			return
 		case <-time.After(delay):
 		}
-		pending, err := e.replaySelections(s, false)
+		pending, err := e.replaySelections(s)
 		if err == nil && !pending {
 			return
 		}
@@ -206,4 +186,91 @@ func (e *Engine) relayCredentials(dir string, plan *profiles.BridgePlan) (relayC
 		return relayConfig{}, err
 	}
 	return cfg, nil
+}
+
+func selectedCacheOwnerToken(profileID, primaryGroup, contentHash string, selections map[string]string) string {
+	if profileID == "" {
+		return ""
+	}
+	keys := make([]string, 0, len(selections))
+	for k, v := range selections {
+		if k != "" && v != "" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(profileID)
+	b.WriteByte('\n')
+	b.WriteString(primaryGroup)
+	b.WriteByte('\n')
+	b.WriteString(contentHash)
+	for _, k := range keys {
+		b.WriteByte('\n')
+		// Valid names cannot contain NUL. Escape '=' on both sides so
+		// old unambiguous cache owners keep their original digest.
+		b.WriteString(strings.ReplaceAll(k, "=", "\x00"))
+		b.WriteByte('=')
+		b.WriteString(strings.ReplaceAll(selections[k], "=", "\x00"))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func reconcileSelectedCache(dir, owner string) error {
+	marker := filepath.Join(dir, selectedCacheOwnerFile)
+	cache := filepath.Join(dir, mihomoCacheDBFile)
+	if owner == "" {
+		return errors.Join(removeIfExists(cache), removeIfExists(marker))
+	}
+	if saved, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(saved)) == owner {
+		return nil
+	}
+	if err := removeIfExists(cache); err != nil {
+		return err
+	}
+	return platform.WritePrivate(marker, strings.NewReader(owner))
+}
+
+func seedSessionSelectedCache(cacheDir, sessionDir, owner string) error {
+	src := filepath.Join(cacheDir, mihomoCacheDBFile)
+	if owner == "" || !regularFile(src) {
+		return nil
+	}
+	return copySelectedCache(src, sessionDir)
+}
+
+func copySelectedCache(src, dstDir string) error {
+	f, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return platform.WritePrivate(filepath.Join(dstDir, mihomoCacheDBFile), f)
+}
+
+func (s *session) persistSelectedCache() {
+	s.selectMu.Lock()
+	defer s.selectMu.Unlock()
+	owner := s.cacheOwner
+	if owner == "" || s.cacheDir == "" || s.dir == "" || !regularFile(filepath.Join(s.dir, mihomoCacheDBFile)) {
+		return
+	}
+	marker := filepath.Join(s.cacheDir, selectedCacheOwnerFile)
+	old, err := os.ReadFile(marker)
+	same := err == nil && string(old) == owner
+	// Never leave a new DB paired with the old selection, even on a crash.
+	if !same && removeIfExists(marker) != nil {
+		return
+	}
+	if copySelectedCache(filepath.Join(s.dir, mihomoCacheDBFile), s.cacheDir) == nil && !same {
+		_ = platform.WritePrivate(marker, strings.NewReader(owner))
+	}
 }

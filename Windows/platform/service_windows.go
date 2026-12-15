@@ -255,6 +255,7 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 	var failures tunnelFailures
 	*reload = false
 	if e = writePipe(h, []byte("READY\n")); e != nil {
+		*reload = peerClosed(e)
 		return e
 	}
 	poll := time.NewTicker(80 * time.Millisecond)
@@ -275,7 +276,8 @@ func runSession(ctx context.Context, h windows.Handle, reload *bool) (err error)
 		b, e := readPipe(h)
 		if e != nil {
 			if peerClosed(e) {
-				return nil
+				*reload = true
+				return e
 			}
 			return e
 		}

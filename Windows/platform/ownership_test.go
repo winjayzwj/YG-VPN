@@ -12,7 +12,7 @@ type ownershipStore struct {
 	verify func() error
 }
 
-func (s *ownershipStore) set(state proxyState) error {
+func (s *ownershipStore) set(state proxyWrite) error {
 	s.writes++
 	return s.fakeProxy.set(state)
 }

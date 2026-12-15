@@ -212,7 +212,7 @@ func run() error {
 		return err
 	}
 	defer tray.Close()
-	unsubscribe, watchErr := platform.WatchNetwork(d.signalNetwork)
+	unsubscribe, watchErr := platform.WatchNetwork(d.signalNetwork, d.engine.MarkNetworkEvent)
 	d.notify("网络变更监听不可用，保留定时检查", watchErr)
 	reconcile := d.guardAction(d.reconcile)
 	d.account.SetOnSourcesChanged(reconcile)

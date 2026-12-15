@@ -32,6 +32,7 @@ func TestTUNDNSAndRoutesFollowSession(t *testing.T) {
 			DNS struct {
 				Enable     bool
 				Mode       string `json:"enhanced-mode"`
+				Cache      string `json:"cache-algorithm"`
 				Nameserver []string
 				Bootstrap  []string `json:"default-nameserver"`
 			}
@@ -46,7 +47,7 @@ func TestTUNDNSAndRoutesFollowSession(t *testing.T) {
 			t.Fatalf("session %d DNS capture: %v", tc.port, cfg.Tun.Hijack)
 		}
 		want := []string{tc.wantDNS}
-		if !cfg.DNS.Enable || cfg.DNS.Mode != "redir-host" || !slices.Equal(cfg.DNS.Nameserver, want) || !slices.Equal(cfg.DNS.Bootstrap, want) {
+		if !cfg.DNS.Enable || cfg.DNS.Mode != "normal" || cfg.DNS.Cache != "yg-forward" || !slices.Equal(cfg.DNS.Nameserver, want) || !slices.Equal(cfg.DNS.Bootstrap, want) {
 			t.Fatalf("session %d DNS: %+v", tc.port, cfg.DNS)
 		}
 	}
