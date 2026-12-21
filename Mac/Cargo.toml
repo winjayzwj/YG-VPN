@@ -1,0 +1,47 @@
+[package]
+name = "yg-vpn"
+version = "2.0.0-alpha.2"
+edition = "2024"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:gpui-kit", "dep:gpui_platform_apple", "dep:async-channel", "dep:objc2-app-kit"]
+render-tests = ["desktop", "gpui-kit/test-support"]
+
+[[bin]]
+name = "yg-vpn"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+gpui = { version = "=0.3.0", optional = true }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
+gpui_platform_apple = { version = "=0.3.0", features = ["runtime_shaders"], optional = true }
+async-channel = { version = "2", optional = true }
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSStatusBar", "NSStatusItem", "NSWindow", "NSScreen", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder", "NSImage", "NSApplication", "NSWorkspace"], optional = true }
+objc2-foundation = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+security-framework = "3"
+ring = "0.17"
+zeroize = "1"
+tempfile = "3"
+libc = "0.2"
+anyhow = "1"
+
+[dev-dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
